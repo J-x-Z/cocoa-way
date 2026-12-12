@@ -42,12 +42,12 @@ checksum = "1a98d30140e3296250832bbaaff83b27dcd6fa3cc70fb6f1f3e5c9c0023b5317"
 consumers = ["smithay@0.7.0"]
 forbidden_rust_tokens = ["swap_columns"]
 
-# Verified with git ls-remote in the named upstream repositories AND GitHub's
-# commit API (all four commits have verification.verified=true), 2026-10-15.
+# Pinned commits checked against upstream refs and GitHub's commit verification.
+# Node 24 checkout and release pins refreshed on 2026-12-13.
 [[actions]]
 repository = "actions/checkout"
-reference = "refs/tags/v4.4.0"
-sha = "11d5960a326750d5838078e36cf38b85af677262"
+reference = "refs/tags/v7.0.1"
+sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 
 [[actions]]
 repository = "actions/setup-python"
@@ -61,8 +61,8 @@ sha = "686976e191b89faba57d3206551f0f330d8cb249"
 
 [[actions]]
 repository = "softprops/action-gh-release"
-reference = "refs/tags/v2.6.2"
-sha = "3bb12739c298aeb8a4eeaf626c5b8d85266b0e65"
+reference = "refs/tags/v3.0.5"
+sha = "88b783939ccdbabad21b9a37510aed7fad5f2e60"
 
 [formula]
 # Real public release, downloaded and hashed, not a future release placeholder.
