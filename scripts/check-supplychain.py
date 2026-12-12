@@ -131,13 +131,14 @@ def evaluate_audit(report, policy, graphs, today=None):
     lines = []
     for finding in findings:
         advisory = finding.get("advisory") or {}
-        identifier = advisory.get("id", "unknown warning")
+        identifier = advisory.get("id")
         package = finding["package"]
         key = (package["name"], package["version"])
         targets = [target for target, graph in graphs.items() if key in graph]
         scope = ", ".join(targets) if targets else "lock-only (not in supported macOS graphs)"
         exception = exceptions.get(identifier)
-        require(exception is not None, f"Unreviewed finding {identifier} for {key}: {scope}")
+        label = identifier or finding.get("kind") or "unknown warning"
+        require(exception is not None, f"Unreviewed finding {label} for {key}: {scope}")
         require(exception["expires"] >= today, f"Expired advisory exception: {identifier}")
         require(key == (exception["package"], exception["version"]), f"Exception version mismatch: {identifier}")
         require(package["source"] == REGISTRY, f"Exception source mismatch: {identifier}")

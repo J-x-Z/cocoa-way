@@ -96,6 +96,13 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unreviewed"):
             self.evaluate()
 
+    def test_yanked_package_reports_the_reason_without_an_advisory_id(self):
+        self.report["warnings"]["yanked"] = [
+            {"kind": "yanked", "advisory": None, "package": {"name": "withdrawn", "version": "1"}}
+        ]
+        with self.assertRaisesRegex(ValueError, "Unreviewed finding yanked.*withdrawn"):
+            self.evaluate()
+
     def test_expired_exception_fails(self):
         with self.assertRaisesRegex(ValueError, "Expired"):
             checks.evaluate_audit(self.report, POLICY, self.graphs, date(2027, 1, 16))
