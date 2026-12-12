@@ -211,6 +211,12 @@ if [ -z "$waypipe_bin" ]; then
             fi
         done
     fi
+elif [[ "$waypipe_bin" != */* ]]; then
+    # Older launchers also accept a command name in COCOA_WAY_WAYPIPE.
+    if ! waypipe_bin="$(type -P -- "$waypipe_bin")"; then
+        echo "Error: COCOA_WAY_WAYPIPE not found in PATH: $COCOA_WAY_WAYPIPE" >&2
+        exit 1
+    fi
 elif [ ! -f "$waypipe_bin" ] || [ ! -x "$waypipe_bin" ]; then
     echo "Error: COCOA_WAY_WAYPIPE is not an executable file: $waypipe_bin" >&2
     exit 1

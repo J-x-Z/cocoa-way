@@ -74,6 +74,13 @@ class DisplayDiscoveryTests(unittest.TestCase):
         self.assertIn("COCOA_WAY_WAYPIPE", result.stderr)
         self.assertNotIn("RUNTIME:", result.stdout)
 
+    def test_legacy_waypipe_command_name(self):
+        (self.bin / "custom-waypipe").symlink_to(self.bin / "waypipe")
+        self.env["COCOA_WAY_WAYPIPE"] = "custom-waypipe"
+        result = self.run_script("--display", "default", "client")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Using waypipe: " + str(self.bin / "custom-waypipe"), result.stdout)
+
     def test_unpinned_waypipe_uses_path(self):
         del self.env["COCOA_WAY_WAYPIPE"]
         result = self.run_script("--display", "default", "client")
