@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-2.1.3-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
+[![Version](https://img.shields.io/badge/version-2.1.4-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
 [![Build Status](https://github.com/J-x-Z/cocoa-way/actions/workflows/release.yml/badge.svg)](https://github.com/J-x-Z/cocoa-way/actions)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -32,7 +32,7 @@ Version 2.1 adds an opt-in interactive desktop background, event-driven Wayland 
 
 Version 2.1.1 focuses on startup diagnostics, clearer native controls, language settings, bounded client dispatch, and safer application and rendering lifecycles. End-to-end input and display latency remains under investigation; this update does not claim to eliminate it.
 
-Version 2.1.3 improves Apple Container 1.7.1 compatibility, keeps clipboard and audio working through slower guest startup, and makes application setup and runtime diagnostics clearer. Existing profiles and Desktop, Rootless, SSH, Docker, and OrbStack workflows are preserved.
+Version 2.1.4 checks Apple Container memory limits before launch, improves Waypipe discovery across the app and shell, and updates the JSON parser. Existing profiles keep their configured executables.
 
 ## Demo
 
@@ -97,7 +97,9 @@ cd cocoa-way
 cargo build --release
 ```
 
-`waypipe-darwin` is required on the Mac for transported applications. The Linux host or GUI-ready container image also needs a compatible Waypipe server.
+`waypipe-darwin` is required on the Mac for transported applications. We recommend [Waypipe-Darwin 0.11.3](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.3-darwin.1). The Linux host or GUI-ready container image also needs a compatible Waypipe server.
+
+An explicit `waypipe_path` in a profile takes precedence. Otherwise, the app and `run_waypipe.sh` check `COCOA_WAY_WAYPIPE` (an executable path), then `PATH`, then standard package manager locations. Remove an old development override to follow Homebrew upgrades.
 
 ## Quick start
 
