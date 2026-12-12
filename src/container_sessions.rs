@@ -2344,22 +2344,11 @@ fn require_session_command(
         require_executable(&path, name, remediation)?;
         return Ok(path);
     }
-    let configured = configured.filter(|path| !path.trim().is_empty());
-    let candidate = configured
-        .map(|path| {
-            let path = path.trim();
-            if let Some(rest) = path.strip_prefix("~/") {
-                if let Some(home) = std::env::var_os("HOME") {
-                    return std::path::PathBuf::from(home).join(rest);
-                }
-            }
-            std::path::PathBuf::from(path)
-        })
-        .or_else(|| {
-            std::env::split_paths(child_path)
-                .map(|dir| dir.join(name))
-                .find(|path| path.exists())
-        });
+    let candidate = crate::runtime_paths::configured_command_path(name, configured).or_else(|| {
+        std::env::split_paths(child_path)
+            .map(|dir| dir.join(name))
+            .find(|path| path.exists())
+    });
     if let Some(path) = candidate {
         require_executable(&path, name, remediation)?;
     }

@@ -67,6 +67,19 @@ class DisplayDiscoveryTests(unittest.TestCase):
         self.assertIn("ARG:-i\nARG:/keys/a b's\nARG:guest@host\nARG:foot --title 'x'\n", result.stdout)
         self.assertIn("RUNTIME:" + str(self.directory), result.stdout)
 
+    def test_missing_waypipe_override_does_not_fall_back_to_path(self):
+        self.env["COCOA_WAY_WAYPIPE"] = str(self.bin / "missing")
+        result = self.run_script("--display", "default", "client")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("COCOA_WAY_WAYPIPE", result.stderr)
+        self.assertNotIn("RUNTIME:", result.stdout)
+
+    def test_unpinned_waypipe_uses_path(self):
+        del self.env["COCOA_WAY_WAYPIPE"]
+        result = self.run_script("--display", "default", "client")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Using waypipe: " + str(self.bin / "waypipe"), result.stdout)
+
     def test_explicit_default_display(self):
         result = self.run_script("--display", "default", "client")
         self.assertEqual(result.returncode, 0, result.stderr)

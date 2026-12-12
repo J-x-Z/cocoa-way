@@ -90,14 +90,30 @@ fn is_xkb_config_root(path: &Path) -> bool {
         })
 }
 
+fn command_override(
+    name: &str,
+    configured: Option<&str>,
+    waypipe_env: Option<&str>,
+) -> Option<PathBuf> {
+    configured
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .or_else(|| waypipe_env.filter(|path| name == "waypipe" && !path.is_empty()))
+        .map(expand_home)
+}
+
+pub(crate) fn configured_command_path(name: &str, configured: Option<&str>) -> Option<PathBuf> {
+    let waypipe = std::env::var("COCOA_WAY_WAYPIPE").ok();
+    command_override(name, configured, waypipe.as_deref())
+}
+
 pub(crate) fn resolve_command_path(
     name: &str,
     configured: Option<&str>,
     display_name: &str,
     child_path: &str,
 ) -> Option<PathBuf> {
-    if let Some(path) = configured.filter(|path| !path.trim().is_empty()) {
-        let path = expand_home(path.trim());
+    if let Some(path) = configured_command_path(name, configured) {
         if is_executable_file(&path) {
             return Some(path);
         }
@@ -133,6 +149,9 @@ pub(crate) fn resolve_command_path(
 }
 
 pub(crate) fn find_command_path(name: &str, child_path: &str) -> Option<PathBuf> {
+    if let Some(path) = configured_command_path(name, None) {
+        return is_executable_file(&path).then_some(path);
+    }
     let mut searched = Vec::new();
 
     find_executable_in_path(name, &std::env::var_os("PATH"), &mut searched)
@@ -230,6 +249,21 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waypipe_override_only_applies_to_unpinned_waypipe_commands() {
+        let env = Some("/alternate/waypipe");
+        assert_eq!(
+            command_override("waypipe", Some("/pinned/waypipe"), env),
+            Some(PathBuf::from("/pinned/waypipe"))
+        );
+        assert_eq!(
+            command_override("waypipe", Some(" "), env),
+            Some(PathBuf::from("/alternate/waypipe"))
+        );
+        assert_eq!(command_override("waypipe", None, Some("")), None);
+        assert_eq!(command_override("container", None, env), None);
+    }
 
     #[test]
     fn reads_storage_paths_from_current_and_legacy_status() {

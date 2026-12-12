@@ -197,7 +197,24 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
-waypipe_bin="${COCOA_WAY_WAYPIPE:-$(command -v waypipe || true)}"
+waypipe_bin="${COCOA_WAY_WAYPIPE:-}"
+if [[ "$waypipe_bin" == "~/"* ]]; then
+    waypipe_bin="$HOME/${waypipe_bin:2}"
+fi
+if [ -z "$waypipe_bin" ]; then
+    waypipe_bin="$(type -P waypipe || true)"
+    if [ -z "$waypipe_bin" ]; then
+        for dir in /opt/homebrew/bin /usr/local/bin /opt/local/bin /nix/var/nix/profiles/default/bin /run/current-system/sw/bin; do
+            if [ -f "$dir/waypipe" ] && [ -x "$dir/waypipe" ]; then
+                waypipe_bin="$dir/waypipe"
+                break
+            fi
+        done
+    fi
+elif [ ! -f "$waypipe_bin" ] || [ ! -x "$waypipe_bin" ]; then
+    echo "Error: COCOA_WAY_WAYPIPE is not an executable file: $waypipe_bin" >&2
+    exit 1
+fi
 if [ -z "$waypipe_bin" ]; then
     echo "Error: waypipe is not installed on this Mac or is not available in PATH." >&2
     echo "Install it with: brew install J-x-Z/tap/waypipe-darwin" >&2
