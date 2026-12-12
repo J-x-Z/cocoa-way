@@ -144,6 +144,51 @@ pub(crate) fn stats_json_supported(help: &str) -> bool {
     has_option(help, "--format") && has_option(help, "--no-stream")
 }
 
+// Apple's MemorySize converts binary units through Double before Int64.
+// Int64.max rounds up to 2^63, so the upper bound must be exclusive.
+// Leave unrecognized syntax to the installed CLI rather than guessing its units.
+fn memory_size_out_of_range(value: &str) -> bool {
+    let value = value.trim();
+    let magnitude = value.strip_prefix('-').unwrap_or(value).trim_start();
+    let end = magnitude
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(magnitude.len());
+    let Ok(number) = magnitude[..end].parse::<f64>() else {
+        return false;
+    };
+    let power = match magnitude[end..].trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        "p" | "pb" | "pib" => 5,
+        _ => return false,
+    };
+    (value.starts_with('-') && number != 0.0) || number * 1024_f64.powi(power) >= i64::MAX as f64
+}
+
+pub(crate) fn validate_memory_args(args: &[String]) -> Result<(), String> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if !matches!(flag, "--memory" | "-m" | "--shm-size") {
+            continue;
+        }
+        let value = inline.or_else(|| args.get(index + 1).map(String::as_str));
+        if value.is_some_and(memory_size_out_of_range) {
+            return Err(format!(
+                "Apple Container: {flag} is out of range. Use a size such as 512M or 4G."
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

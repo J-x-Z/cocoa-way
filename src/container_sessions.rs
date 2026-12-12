@@ -2249,6 +2249,13 @@ fn normalize_container_runtime(runtime: &str) -> ContainerRuntime {
     }
 }
 
+fn validate_memory_limits(session: &ContainerSession) -> Result<(), String> {
+    if is_apple_container_session(session) {
+        crate::apple_runtime::validate_memory_args(&session.runtime_args)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_session(session: &ContainerSession) -> Result<(), LaunchError> {
     let invalid = |hint: String| LaunchError::InvalidSession {
         session: session.name.clone(),
@@ -2305,6 +2312,7 @@ pub(crate) fn validate_session(session: &ContainerSession) -> Result<(), LaunchE
             return Err(invalid("Set container_socket to a short absolute guest socket path, or remove it to use the default.".into()));
         }
     }
+    validate_memory_limits(session).map_err(invalid)?;
     validate_display_slot(session)?;
     validate_presentation_command(session)
 }
@@ -3647,6 +3655,34 @@ printf '%s\n' "$@" > "${0%/*}/run-argv"
         let report = load_sessions_report_from_path(&parent.join("sessions.toml"));
         assert!(report.error.is_some());
         assert_eq!(std::fs::read_to_string(parent).unwrap(), "keep");
+    }
+
+    #[test]
+    fn apple_memory_limits_are_checked_before_runtime_probes() {
+        for runtime in ["container", "apple", "apple-container"] {
+            let mut session = diagnostic_session(runtime);
+            for args in [
+                vec!["--memory", "8192P"],
+                vec!["-m=9223372036854775807"],
+                vec!["--shm-size=8192PiB"],
+                vec!["-m", "-1G"],
+                vec!["--memory=4G", "--memory=9223372036854775808"],
+            ] {
+                session.runtime_args = args.into_iter().map(String::from).collect();
+                let error = check_session(&session).unwrap_err();
+                assert!(matches!(error, LaunchError::InvalidSession { .. }));
+                assert!(error.to_string().contains("out of range"));
+            }
+            for value in ["8191P", "1.5 GiB", "512m", "4G", "0", "2048MB"] {
+                session.runtime_args = vec![format!("--memory={value}")];
+                validate_session(&session).unwrap();
+            }
+        }
+        for runtime in ["docker", "orbstack"] {
+            let mut session = diagnostic_session(runtime);
+            session.runtime_args = vec!["--memory=8192P".into()];
+            validate_session(&session).unwrap();
+        }
     }
 
     #[test]

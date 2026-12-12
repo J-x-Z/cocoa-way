@@ -273,6 +273,7 @@ fn rebase_positions(table: &mut Table, next: &mut usize) {
 }
 
 pub(super) fn append(path: &Path, session: &ContainerSession) -> io::Result<ProfileId> {
+    super::validate_memory_limits(session).map_err(invalid)?;
     transaction(path, |document| {
         let sessions = decode(document)?;
         super::validate_profile_name(session, &sessions, None)?;
@@ -330,6 +331,7 @@ pub(super) fn append(path: &Path, session: &ContainerSession) -> io::Result<Prof
 }
 
 pub(super) fn replace(path: &Path, id: ProfileId, session: &ContainerSession) -> io::Result<()> {
+    super::validate_memory_limits(session).map_err(invalid)?;
     transaction(path, |document| {
         let index = position(document, id)?;
         if session.id.is_saved() && session.id != id {
@@ -405,6 +407,19 @@ mod tests {
         let path = directory.path().join("sessions.toml");
         std::fs::write(&path, "# keep this comment\nsetting = 'keep'\n\n[[session]] # inline header\nname = 'Alpha'\nimage = 'test:latest'\ncustom = 'preserved'\ncommand = '''echo hello\n[[session]]\n'''\n[session.extension]\nflag = true\n\n[[session]]\nname = 'Beta'\nimage = 'other:latest'\naudio = false\n\n[settings]\ncolor = 'green' # keep this too\n").unwrap();
         (directory, path)
+    }
+
+    #[test]
+    fn out_of_range_apple_memory_does_not_modify_profiles() {
+        let (_directory, path) = fixture();
+        let mut session = load(&path).unwrap().remove(0);
+        let original = std::fs::read(&path).unwrap();
+        session.runtime = "container".into();
+        session.runtime_args = vec!["--shm-size".into(), "8192P".into()];
+        assert!(replace(&path, session.id, &session).is_err());
+        session.name = "New profile".into();
+        assert!(append(&path, &session).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]
