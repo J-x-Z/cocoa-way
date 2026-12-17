@@ -69,8 +69,8 @@ sha = "88b783939ccdbabad21b9a37510aed7fad5f2e60"
 # This archive matches the published source tag, not subsequent Formula metadata.
 # The tag is unsigned, so this checksum is integrity evidence,
 # not an independent publisher signature.
-version = "2.1.4"
-url = "https://github.com/J-x-Z/cocoa-way/archive/refs/tags/v2.1.4.tar.gz"
-sha256 = "b66dc4d365f1f6c5782b7fb70a2c6cfb888936f5bf75d04445a94171dabe6529"
-tag_object = "69b3c7af16d42745f8f02dfb1e9cde3697445ed8"
-commit = "9c1493205de41019400d031d4acd538b3ebf268f"
+version = "2.1.5"
+url = "https://github.com/J-x-Z/cocoa-way/archive/refs/tags/v2.1.5.tar.gz"
+sha256 = "cee551e61173b0d3727cfe60899c16b94fb2f2c8488faa3206d3d02da1f41739"
+tag_object = "25bbea3b7bd0cbee1781aa63ee0435490bab3535"
+commit = "53ed4b3f1408f535b53bda164274392f4779c4d6"
