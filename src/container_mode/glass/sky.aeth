@@ -1,0 +1,26 @@
+// A travelling caustic of three coupled light sheets. The same positions
+// are sampled by the background, the acrylic diffuser and the glass bevel.
+use field::{Field,TAU};
+extern "C" {fn sin(v:f64)->f64;fn cos(v:f64)->f64;}
+pub const LAYERS:u32=3;
+pub const SAMPLES:u32=96;
+pub const SKY_WORDS:u32=LAYERS*(SAMPLES+1)*2;
+pub fn sky(out:*f32,f:*Field,time:f64) {
+    let mut i:u32=0;
+    while i<LAYERS {
+        let l:f64=i as f64;
+        let phase:f64=time*(0.127+0.024*l)+f.wave[1+i]*0.51;
+        let mut j:u32=0;
+        while j<=SAMPLES {
+            let x:f64=(j as f64)/(SAMPLES as f64);
+            let a:f64=0.16*sin(5.36*x-1.57+0.42*sin(phase)+l*0.6);
+            let b:f64=0.092*cos(5.8*x+phase+1.1*l);
+            let c:f64=0.046*sin(8.1*x-l*0.45+0.74*phase+f.wave[1]);
+            let base:u32=2*(i*(SAMPLES+1)+j);
+            out[base]=(0.49+0.093*l+0.036*f.wave[i+2]+a+b+c) as f32;
+            out[base+1]=(0.151*sin(6.3*x+0.73*phase+l)+0.033*f.wave[2+i]) as f32;
+            j+=1;
+        }
+        i+=1;
+    }
+}

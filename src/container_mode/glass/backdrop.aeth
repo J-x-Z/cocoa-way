@@ -1,0 +1,32 @@
+#![no_main]
+// Native bridge for the AetherGlass field. From this directory, regenerate with:
+// aethc-native build backdrop.aeth -I . --backend c --emit-c -o backdrop.c
+use field::{field,Field};
+use sky::{sky,SKY_WORDS};
+use clockwork::opening_phase;
+use pixels::raster;
+use field::ease;
+use result::Result;
+
+#[no_mangle] pub fn cw_glass_frame(seconds:f64,out:*f32,capacity:u32)->i32 {
+    if capacity<SKY_WORDS {return 1;}
+    let f:Field=match field(6,seconds,0.0,0.0,0.0) {
+        Result::Ok(v)=>v, Result::Err(err)=>{return err;}
+    };
+    sky(out,&f as *Field,seconds);
+    0
+}
+
+// Same gather, caption fade and reveal as AetherGlass's desktop opening.
+// The AppKit controls are already built, so no DOM readiness handshake is needed.
+#[no_mangle] pub fn cw_opening_frame(seconds:f64, pixels:*u8, edge:u32,
+                                    capacity:u32, fades:*f64)->i32 {
+    if edge<128 || edge>1536 || capacity<edge*edge*4 {return -1;}
+    let v:f64=opening_phase(seconds,0.0,true);
+    if v>=1.0 {return 0;}
+    fades[0]=ease(seconds/0.16)*(1.0-ease((v-0.31)/0.69));
+    fades[1]=ease(seconds/0.36)*(1.0-ease(v/0.55));
+    fades[2]=ease((v-0.22)/0.78);
+    if raster(pixels,edge,seconds,v,6)!=0 {return -1;}
+    1
+}

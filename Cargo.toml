@@ -1,6 +1,6 @@
 [package]
 name = "cocoa-way"
-version = "2.1.4"
+version = "2.1.5"
 edition = "2024"
 license = "GPL-3.0-only"
 default-run = "cocoa-way"
@@ -17,7 +17,7 @@ serde_json = "1.0.157"
 sha2 = "=0.10.9"
 block2 = "=0.5.1"
 objc2 = { version = "=0.5.3", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSData", "NSString"] }
+objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSData", "NSString", "NSTimer"] }
 objc2-metal = { version = "=0.2.2", default-features = false, features = [
     "std", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer",
     "MTLCommandEncoder", "MTLLibrary", "MTLRenderPipeline",
@@ -27,6 +27,7 @@ objc2-metal = { version = "=0.2.2", default-features = false, features = [
 objc2-app-kit = { version = "=0.2.2", default-features = false, features = [
     "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
     "NSWindow", "NSScreen", "NSAlert", "NSView", "NSGraphics",
+    "NSAccessibility", "NSAppearance", "NSBezierPath", "NSCell", "NSGradient", "NSWorkspace", "NSFontDescriptor",
     "NSControl", "NSText", "NSTextField", "NSSecureTextField",
     "NSButton", "NSPopUpButton", "NSScrollView", "NSTextView", "NSFont", "NSBox", "NSColor",
     "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
@@ -35,7 +36,7 @@ objc2-app-kit = { version = "=0.2.2", default-features = false, features = [
     "NSPasteboard",
     "NSBitmapImageRep", "NSImageRep",
     "NSCursor",
-    "NSImage",
+    "NSImage", "NSVisualEffectView",
     "NSEvent", "NSRunningApplication", "block2", "libc",
 ] }
 objc2-quartz-core = { version = "=0.2.2", default-features = false, features = [
@@ -50,6 +51,7 @@ wayland-client = { version = "0.31", default-features = false }
 tempfile = "3.8"
 
 [build-dependencies]
+cc = "1"
 pkg-config = "0.3"
 
 [patch.crates-io]

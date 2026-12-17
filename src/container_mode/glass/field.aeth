@@ -1,0 +1,86 @@
+// A time-parameterized pure state. No sampling noise or device-dependent
+// frame history. The same inputs render the same frame after a suspension.
+use quantum::{QuantumGate,QuantumState,quantum_state_new,quantum_state_free,
+    quantum_apply,quantum_expect,Q_RY,Q_RZ,Q_RX,Q_CX,Q_CZ,q_abs2};
+use result::Result;
+extern "C" {
+    fn sin(v:f64)->f64;
+    fn cos(v:f64)->f64;
+    fn sqrt(v:f64)->f64;
+}
+
+pub const TAU:f64=6.283185307179586;
+pub struct Field {
+    count:u32, norm:f64,
+    z:[f64;6], x:[f64;6], y:[f64;6],
+    wave:[f64;12]
+}
+
+pub fn clamp(v:f64,a:f64,b:f64)->f64 {
+    if v<a {return a;}
+    if v>b {return b;}
+    v
+}
+
+pub fn ease(v:f64)->f64 {
+    let k:f64=clamp(v,0.0,1.0);
+    k*k*(3.0-2.0*k)
+}
+
+fn gate(s:*QuantumState,k:i32,q:u32,c:u32,a:f64)->Result<(),i32> {
+    let err:i32=quantum_apply(s,QuantumGate{kind:k,target:q,control:c,angle:a});
+    if err!=0 {return Result::Err(err);}
+    Result::Ok(())
+}
+
+fn evolve(s:*QuantumState, time:f64, px:f64, py:f64, drive:f64)->Result<Field,i32> {
+    let n:u32=s.qubits;
+    let mut q:u32=0;
+    while q<n {
+        let w:f64=q as f64;
+        let u:f64=time*(0.41+0.067*w)+1.79*w+px*0.41;
+        gate(s,Q_RY,q,0,1.26+0.92*sin(u)+drive*0.34)?;
+        gate(s,Q_RZ,q,0,0.69*w+0.85*cos(1.13*u)+py*0.52)?;
+        q+=1;
+    }
+    // The 1-qubit path intentionally has no two-wire instructions.
+    q=1;
+    while q<n {
+        let op:i32=if (q&1)==1 {Q_CX} else {Q_CZ};
+        gate(s,op,q,q-1,0.0)?;
+        q+=1;
+    }
+    if n>2 {gate(s,Q_CZ,0,n-1,0.0)?;}
+    let mut f:Field=Field{count:n,norm:0.0,z:[0.0;6],x:[0.0;6],y:[0.0;6],wave:[0.0;12]};
+    q=0;
+    while q<n {
+        gate(s,Q_RX,q,0,0.56*sin(0.53*time+(q as f64)+py)+0.31*drive)?;
+        gate(s,Q_RY,q,0,0.47*cos(0.36*time+1.3*(q as f64)-px))?;
+        f.z[q]=quantum_expect(s,q,0)?;
+        f.x[q]=quantum_expect(s,q,1)?;
+        f.y[q]=quantum_expect(s,q,2)?;
+        q+=1;
+    }
+    let mut i:u64=0;
+    while i<s.length {f.norm+=q_abs2(s.amplitudes[i]);i+=1;}
+    if !(f.norm>=0.99999999 && f.norm<=1.00000001) {return Result::Err(406);}
+    // Project each reduced Bloch vector onto a different direction. Reuse
+    // projections, never additional hidden qubits, for the 1..5 wire modes.
+    q=0;
+    while q<12 {
+        let a:u32=q%n;
+        let b:u32=(q+1)%n;
+        let axis:f64=0.91*(q as f64);
+        f.wave[q]=0.72*f.z[a]+0.50*(f.x[b]*cos(axis)+f.y[b]*sin(axis));
+        q+=1;
+    }
+    Result::Ok(f)
+}
+
+pub fn field(n:u32,time:f64,px:f64,py:f64,drive:f64)->Result<Field,i32> {
+    if n<1 || n>6 {return Result::Err(401);}
+    let s:*QuantumState=quantum_state_new(n,6)?;
+    let result:Result<Field,i32>=evolve(s,time,px,py,drive);
+    quantum_state_free(s);
+    result
+}

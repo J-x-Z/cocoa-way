@@ -1,0 +1,161 @@
+// Native alpha surface. The same Fourier samples feed Canvas in the web
+// version. Pixels are top-down, premultiplied BGRA for all three desktops.
+use field::{Field,field,clamp,ease};
+use result::Result;
+use launch::threads;
+extern "C" {
+    fn memset(p:*void,value:i32,n:usize)->*void;
+    fn sqrt(v:f64)->f64;
+    fn floor(v:f64)->f64;
+}
+struct Surface {data:*u8,edge:u32,unit:f64,scale:f64}
+struct Ink {r:f64,g:f64,b:f64}
+struct Spot {x:f64,y:f64,l:f64}
+
+fn add(a:u8,b:u32)->u8 {
+    let v:u32=(a as u32)+b;
+    if v>=255 {return 255;}
+    v as u8
+}
+fn blend(s:*Surface,x:i32,y:i32,c:Ink,light:f64) {
+    if (x as u32)>=s.edge || (y as u32)>=s.edge || light<0.5 {return;}
+    // Fade to zero before the square window's boundary, also leaving a
+    // narrow clear area for the two captions as the coil passes through.
+    let dx:f64=2.0*(x as f64)/(s.edge as f64)-1.0;
+    let dy:f64=2.0*(y as f64)/(s.edge as f64)-1.0;
+    let frame:f64=ease((0.94-dx*dx-dy*dy)/0.53);
+    let text:f64=ease((dx*dx*4.9+(dy-0.406)*(dy-0.406)*34.0-0.22)/0.94);
+    let weight:f64=light*frame*(0.045+0.955*text);
+    if weight<0.5 {return;}
+    let p:*u8=s.data+4*((y as u32)*s.edge+(x as u32));
+    p[0]=add(p[0],(weight*c.b+0.5) as u32);
+    p[1]=add(p[1],(weight*c.g+0.5) as u32);
+    p[2]=add(p[2],(weight*c.r+0.5) as u32);
+    p[3]=add(p[3],(weight+0.5) as u32);
+}
+fn color(j:u32)->Ink {
+    let a:u32=j%6;
+    if a==0 {return Ink{r:0.12,g:0.97,b:0.39};}
+    if a==1 {return Ink{r:0.08,g:0.97,b:0.68};}
+    if a==2 {return Ink{r:0.45,g:1.0,b:0.28};}
+    if a==3 {return Ink{r:0.10,g:0.91,b:0.63};}
+    if a==4 {return Ink{r:0.07,g:0.99,b:0.88};}
+    Ink{r:0.03,g:0.48,b:1.0}
+}
+fn spot(s:*Surface,p:*f32)->Spot {
+    let size:f64=s.edge as f64;
+    Spot{x:size*0.5+s.unit*(p[0] as f64),y:size*0.414+s.unit*(p[1] as f64),l:p[2] as f64}
+}
+fn lerp(a:Spot,b:Spot,t:f64)->Spot {
+    Spot{x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y),l:a.l+(b.l-a.l)*t}
+}
+fn stroke(s:*Surface,a:Spot,b:Spot,c:Ink,opacity:f64) {
+    let size:f64=s.edge as f64;
+    if (a.x< -2.0 && b.x< -2.0) || (a.y< -2.0 && b.y< -2.0) ||
+       (a.x>size && b.x>size) || (a.y>size && b.y>size) {return;}
+    let dx:f64=b.x-a.x;
+    let dy:f64=b.y-a.y;
+    let d:f64=sqrt(dx*dx+dy*dy);
+    let n:u32=(d as u32)+1;
+    let w:f64=opacity*d/(n as f64)*s.scale;
+    let mut i:u32=0;
+    while i<n {
+        let t:f64=((i as f64)+0.5)/(n as f64);
+        let p:Spot=lerp(a,b,t);
+        if p.x>=0.0 && p.y>=0.0 && p.x<size && p.y<size {
+            let x:i32=p.x as i32;
+            let y:i32=p.y as i32;
+            let u:f64=p.x-(x as f64);
+            let v:f64=p.y-(y as f64);
+            let a:f64=w*p.l;
+            blend(s,x,y,c,a*(1.0-u)*(1.0-v));
+            blend(s,x+1,y,c,a*u*(1.0-v));
+            blend(s,x,y+1,c,a*(1.0-u)*v);
+            blend(s,x+1,y+1,c,a*u*v);
+        }
+        i+=1;
+    }
+}
+fn photon(s:*Surface,head:Spot,strength:f64) {
+    let r:f64=s.scale*23.0;
+    let radius:i32=(r as i32)+1;
+    let mut y:i32= -radius;
+    let blue:Ink=Ink{r:0.02,g:0.38,b:1.0};
+    let core:Ink=Ink{r:0.92,g:1.0,b:1.0};
+    while y<=radius {
+        let mut x:i32= -radius;
+        while x<=radius {
+            let px:i32=(head.x as i32)+x;
+            let py:i32=(head.y as i32)+y;
+            let dx:f64=(px as f64)-head.x;
+            let dy:f64=(py as f64)-head.y;
+            let d:f64=(dx*dx+dy*dy)/(r*r);
+            if d<1.0 {
+                let a:f64=(1.0-d)/(1.0+38.0*d);
+                blend(s,px,py,blue,strength*260.0*a);
+                if d<0.016 {blend(s,px,py,core,strength*340.0*(1.0-d/0.016));}
+            }
+            x+=1;
+        }
+        y+=1;
+    }
+}
+fn tail(s:*Surface,row:*f32,steps:u32,t:f64,j:u32) {
+    let travel:f64=t*(0.12+0.023*((j%7) as f64))+(j as f64)*0.618033989;
+    let v:f64=(travel-floor(travel))*(steps as f64);
+    let mut i:u32=v as u32;
+    let a:Spot=spot(s,row+3*i);
+    let b:Spot=spot(s,row+3*i+3);
+    let head:Spot=lerp(a,b,v-(i as f64));
+    let mut previous:Spot=head;
+    let count:u32=steps/7;
+    let mut n:u32=0;
+    while n<count {
+        let p:Spot=spot(s,row+3*i);
+        let dx:f64=p.x-previous.x;
+        let dy:f64=p.y-previous.y;
+        if dx*dx+dy*dy>0.5*s.unit*s.unit {break;}
+        let weight:f64=1.0-(n as f64)/(count as f64);
+        // Light-blue hot core with a longer electric-blue trace.
+        stroke(s,previous,p,Ink{r:0.04,g:0.38,b:1.0},430.0*weight);
+        previous=p;
+        i=if i==0 {steps-1} else {i-1};
+        n+=1;
+    }
+    photon(s,head,clamp(head.l*1.8,0.0,1.0));
+}
+pub fn raster(bytes:*u8,edge:u32,time:f64,phase:f64,wires:u32)->i32 {
+    if bytes==0 as *u8 || edge<128 || edge>1536 {return 1;}
+    memset(bytes as *void,0,(edge*edge*4) as usize);
+    let f:Field=match field(wires,time,0.0,0.0,0.0) {
+        Result::Ok(v)=>v,Result::Err(code)=>{return code;}
+    };
+    let mut x:[f64;12]=[0.0;12];x[10]=time;x[11]=phase;
+    let mut buffer:[f32;18334]=[0.0;18334];
+    let out:*f32=&mut buffer[0] as *f32;
+    let steps:u32=144;
+    let count:u32=42;
+    threads(out,&f as *Field,&mut x[0] as *f64,steps,count);
+    let side:f64=edge as f64;
+    let surface:Surface=Surface{data:bytes,edge:edge,unit:side*0.220,scale:side/560.0};
+    let s:*Surface=&surface as *Surface;
+    let mut j:u32=0;
+    while j<count {
+        let row:*f32=out+64+3*(steps+1)*j;
+        let mut a:Spot=spot(s,row);
+        let c:Ink=color(j);
+        let mut i:u32=1;
+        while i<=steps {
+            let b:Spot=spot(s,row+i*3);
+            stroke(s,a,b,c,108.0+23.0*((j%4) as f64));
+            a=b;i+=1;
+        }
+        j+=1;
+    }
+    j=0;
+    while j<count {
+        tail(s,out+64+3*(steps+1)*j,steps,time,j);
+        j+=3;
+    }
+    0
+}

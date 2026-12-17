@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-2.1.4-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
+[![Version](https://img.shields.io/badge/version-2.1.5-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
 [![Build Status](https://github.com/J-x-Z/cocoa-way/actions/workflows/release.yml/badge.svg)](https://github.com/J-x-Z/cocoa-way/actions)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -32,7 +32,7 @@ Version 2.1 adds an opt-in interactive desktop background, event-driven Wayland 
 
 Version 2.1.1 focuses on startup diagnostics, clearer native controls, language settings, bounded client dispatch, and safer application and rendering lifecycles. End-to-end input and display latency remains under investigation; this update does not claim to eliminate it.
 
-Version 2.1.4 checks Apple Container memory limits before launch, improves Waypipe discovery across the app and shell, and updates the JSON parser. Existing profiles keep their configured executables.
+**2.1.5** fixes a texture budget limit that could leave large Rootless Firefox windows stuck on the first frame on Retina displays. The native panel now groups actions by status, shows how to recover a missing image, and lets you switch between a dynamic and static backdrop. The Dock and Finder use the same rounded icon.
 
 ## Demo
 

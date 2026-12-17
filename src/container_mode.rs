@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::declare_class;
 use objc2::mutability::MainThreadOnly;
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{ClassType, DeclaredClass, msg_send, msg_send_id, sel};
 use objc2_app_kit::{
@@ -32,8 +32,12 @@ use crate::runtime_commands::action_targets::{
 };
 use crate::runtime_paths::{build_child_path, find_command_path, shell_single_quote};
 
+mod applications;
 mod command_cache;
+mod components;
+mod dashboard;
 mod displays;
+mod glass;
 mod native_layout;
 mod panel_shell;
 mod runtime_quick_controls;
@@ -110,7 +114,7 @@ const NAV_ACTIVITY: usize = 7;
 const NAV_COMMANDS: usize = 8;
 const NAV_RUNNING: usize = 9;
 
-const PANEL_MIN_WIDTH: f64 = panel_shell::SIDEBAR_WIDTH + LIST_MIN_WIDTH + DETAIL_MIN_WIDTH;
+const PANEL_MIN_WIDTH: f64 = 1000.0;
 const PANEL_MIN_HEIGHT: f64 = 568.0;
 const LIST_MIN_WIDTH: f64 = 344.0;
 const DETAIL_MIN_WIDTH: f64 = 444.0;
@@ -208,6 +212,9 @@ struct VolumeMetadata {
 struct TrackedScrollView {
     pointer: usize,
     key: String,
+    // AppKit resizes a non-flipped clip view before windowDidResize. Frame-based
+    // panels need the previous viewport to distinguish resizing from scrolling.
+    installed_height: Option<f64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -4453,7 +4460,7 @@ fn show_container_settings_dialog() {
                         crate::menu_bar::refresh_localized_menu(mtm);
                         if let Some(pointer) = *WINDOW.lock().unwrap() {
                             let window = &*(pointer as *const NSWindow);
-                            window.setTitle(&NSString::from_str(&tr("Cocoa-Way Container Mode")));
+                            window.setTitle(&NSString::from_str("Cocoa-Way"));
                         }
                         refresh_window_without_focus();
                     }
@@ -4640,8 +4647,52 @@ declare_class!(
     }
 
     unsafe impl ContainerModeHandler {
+        #[method(advanceGlass:)]
+        fn advance_glass(&self, _timer: &AnyObject) {
+            glass::advance();
+        }
+
+        #[method(replayPanelOpening:)]
+        fn replay_panel_opening(&self, sender: &NSView) {
+            if let Some(window) = sender.window() {
+                glass::play_opening(&window, false);
+            }
+        }
+
+        #[method(togglePanelSidebar:)]
+        fn toggle_panel_sidebar(&self, _sender: &AnyObject) {
+            panel_shell::toggle_sidebar();
+            unsafe { rebuild_window(); }
+        }
+
+        #[method(selectQuantumBackground:)]
+        fn select_quantum_background(&self, sender: &AnyObject) {
+            let index: isize = unsafe { msg_send![sender, selectedSegment] };
+            if matches!(index, 0 | 1) {
+                glass::set_enabled(index == 0);
+            }
+        }
+
+        #[method(windowDidBecomeKey:)]
+        fn window_did_become_key(&self, _notification: &AnyObject) {
+            glass::sync_motion();
+        }
+
+        #[method(windowDidResignKey:)]
+        fn window_did_resign_key(&self, _notification: &AnyObject) {
+            glass::pause();
+            glass::stop_opening();
+        }
+
+        #[method(windowDidChangeOcclusionState:)]
+        fn window_did_change_occlusion(&self, _notification: &AnyObject) {
+            glass::sync_motion();
+        }
+
         #[method(windowShouldClose:)]
         fn window_should_close(&self, window: &AnyObject) -> bool {
+            glass::pause();
+            glass::stop_opening();
             unsafe {
                 let _: () = msg_send![window, orderOut: None::<&AnyObject>];
             }
@@ -5502,7 +5553,7 @@ declare_class!(
         #[method(copyContainerCommand:)]
         fn copy_container_command(&self, sender: &AnyObject) {
             let tag: isize = unsafe { msg_send![sender, tag] };
-            let commands = command_items();
+            let commands = dashboard::command_items();
             let Some(command) = commands.get(tag.max(0) as usize) else {
                 show_error_alert("Command no longer exists.");
                 return;
@@ -5510,9 +5561,9 @@ declare_class!(
             unsafe {
                 let pasteboard = NSPasteboard::generalPasteboard();
                 pasteboard.clearContents();
-                pasteboard.setString_forType(&NSString::from_str(command), NSPasteboardTypeString);
+                pasteboard.setString_forType(&NSString::from_str(&command.line), NSPasteboardTypeString);
             }
-            push_activity(format!("Copied command: {}", command));
+            push_activity(format!("{}: {}", tr("Copied command"), tr(command.title)));
             unsafe { rebuild_window(); }
         }
 
@@ -5590,6 +5641,7 @@ declare_class!(
             unsafe { rebuild_window(); }
         }
 
+
         #[method(selectContainerNativeTab:)]
         fn select_container_native_tab(&self, sender: &AnyObject) {
             let index: isize = unsafe { msg_send![sender, selectedSegment] };
@@ -5653,7 +5705,12 @@ pub fn show(sender: Sender<CompositorMessage>, mtm: MainThreadMarker) {
         }
         fit_panel_to_visible_screen(window);
         install_content(window, mtm);
+        glass::stop_opening();
         window.makeKeyAndOrderFront(None);
+        if first_creation {
+            glass::play_opening(window, true);
+        }
+        glass::sync_motion();
     }
 }
 
@@ -5707,6 +5764,7 @@ unsafe fn ensure_window(mtm: MainThreadMarker) -> &'static NSWindow {
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::FullSizeContentView
         | NSWindowStyleMask::Resizable;
     let mut size = NSSize {
         width: 1180.0,
@@ -5732,8 +5790,12 @@ unsafe fn ensure_window(mtm: MainThreadMarker) -> &'static NSWindow {
             false,
         )
     };
-    window.setTitle(&NSString::from_str(&tr("Cocoa-Way Container Mode")));
+    window.setTitle(&NSString::from_str("Cocoa-Way"));
+    window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::NSWindowTitleHidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setOpaque(false);
     unsafe {
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setContentMinSize(NSSize {
             width: PANEL_MIN_WIDTH,
             height: PANEL_MIN_HEIGHT,
@@ -5754,82 +5816,21 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     *SUMMARY_FPS_LABEL.lock().unwrap() = None;
     LIVE_DISPLAY_FPS_LABELS.lock().unwrap().clear();
     displays::clear();
-    let (width, height) = content_size(window);
-    let root: Retained<NSView> = unsafe {
-        msg_send_id![mtm.alloc::<NSView>(), initWithFrame: rect(0.0, 0.0, width, height)]
-    };
-    unsafe {
-        root.setAutoresizingMask(
-            NSAutoresizingMaskOptions::NSViewWidthSizable
-                | NSAutoresizingMaskOptions::NSViewHeightSizable,
-        );
-    }
     let load_report = container_sessions::load_sessions_report();
     let sessions = load_report.sessions;
     *PROFILE_VIEW.lock().unwrap() = sessions.iter().map(|session| session.id).collect();
     let config_error = load_report.error;
-    schedule_automatic_profile_validation(&sessions);
     let handler = unsafe { ensure_handler() };
     let selected_nav = *SELECTED_NAV.lock().unwrap();
-    let selected_tab = *SELECTED_TAB.lock().unwrap();
-    let selected_session = selected_session_index(sessions.len(), selected_nav);
 
+    schedule_automatic_profile_validation(&sessions);
     if selected_nav == NAV_DISPLAYS {
         displays::install(window, &sessions, config_error.as_deref(), handler, mtm);
         return;
     }
 
-    let (sidebar_w, list_w, detail_w) = panel_pane_widths(width, selected_nav);
-    let runtime_overview_page = matches!(
-        selected_nav,
-        NAV_APPLE_CONTAINER | NAV_DOCKER | NAV_ORBSTACK
-    );
-    let toolbar_h = panel_shell::HEADER_HEIGHT;
-    let detail_x = sidebar_w + list_w;
-
-    let sidebar = add_sidebar_background(&root, sidebar_w, height, mtm);
-    let sidebar_menu = panel_shell::sidebar(&sidebar, sessions.len(), selected_nav, handler, mtm);
-    add_separator(&root, rect(sidebar_w, 0.0, 1.0, height), mtm);
-
-    add_list_toolbar(
-        &root,
-        sidebar_w,
-        height - toolbar_h,
-        list_w,
-        toolbar_h,
-        selected_nav,
-        handler,
-        mtm,
-    );
-    add_separator(&root, rect(sidebar_w, height - toolbar_h, list_w, 1.0), mtm);
-    if !runtime_overview_page {
-        add_separator(
-            &root,
-            rect(
-                detail_x,
-                panel_shell::FOOTER_HEIGHT,
-                1.0,
-                height - panel_shell::FOOTER_HEIGHT,
-            ),
-            mtm,
-        );
-    }
-
-    let overview_summary_height = panel_shell::FOOTER_HEIGHT;
-    let scroll_frame = rect(
-        sidebar_w + 1.0,
-        overview_summary_height,
-        list_w - 1.0,
-        height - toolbar_h - overview_summary_height,
-    );
-    let scroll = unsafe { NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), scroll_frame) };
-    unsafe {
-        scroll.setHasVerticalScroller(true);
-        scroll.setHasHorizontalScroller(false);
-        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewHeightSizable);
-    }
-
-    let row_height = 180.0;
+    let selected_session = selected_session_index(sessions.len(), selected_nav);
+    let selected_tab = *SELECTED_TAB.lock().unwrap();
     let recovery_profiles = STOPPABLE_PROFILES
         .lock()
         .unwrap()
@@ -5837,6 +5838,69 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
         .filter(|profile| !sessions.iter().any(|session| session.id == profile.id))
         .cloned()
         .collect::<Vec<_>>();
+    let empty_library = recovery_profiles.is_empty()
+        && config_error.is_none()
+        && ((selected_nav == NAV_SESSIONS && sessions.is_empty())
+            || (selected_nav == NAV_RUNNING && active_sessions_snapshot().is_empty()));
+    let (width, height) = content_size(window);
+    let compact = panel_shell::compact();
+    let (chrome, list_w, detail_w) = panel_pane_widths(width, selected_nav, compact);
+    let single_page = empty_library || !panel_shell::split(selected_nav);
+    let toolbar_h = panel_shell::HEADER_HEIGHT;
+    let gap = if panel_shell::split(selected_nav) {
+        panel_shell::GAP
+    } else {
+        0.0
+    };
+    let shell = panel_shell::Shell::new(window, sessions.len(), selected_nav, handler, mtm);
+    let root = &*shell.main;
+    let height = height - panel_shell::TOP - panel_shell::EDGE;
+    let width = width - chrome + gap;
+    let list_w = if single_page { width } else { list_w };
+    let detail_x = list_w + gap;
+    let footer_h = panel_shell::FOOTER_HEIGHT;
+    let _ = panel_shell::lens(root, rect(0.0, footer_h, list_w, height - footer_h), mtm);
+    if !single_page {
+        let _ = panel_shell::lens(
+            root,
+            rect(detail_x, footer_h, detail_w, height - footer_h),
+            mtm,
+        );
+    }
+
+    add_list_toolbar(
+        root,
+        0.0,
+        height - toolbar_h,
+        list_w,
+        toolbar_h,
+        selected_nav,
+        handler,
+        mtm,
+    );
+    add_separator(
+        root,
+        rect(20.0, height - toolbar_h, list_w - 40.0, 1.0),
+        mtm,
+    );
+
+    let overview_summary_height = panel_shell::FOOTER_HEIGHT;
+    let scroll_frame = rect(
+        0.0,
+        overview_summary_height + panel_shell::EDGE,
+        list_w,
+        height - toolbar_h - overview_summary_height - panel_shell::EDGE,
+    );
+    let scroll = unsafe { NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), scroll_frame) };
+    unsafe {
+        scroll.setDrawsBackground(false);
+        scroll.setAutohidesScrollers(true);
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(false);
+        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewHeightSizable);
+    }
+
+    let row_height = applications::ROW_HEIGHT;
     let viewport = unsafe { scroll.contentSize() };
     let content_w = viewport.width;
     let min_page_height = match selected_nav {
@@ -5849,13 +5913,18 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
         NAV_COMMANDS => 1080.0,
         _ => height - toolbar_h,
     };
-    let content_height = ((sessions.len() + recovery_profiles.len()).max(1) as f64 * row_height
-        + if recovery_profiles.is_empty() {
-            18.0
-        } else {
-            120.0
-        })
-    .max(min_page_height);
+    let content_height = if empty_library {
+        viewport.height
+    } else {
+        (sessions.len().max(1) as f64 * row_height
+            + recovery_profiles.len() as f64 * 180.0
+            + if recovery_profiles.is_empty() {
+                18.0
+            } else {
+                120.0
+            })
+        .max(min_page_height)
+    };
     let content: Retained<NSView> = unsafe {
         msg_send_id![mtm.alloc::<NSView>(), initWithFrame: rect(0.0, 0.0, content_w, content_height)]
     };
@@ -5877,9 +5946,9 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
             mtm,
         );
     } else if selected_nav == NAV_ACTIVITY {
-        add_activity_list(&content, content_w, content_height, mtm);
+        dashboard::activity(&content, content_w, content_height, mtm);
     } else if selected_nav == NAV_COMMANDS {
-        add_commands_list(&content, content_w, content_height, handler, mtm);
+        dashboard::commands(&content, content_w, content_height, handler, mtm);
     } else if !matches!(selected_nav, NAV_SESSIONS | NAV_RUNNING) {
         add_placeholder_list(
             &content,
@@ -5900,13 +5969,8 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
         );
     } else if let Some(error) = config_error.as_deref() {
         add_config_error_list(&content, content_w, content_height, error, handler, mtm);
-    } else if selected_nav == NAV_RUNNING
-        && active_sessions_snapshot().is_empty()
-        && recovery_profiles.is_empty()
-    {
-        add_running_empty_list(&content, content_w, content_height, mtm);
-    } else if sessions.is_empty() {
-        add_session_empty_list(&content, content_w, content_height, handler, mtm);
+    } else if empty_library {
+        applications::empty(&content, selected_nav == NAV_RUNNING, handler, mtm);
     } else {
         let visible_sessions = sessions
             .iter()
@@ -5916,25 +5980,23 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
         let visible_count = visible_sessions.len();
         for (row, (index, session)) in visible_sessions.into_iter().enumerate() {
             let y = content_height - ((row + 1) as f64 * row_height);
-            unsafe {
-                add_session_row(
-                    &content,
-                    session,
-                    index,
-                    selected_session == Some(index),
-                    session_state(index),
-                    y,
-                    content_w,
-                    handler,
-                    mtm,
-                );
-            }
+            applications::row(
+                &content,
+                session,
+                index,
+                selected_session == Some(index),
+                session_state(index).as_ref(),
+                y,
+                content_w,
+                handler,
+                mtm,
+            );
         }
         for (row, profile) in recovery_profiles.iter().enumerate() {
             add_owned_recovery_row(
                 &content,
                 content_w,
-                content_height - (visible_count + row + 1) as f64 * row_height,
+                content_height - visible_count as f64 * row_height - (row + 1) as f64 * 180.0,
                 profile,
                 handler,
                 mtm,
@@ -5959,21 +6021,17 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
         *LIST_SCROLL_VIEW.lock().unwrap() = Some(TrackedScrollView {
             pointer: (&*scroll as *const NSScrollView) as usize,
             key: scroll_key,
+            installed_height: Some(viewport.height),
         });
     }
     unsafe {
         root.addSubview(&scroll);
     }
-    if runtime_overview_page {
+    if single_page {
         *DETAIL_SCROLL_VIEW.lock().unwrap() = None;
-        add_separator(
-            &root,
-            rect(sidebar_w, overview_summary_height, list_w, 1.0),
-            mtm,
-        );
     } else {
         add_detail_panel(
-            &root,
+            root,
             detail_x,
             0.0,
             detail_w,
@@ -5987,26 +6045,7 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
             mtm,
         );
     }
-    panel_shell::footer(
-        &root,
-        rect(
-            sidebar_w,
-            0.0,
-            width - sidebar_w,
-            panel_shell::FOOTER_HEIGHT,
-        ),
-        mtm,
-    );
-    add_separator(
-        &root,
-        rect(
-            sidebar_w,
-            panel_shell::FOOTER_HEIGHT,
-            width - sidebar_w,
-            1.0,
-        ),
-        mtm,
-    );
+    panel_shell::footer(root, rect(0.0, 0.0, width, footer_h), mtm);
     unsafe {
         for view in root.subviews().iter() {
             let frame = view.frame();
@@ -6017,54 +6056,43 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
             }
         }
     }
-    window.setContentView(Some(&root));
+    window.setContentView(Some(&shell.root));
     unsafe {
-        root.layoutSubtreeIfNeeded();
+        shell.root.layoutSubtreeIfNeeded();
     }
-    sidebar_menu.reflow();
+    shell.sidebar.reflow();
 }
 
 fn add_sidebar_background(
     parent: &NSView,
-    width: f64,
-    height: f64,
+    frame: NSRect,
+    compact: bool,
     mtm: MainThreadMarker,
 ) -> Retained<NSView> {
-    let frame = rect(0.0, 0.0, width, height);
-    let content: Retained<NSView> =
-        unsafe { msg_send_id![mtm.alloc::<NSView>(), initWithFrame: frame] };
+    if !compact {
+        let _ = panel_shell::lens(parent, frame, mtm);
+    }
+    let content = panel_shell::framed_host(parent, frame, mtm);
     unsafe {
         content.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewHeightSizable);
     }
-
-    if let Some(glass_class) = AnyClass::get("NSGlassEffectView") {
-        let glass: Allocated<NSView> = unsafe { msg_send_id![glass_class, alloc] };
-        let glass: Retained<NSView> = unsafe { msg_send_id![glass, initWithFrame: frame] };
-        unsafe {
-            let _: () = msg_send![&*glass, setStyle: 0isize];
-            let _: () = msg_send![&*glass, setCornerRadius: 0.0f64];
-            let _: () = msg_send![&*glass, setContentView: &*content];
-            glass.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewHeightSizable);
-            parent.addSubview(&glass);
-        }
-    } else {
-        unsafe {
-            parent.addSubview(&content);
-        }
-    }
-
     content
 }
 
-fn selected_session_index(_session_count: usize, selected_nav: usize) -> Option<usize> {
+fn selected_session_index(session_count: usize, selected_nav: usize) -> Option<usize> {
     if !matches!(selected_nav, NAV_SESSIONS | NAV_RUNNING) {
         return None;
     }
     let id = *SELECTED_SESSION.lock().unwrap();
-    let index = id.and_then(view_index)?;
-    if selected_nav == NAV_RUNNING && active_session(index).is_none() {
-        return None;
+    let visible = |index| selected_nav == NAV_SESSIONS || active_session(index).is_some();
+    if let Some(index) = id.and_then(view_index).filter(|&index| visible(index)) {
+        return Some(index);
     }
+    // The first visible profile is a preview, never a launch. Don't carry
+    // another profile's Logs/Terminal tab into this automatic selection.
+    let index = (0..session_count).find(|&index| visible(index))?;
+    *SELECTED_SESSION.lock().unwrap() = profile_id_at(index);
+    *SELECTED_TAB.lock().unwrap() = 0;
     Some(index)
 }
 
@@ -6131,19 +6159,16 @@ fn fit_panel_to_visible_screen(window: &NSWindow) {
     }
 }
 
-fn panel_pane_widths(width: f64, nav: usize) -> (f64, f64, f64) {
-    let sidebar = panel_shell::SIDEBAR_WIDTH;
+fn panel_pane_widths(width: f64, nav: usize, compact: bool) -> (f64, f64, f64) {
+    let sidebar = panel_shell::chrome_width(width, nav, compact);
     let available = (width - sidebar).max(0.0);
-    if matches!(
-        nav,
-        NAV_DISPLAYS | NAV_APPLE_CONTAINER | NAV_DOCKER | NAV_ORBSTACK
-    ) {
+    if !panel_shell::split(nav) {
         return (sidebar, available, 0.0);
     }
     let preferred_list = if matches!(nav, NAV_IMAGES | NAV_VOLUMES | NAV_DISPLAYS) {
         (available * 0.46).clamp(440.0, 560.0)
     } else {
-        (available * 0.39).clamp(380.0, 470.0)
+        (available * 0.34).clamp(LIST_MIN_WIDTH, 412.0)
     };
     let list = preferred_list.min((available - DETAIL_MIN_WIDTH).max(0.0));
     (sidebar, list, available - list)
@@ -6220,64 +6245,6 @@ fn add_list_toolbar(
         selected_nav,
         handler,
         mtm,
-    );
-}
-
-fn add_session_empty_list(
-    parent: &NSView,
-    width: f64,
-    content_height: f64,
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    let center_y = (content_height * 0.52).max(250.0);
-    add_label(
-        parent,
-        &tr("No Applications"),
-        rect(34.0, center_y, width - 68.0, 34.0),
-        mtm,
-        TextStyle::Title,
-    );
-    add_label(
-        parent,
-        &tr(
-            "Add a Wayland application or desktop with your preferred container image and launch command.",
-        ),
-        rect(34.0, center_y - 68.0, width - 68.0, 60.0),
-        mtm,
-        TextStyle::Body,
-    );
-    let add = add_button(
-        parent,
-        &tr("New Application"),
-        rect(34.0, center_y - 110.0, 150.0, 30.0),
-        handler,
-        sel!(addContainerSession:),
-        mtm,
-    );
-    unsafe {
-        let _: () = msg_send![&*add, setToolTip:
-            &*NSString::from_str(&tr("Create a custom Container Mode application"))];
-    }
-}
-
-fn add_running_empty_list(parent: &NSView, width: f64, content_height: f64, mtm: MainThreadMarker) {
-    let center_y = (content_height * 0.52).max(250.0);
-    add_label(
-        parent,
-        &tr("No Running Applications"),
-        rect(34.0, center_y, width - 68.0, 34.0),
-        mtm,
-        TextStyle::Title,
-    );
-    add_label(
-        parent,
-        &tr(
-            "Launch an application profile to create an instance. Active containers, Waypipe workers, and display attachments will appear here.",
-        ),
-        rect(34.0, center_y - 62.0, width - 68.0, 54.0),
-        mtm,
-        TextStyle::Body,
     );
 }
 
@@ -6416,220 +6383,6 @@ fn add_config_error_list(
     }
 }
 
-fn add_activity_list(parent: &NSView, width: f64, content_height: f64, mtm: MainThreadMarker) {
-    let activity = activity_snapshot();
-    let tasks = operation_tasks_snapshot();
-    let mut y = content_height - 58.0;
-    add_label(
-        parent,
-        &tr("Performance"),
-        rect(34.0, y, width - 68.0, 24.0),
-        mtm,
-        TextStyle::Title,
-    );
-    y -= 44.0;
-    add_card(parent, rect(24.0, y - 174.0, width - 48.0, 204.0), mtm);
-    if let Some(snapshot) = performance_snapshot() {
-        add_label(
-            parent,
-            &format!(
-                "Render {:.1} fps  |  commits {:.1}/s  |  late {:.1}/s",
-                snapshot.redraw_fps, snapshot.commits_per_second, snapshot.late_redraws_per_second
-            ),
-            rect(38.0, y + 2.0, width - 76.0, 20.0),
-            mtm,
-            TextStyle::Body,
-        );
-        add_label(
-            parent,
-            &format!(
-                "Max redraw wait {:.1} ms  |  input -> CPU submit (estimate) {}",
-                snapshot.max_redraw_wait_ms,
-                snapshot
-                    .input_to_present_ms
-                    .map(|value| format!("{value:.1} ms"))
-                    .unwrap_or_else(|| "waiting".into()),
-            ),
-            rect(38.0, y - 26.0, width - 76.0, 18.0),
-            mtm,
-            TextStyle::Caption,
-        );
-        add_label(
-            parent,
-            &format!(
-                "Scene {} tile(s)  |  dirty {}  |  callbacks {}",
-                snapshot.tiles,
-                if snapshot.dirty { "yes" } else { "no" },
-                snapshot.pending_frame_callbacks
-            ),
-            rect(38.0, y - 50.0, width - 76.0, 18.0),
-            mtm,
-            TextStyle::Caption,
-        );
-    } else {
-        add_label(
-            parent,
-            &tr(
-                "No performance sample yet. Launch an application or wait for the next render tick.",
-            ),
-            rect(38.0, y - 8.0, width - 76.0, 36.0),
-            mtm,
-            TextStyle::Caption,
-        );
-    }
-    let resources = crate::diagnostics::resource_snapshot();
-    let resource_line = if resources.available {
-        format!(
-            "Apple containers {}  |  CPU {}  |  memory {:.2} / {:.2} GiB",
-            resources.containers.len(),
-            resources
-                .total_cpu_percent
-                .map(|value| format!("{value:.1}%"))
-                .unwrap_or_else(|| "sampling".into()),
-            crate::diagnostics::bytes_to_gib(resources.total_memory_usage_bytes),
-            crate::diagnostics::bytes_to_gib(resources.total_memory_limit_bytes),
-        )
-    } else {
-        format!(
-            "Apple container resources: {}",
-            resources.error.as_deref().unwrap_or("unavailable")
-        )
-    };
-    add_label(
-        parent,
-        &resource_line,
-        rect(38.0, y - 78.0, width - 76.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    let clipboard = crate::diagnostics::clipboard_snapshot();
-    add_label(
-        parent,
-        &format!(
-            "Clipboard {}  |  H->G {}  |  G->H {}  |  errors {}",
-            clipboard.last_direction.as_deref().unwrap_or("waiting"),
-            clipboard.host_to_guest_events,
-            clipboard.guest_to_host_events,
-            clipboard.failures,
-        ),
-        rect(38.0, y - 102.0, width - 76.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    add_label(
-        parent,
-        &format!(
-            "Apple Container storage: {}",
-            resources
-                .disk_available_bytes
-                .map(|bytes| format!("{:.1} GiB free", crate::diagnostics::bytes_to_gib(bytes)))
-                .unwrap_or_else(|| "unknown".into())
-        ),
-        rect(38.0, y - 126.0, width - 76.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    y -= 236.0;
-
-    if !tasks.is_empty() {
-        add_label(
-            parent,
-            &tr("Operations"),
-            rect(34.0, y, width - 68.0, 24.0),
-            mtm,
-            TextStyle::Title,
-        );
-        y -= 40.0;
-        for task in tasks.iter().rev().take(4) {
-            let completed = task
-                .steps
-                .iter()
-                .filter(|step| step.status == TaskStepStatus::Completed)
-                .count();
-            let current = task
-                .steps
-                .iter()
-                .find(|step| {
-                    matches!(
-                        step.status,
-                        TaskStepStatus::Running | TaskStepStatus::Failed
-                    )
-                })
-                .map(|step| step.name.as_str())
-                .unwrap_or_else(|| {
-                    if task.status == TaskStatus::Completed {
-                        "Complete"
-                    } else {
-                        "Queued"
-                    }
-                });
-            add_card(parent, rect(24.0, y - 66.0, width - 48.0, 84.0), mtm);
-            add_label(
-                parent,
-                &format!("{} · {}", task.operation, task.subject),
-                rect(38.0, y - 2.0, width - 76.0, 20.0),
-                mtm,
-                TextStyle::Heading,
-            );
-            add_label(
-                parent,
-                &format!(
-                    "{} · {}/{} steps · {}",
-                    task.status.label(),
-                    completed,
-                    task.steps.len(),
-                    current
-                ),
-                rect(38.0, y - 28.0, width - 76.0, 18.0),
-                mtm,
-                TextStyle::Caption,
-            );
-            if let Some(detail) = task.detail.as_deref() {
-                add_label(
-                    parent,
-                    detail,
-                    rect(38.0, y - 52.0, width - 76.0, 18.0),
-                    mtm,
-                    TextStyle::Caption,
-                );
-            }
-            y -= 98.0;
-        }
-        y -= 16.0;
-    }
-
-    if activity.is_empty() {
-        add_label(
-            parent,
-            &tr("No recent activity"),
-            rect(34.0, y, width - 68.0, 24.0),
-            mtm,
-            TextStyle::Title,
-        );
-        return;
-    }
-
-    add_label(
-        parent,
-        &tr("Recent Activity"),
-        rect(34.0, y, width - 68.0, 24.0),
-        mtm,
-        TextStyle::Title,
-    );
-    y -= 42.0;
-    for line in activity.iter().rev().take(12) {
-        add_card(parent, rect(24.0, y - 10.0, width - 48.0, 42.0), mtm);
-        add_label(
-            parent,
-            line,
-            rect(38.0, y + 2.0, width - 76.0, 20.0),
-            mtm,
-            TextStyle::Caption,
-        );
-        y -= 52.0;
-    }
-}
-
 fn add_images_list(
     parent: &NSView,
     width: f64,
@@ -6643,34 +6396,26 @@ fn add_images_list(
     IMAGE_DELETE_ACTIONS.lock().unwrap().clear();
     IMAGE_SELECT_ACTIONS.lock().unwrap().clear();
     let selected_image = SELECTED_IMAGE.lock().unwrap().clone();
-    let mut y = content_height - 58.0;
-    add_label(
-        parent,
-        &tr("Local Images"),
-        rect(34.0, y, width - 68.0, 24.0),
-        mtm,
-        TextStyle::Title,
-    );
-    y -= 42.0;
+    let mut y = content_height - 50.0;
 
-    add_card(parent, rect(24.0, y - 140.0, width - 48.0, 170.0), mtm);
-    add_label(
+    add_card(parent, rect(20.0, y - 132.0, width - 40.0, 170.0), mtm);
+    components::section(
         parent,
-        &tr("Sources & images"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
+        "Sources & images",
+        "square.stack.3d.up",
+        rect(38.0, y + 5.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
     add_label(
         parent,
         &tr("Pull from Docker Hub, GHCR, Quay, or any OCI registry."),
-        rect(38.0, y - 28.0, width - 76.0, 30.0),
+        rect(38.0, y - 30.0, width - 76.0, 34.0),
         mtm,
         TextStyle::Caption,
     );
     add_label(
         parent,
-        &registry_summary,
+        &tr(&registry_summary),
         rect(38.0, y - 50.0, width - 76.0, 18.0),
         mtm,
         TextStyle::Caption,
@@ -6684,7 +6429,7 @@ fn add_images_list(
         } else {
             "Pull from Source..."
         },
-        rect(38.0, y - 78.0, half, 28.0),
+        rect(38.0, y - 83.0, half, 28.0),
         handler,
         sel!(pullContainerImage:),
         mtm,
@@ -6696,7 +6441,7 @@ fn add_images_list(
         } else {
             "Registry Login..."
         },
-        rect(48.0 + half, y - 78.0, half, 28.0),
+        rect(48.0 + half, y - 83.0, half, 28.0),
         handler,
         sel!(loginContainerRegistry:),
         mtm,
@@ -6704,7 +6449,7 @@ fn add_images_list(
     let build = add_button(
         parent,
         &tr("Build Example"),
-        rect(38.0, y - 114.0, half, 28.0),
+        rect(38.0, y - 118.0, half, 28.0),
         handler,
         sel!(buildSmokeContainerImage:),
         mtm,
@@ -6716,7 +6461,7 @@ fn add_images_list(
         } else {
             "Import OCI Archive..."
         },
-        rect(48.0 + half, y - 114.0, half, 28.0),
+        rect(48.0 + half, y - 118.0, half, 28.0),
         handler,
         sel!(loadContainerImage:),
         mtm,
@@ -6731,131 +6476,146 @@ fn add_images_list(
         let _: () = msg_send![&*load, setToolTip:
             &*NSString::from_str(&tr("Load an OCI image tar archive into Apple Container"))];
     }
-    y -= 202.0;
+    y -= 178.0;
 
     for inventory in inventories {
-        add_label(
+        components::inventory_header(
             parent,
             inventory.runtime,
-            rect(34.0, y, width - 68.0, 20.0),
+            inventory.runtime_key,
+            width,
+            y,
             mtm,
-            TextStyle::Heading,
         );
-        y -= 38.0;
+        y -= 40.0;
 
         for row in inventory.rows.iter().take(10) {
-            if row.reference.is_none() {
-                add_label(
+            let Some(reference) = row.reference.as_ref() else {
+                y -= components::inventory_notice(
                     parent,
                     &row.label,
-                    rect(38.0, y + 4.0, width - 76.0, 18.0),
+                    "square.stack.3d.up",
+                    width,
+                    y + 30.0,
                     mtm,
-                    TextStyle::Caption,
                 );
-                y -= 40.0;
                 continue;
-            }
+            };
             let selected = selected_image.as_ref().is_some_and(|selected| {
-                selected.reference == row.reference.clone().unwrap_or_default()
+                selected.runtime_key == inventory.runtime_key && selected.reference == *reference
             });
-            add_card(parent, rect(24.0, y - 42.0, width - 48.0, 76.0), mtm);
-            if selected {
-                add_separator(parent, rect(24.0, y - 42.0, 4.0, 76.0), mtm);
-            }
+            let frame = rect(20.0, y - 66.0, width - 40.0, 96.0);
+            panel_shell::selection(parent, frame, selected, mtm);
+            let (_, tint) = components::runtime_mark(inventory.runtime_key);
+            components::tile(
+                parent,
+                "square.stack.3d.up.fill",
+                &tint,
+                rect(32.0, y - 14.0, 32.0, 32.0),
+                mtm,
+            );
             add_label(
                 parent,
-                &row.label,
-                rect(38.0, y + 12.0, width - 76.0, 18.0),
+                reference,
+                rect(76.0, y - 1.0, width - 108.0, 21.0),
                 mtm,
-                if row.reference.is_some() {
-                    TextStyle::Mono
-                } else {
-                    TextStyle::Caption
-                },
+                TextStyle::Heading,
             );
-            if let Some(reference) = row.reference.as_ref() {
-                let select_index = {
-                    let mut actions = IMAGE_SELECT_ACTIONS.lock().unwrap();
-                    let action_index = actions.len();
-                    actions.push(SelectedImage {
-                        runtime: inventory.runtime.to_string(),
-                        runtime_key: inventory.runtime_key.to_string(),
-                        reference: reference.clone(),
-                        label: row.label.clone(),
-                    });
-                    action_index
-                };
-                add_hit_button(
-                    parent,
-                    rect(24.0, y - 42.0, width - 48.0, 76.0),
-                    select_index,
-                    handler,
-                    sel!(selectContainerImage:),
-                    mtm,
-                );
-                let create_index = {
-                    let mut actions = IMAGE_CREATE_ACTIONS.lock().unwrap();
-                    let action_index = actions.len();
-                    actions.push((inventory.runtime_key.to_string(), reference.clone()));
-                    action_index
-                };
-                let create = add_button(
-                    parent,
-                    &tr("Create Application"),
-                    rect(38.0, y - 24.0, 142.0, 28.0),
-                    handler,
-                    sel!(createContainerSessionFromImage:),
-                    mtm,
-                );
-                unsafe {
-                    let _: () = msg_send![&*create, setTag: create_index as isize];
-                    let _: () = msg_send![&*create, setToolTip:
+            let metadata = row
+                .label
+                .strip_prefix(reference)
+                .unwrap_or(&row.label)
+                .trim();
+            add_label(
+                parent,
+                metadata,
+                rect(76.0, y - 21.0, width - 108.0, 18.0),
+                mtm,
+                TextStyle::Caption,
+            );
+            let select_index = {
+                let mut actions = IMAGE_SELECT_ACTIONS.lock().unwrap();
+                let action_index = actions.len();
+                actions.push(SelectedImage {
+                    runtime: inventory.runtime.to_string(),
+                    runtime_key: inventory.runtime_key.to_string(),
+                    reference: reference.clone(),
+                    label: row.label.clone(),
+                });
+                action_index
+            };
+            let hit = add_hit_button(
+                parent,
+                frame,
+                select_index,
+                handler,
+                sel!(selectContainerImage:),
+                mtm,
+            );
+            components::identify(&hit, reference, selected);
+            let create_index = {
+                let mut actions = IMAGE_CREATE_ACTIONS.lock().unwrap();
+                let action_index = actions.len();
+                actions.push((inventory.runtime_key.to_string(), reference.clone()));
+                action_index
+            };
+            let create = add_button(
+                parent,
+                &tr("Create Application"),
+                rect(74.0, y - 56.0, 160.0, 28.0),
+                handler,
+                sel!(createContainerSessionFromImage:),
+                mtm,
+            );
+            unsafe {
+                let _: () = msg_send![&*create, setTag: create_index as isize];
+                let _: () = msg_send![&*create, setToolTip:
                         &*NSString::from_str(&tr("Create an application profile from this image"))];
-                }
-                let delete_index = {
-                    let mut actions = IMAGE_DELETE_ACTIONS.lock().unwrap();
-                    let action_index = actions.len();
-                    actions.push(ImageDeleteAction {
-                        runtime: inventory.runtime_key.to_string(),
-                        reference: reference.clone(),
-                        image_id: image_id_from_label(&row.label, reference),
-                    });
-                    action_index
-                };
-                let image_has_tag = image_reference_has_tag(reference);
-                let more = add_popup(
-                    parent,
-                    rect(190.0, y - 24.0, 112.0, 28.0),
-                    if image_has_tag {
-                        &["More…", "Remove Tag", "Delete Image"]
-                    } else {
-                        &["More…", "Delete Image"]
-                    },
-                    0,
-                    mtm,
-                );
-                unsafe {
-                    let _: () = msg_send![&*more, setTarget: handler];
-                    let _: () = msg_send![&*more, setAction: sel!(imageMoreAction:)];
-                    let _: () = msg_send![&*more, setTag: delete_index as isize];
-                    let _: () = msg_send![&*more, setToolTip:
-                        &*NSString::from_str(&tr("Remove a tag or delete the underlying image after dependency checks"))];
-                }
             }
-            y -= 86.0;
+            let delete_index = {
+                let mut actions = IMAGE_DELETE_ACTIONS.lock().unwrap();
+                let action_index = actions.len();
+                actions.push(ImageDeleteAction {
+                    runtime: inventory.runtime_key.to_string(),
+                    reference: reference.clone(),
+                    image_id: image_id_from_label(&row.label, reference),
+                });
+                action_index
+            };
+            let image_has_tag = image_reference_has_tag(reference);
+            let remove = tr("Remove Tag");
+            let delete = tr("Delete Image");
+            let tagged = ["…", remove.as_ref(), delete.as_ref()];
+            let untagged = ["…", delete.as_ref()];
+            let more = add_popup(
+                parent,
+                rect(width - 64.0, y - 56.0, 30.0, 28.0),
+                if image_has_tag { &tagged } else { &untagged },
+                0,
+                mtm,
+            );
+            unsafe {
+                panel_shell::style_more(&more);
+                let _: () = msg_send![&*more, setTarget: handler];
+                let _: () = msg_send![&*more, setAction: sel!(imageMoreAction:)];
+                let _: () = msg_send![&*more, setTag: delete_index as isize];
+                let _: () = msg_send![&*more, setToolTip:
+                        &*NSString::from_str(&tr("Remove a tag or delete the underlying image after dependency checks"))];
+            }
+            y -= 106.0;
         }
         y -= 18.0;
     }
 
-    add_label(
+    components::section(
         parent,
-        &tr("Maintenance"),
-        rect(34.0, y, width - 68.0, 20.0),
+        "Maintenance",
+        "wrench.and.screwdriver",
+        rect(24.0, y, width - 48.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
     y -= 38.0;
-    add_card(parent, rect(24.0, y - 70.0, width - 48.0, 104.0), mtm);
+    add_card(parent, rect(20.0, y - 84.0, width - 40.0, 114.0), mtm);
     add_label(
         parent,
         &tr("Delete a local image"),
@@ -6866,14 +6626,14 @@ fn add_images_list(
     add_label(
         parent,
         &tr("Destructive image cleanup is separate from creating an application profile."),
-        rect(38.0, y - 10.0, width - 76.0, 18.0),
+        rect(38.0, y - 29.0, width - 76.0, 36.0),
         mtm,
         TextStyle::Caption,
     );
     let delete = add_button(
         parent,
         &tr("Delete Image..."),
-        rect(38.0, y - 50.0, 120.0, 28.0),
+        rect(38.0, y - 67.0, 152.0, 28.0),
         handler,
         sel!(deleteContainerImage:),
         mtm,
@@ -6896,35 +6656,26 @@ fn add_volumes_list(
     VOLUME_DELETE_ACTIONS.lock().unwrap().clear();
     VOLUME_SELECT_ACTIONS.lock().unwrap().clear();
     let selected_volume = SELECTED_VOLUME.lock().unwrap().clone();
-    let mut y = content_height - 58.0;
-    add_label(
+    let mut y = content_height - 50.0;
+    add_card(parent, rect(20.0, y - 88.0, width - 40.0, 126.0), mtm);
+    components::section(
         parent,
-        &tr("Local Volumes"),
-        rect(34.0, y, width - 68.0, 24.0),
+        "Volume actions",
+        "externaldrive.badge.plus",
+        rect(38.0, y + 5.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Title,
-    );
-    y -= 42.0;
-
-    add_card(parent, rect(24.0, y - 58.0, width - 48.0, 92.0), mtm);
-    add_label(
-        parent,
-        &tr("Volume actions"),
-        rect(38.0, y + 10.0, width - 76.0, 20.0),
-        mtm,
-        TextStyle::Heading,
     );
     add_label(
         parent,
         &tr("Create persistent storage in Apple Container or the active Docker context."),
-        rect(38.0, y - 16.0, width - 76.0, 18.0),
+        rect(38.0, y - 32.0, width - 76.0, 36.0),
         mtm,
         TextStyle::Caption,
     );
     let create = add_button(
         parent,
         &tr("Create Volume..."),
-        rect(38.0, y - 52.0, 126.0, 28.0),
+        rect(38.0, y - 72.0, 158.0, 28.0),
         handler,
         sel!(createContainerVolume:),
         mtm,
@@ -6933,66 +6684,44 @@ fn add_volumes_list(
         let _: () = msg_send![&*create, setToolTip:
             &*NSString::from_str(&tr("Create a named volume in Apple Container or Docker"))];
     }
-    y -= 126.0;
+    y -= 134.0;
 
     for inventory in inventories {
-        add_label(
+        components::inventory_header(
             parent,
             inventory.runtime,
-            rect(34.0, y, width - 68.0, 20.0),
+            inventory.runtime_key,
+            width,
+            y,
             mtm,
-            TextStyle::Heading,
         );
-        y -= 38.0;
+        y -= 40.0;
 
         for row in inventory.rows.iter().take(10) {
-            if row.name.is_none() {
-                if row.label.starts_with("No ") {
-                    add_card(parent, rect(24.0, y - 84.0, width - 48.0, 116.0), mtm);
-                    add_label(
-                        parent,
-                        &row.label,
-                        rect(38.0, y + 8.0, width - 76.0, 20.0),
-                        mtm,
-                        TextStyle::Heading,
-                    );
-                    add_label(
-                        parent,
-                        &tr("Volumes preserve application data between launches."),
-                        rect(38.0, y - 20.0, width - 76.0, 20.0),
-                        mtm,
-                        TextStyle::Caption,
-                    );
-                    add_button(
-                        parent,
-                        &tr("Create Volume"),
-                        rect(38.0, y - 62.0, 116.0, 28.0),
-                        handler,
-                        sel!(createContainerVolume:),
-                        mtm,
-                    );
-                    y -= 136.0;
-                } else {
-                    add_label(
-                        parent,
-                        &row.label,
-                        rect(38.0, y + 4.0, width - 76.0, 36.0),
-                        mtm,
-                        TextStyle::Caption,
-                    );
-                    y -= 52.0;
-                }
+            let Some(name) = row.name.as_ref() else {
+                y -= components::inventory_notice(
+                    parent,
+                    &row.label,
+                    "externaldrive",
+                    width,
+                    y + 30.0,
+                    mtm,
+                );
                 continue;
-            }
+            };
             let selected = selected_volume.as_ref().is_some_and(|selected| {
-                selected.name == row.name.clone().unwrap_or_default()
-                    && selected.runtime_key == inventory.runtime_key
+                selected.name == *name && selected.runtime_key == inventory.runtime_key
             });
-            add_card(parent, rect(24.0, y - 62.0, width - 48.0, 96.0), mtm);
-            if selected {
-                add_separator(parent, rect(24.0, y - 62.0, 4.0, 96.0), mtm);
-            }
-            let name = row.name.as_ref().unwrap();
+            let frame = rect(20.0, y - 56.0, width - 40.0, 86.0);
+            panel_shell::selection(parent, frame, selected, mtm);
+            let (_, tint) = components::runtime_mark(inventory.runtime_key);
+            components::tile(
+                parent,
+                "externaldrive.fill",
+                &tint,
+                rect(32.0, y - 18.0, 32.0, 32.0),
+                mtm,
+            );
             let usage = volume_usage_with_sessions(inventory.runtime_key, name, sessions);
             let metadata = volume_inspect_metadata(inventory.runtime_key, name, &row.label);
             let usage_summary = if usage.loading {
@@ -7009,7 +6738,7 @@ fn add_volumes_list(
             add_label(
                 parent,
                 name,
-                rect(38.0, y + 12.0, width - 154.0, 20.0),
+                rect(76.0, y, width - 152.0, 20.0),
                 mtm,
                 TextStyle::Heading,
             );
@@ -7019,73 +6748,72 @@ fn add_volumes_list(
                     "{} · {} · {}",
                     metadata.kind, metadata.size, metadata.created
                 ),
-                rect(38.0, y - 10.0, width - 154.0, 18.0),
+                rect(76.0, y - 20.0, width - 152.0, 18.0),
                 mtm,
                 TextStyle::Caption,
             );
             add_label(
                 parent,
                 &usage_summary,
-                rect(38.0, y - 34.0, width - 154.0, 18.0),
+                rect(76.0, y - 42.0, width - 152.0, 18.0),
                 mtm,
                 TextStyle::Caption,
             );
-            if let Some(name) = row.name.as_ref() {
-                let select_index = {
-                    let mut actions = VOLUME_SELECT_ACTIONS.lock().unwrap();
-                    let action_index = actions.len();
-                    actions.push(SelectedVolume {
-                        runtime: inventory.runtime.to_string(),
-                        runtime_key: inventory.runtime_key.to_string(),
-                        name: name.clone(),
-                        label: row.label.clone(),
-                    });
-                    action_index
+            let select_index = {
+                let mut actions = VOLUME_SELECT_ACTIONS.lock().unwrap();
+                let action_index = actions.len();
+                actions.push(SelectedVolume {
+                    runtime: inventory.runtime.to_string(),
+                    runtime_key: inventory.runtime_key.to_string(),
+                    name: name.clone(),
+                    label: row.label.clone(),
+                });
+                action_index
+            };
+            let hit = add_hit_button(
+                parent,
+                frame,
+                select_index,
+                handler,
+                sel!(selectContainerVolume:),
+                mtm,
+            );
+            components::identify(&hit, name, selected);
+            let action_index = {
+                let mut actions = VOLUME_DELETE_ACTIONS.lock().unwrap();
+                let action_index = actions.len();
+                actions.push(VolumeDeleteAction {
+                    runtime: inventory.runtime_key.to_string(),
+                    name: name.clone(),
+                });
+                action_index
+            };
+            let delete = add_button(
+                parent,
+                &tr("Delete"),
+                rect(width - 64.0, y - 25.0, 32.0, 28.0),
+                handler,
+                sel!(deleteLocalContainerVolume:),
+                mtm,
+            );
+            components::button_icon(&delete, "trash", "Delete Volume", false);
+            unsafe {
+                let _: () = msg_send![&*delete, setTag: action_index as isize];
+                let blocked =
+                    usage.loading || usage.error.is_some() || !usage.mounted_containers.is_empty();
+                let _: () = msg_send![&*delete, setEnabled: !blocked];
+                let tooltip = if !usage.mounted_containers.is_empty() {
+                    format!("Mounted by: {}", usage.mounted_containers.join(", "))
+                } else if usage.loading {
+                    "Wait for the volume usage check to finish".into()
+                } else if let Some(error) = usage.error.as_deref() {
+                    format!("Usage could not be verified: {error}")
+                } else {
+                    "Delete this local volume after a dependency check".into()
                 };
-                add_hit_button(
-                    parent,
-                    rect(24.0, y - 62.0, width - 48.0, 96.0),
-                    select_index,
-                    handler,
-                    sel!(selectContainerVolume:),
-                    mtm,
-                );
-                let action_index = {
-                    let mut actions = VOLUME_DELETE_ACTIONS.lock().unwrap();
-                    let action_index = actions.len();
-                    actions.push(VolumeDeleteAction {
-                        runtime: inventory.runtime_key.to_string(),
-                        name: name.clone(),
-                    });
-                    action_index
-                };
-                let delete = add_button(
-                    parent,
-                    &tr("Delete"),
-                    rect(width - 116.0, y - 38.0, 78.0, 28.0),
-                    handler,
-                    sel!(deleteLocalContainerVolume:),
-                    mtm,
-                );
-                unsafe {
-                    let _: () = msg_send![&*delete, setTag: action_index as isize];
-                    let blocked = usage.loading
-                        || usage.error.is_some()
-                        || !usage.mounted_containers.is_empty();
-                    let _: () = msg_send![&*delete, setEnabled: !blocked];
-                    let tooltip = if !usage.mounted_containers.is_empty() {
-                        format!("Mounted by: {}", usage.mounted_containers.join(", "))
-                    } else if usage.loading {
-                        "Wait for the volume usage check to finish".into()
-                    } else if let Some(error) = usage.error.as_deref() {
-                        format!("Usage could not be verified: {error}")
-                    } else {
-                        "Delete this local volume after a dependency check".into()
-                    };
-                    let _: () = msg_send![&*delete, setToolTip: &*NSString::from_str(&tooltip)];
-                }
+                let _: () = msg_send![&*delete, setToolTip: &*NSString::from_str(&tooltip)];
             }
-            y -= 106.0;
+            y -= 96.0;
         }
         y -= 18.0;
     }
@@ -7173,31 +6901,13 @@ fn add_runtime_list(
     if let Some((container, _)) = selected_container.as_ref() {
         *SELECTED_RUNTIME_CONTAINER.lock().unwrap() = Some(container.clone());
     }
-    let mut y = content_height - 58.0;
-    add_label(
-        parent,
-        runtime.title,
-        rect(34.0, y, width - 180.0, 24.0),
-        mtm,
-        TextStyle::Title,
-    );
-    add_runtime_accent(parent, selected_nav, rect(24.0, y + 2.0, 4.0, 24.0), mtm);
-    if selected_nav == NAV_APPLE_CONTAINER && command_path.is_some() {
-        let open = add_button(
-            parent,
-            &tr("Open Data Root"),
-            rect(width - 148.0, y - 4.0, 124.0, 28.0),
-            handler,
-            sel!(openAppleContainerDataRoot:),
-            mtm,
-        );
-        unsafe {
-            let _: () = msg_send![&*open, setToolTip:
-                &*NSString::from_str(&tr("Open Apple Container's local data directory in Finder"))];
-        }
+    let mut y = content_height - 44.0;
+    let overview = command_path
+        .as_deref()
+        .map(|path| runtime_overview(selected_nav, path, &child_path));
+    if let (Some(path), Some(info)) = (command_path.as_deref(), overview.as_ref()) {
+        y = add_runtime_overview_card(parent, width, y, runtime.title, path, info, handler, mtm);
     }
-    y -= 42.0;
-
     y = runtime_quick_controls::add(
         parent,
         width,
@@ -7209,12 +6919,12 @@ fn add_runtime_list(
     );
 
     if let Some((container, notice)) = selected_container {
-        add_label(
+        components::section(
             parent,
-            &tr("Selected Container"),
-            rect(34.0, y + 8.0, width - 68.0, 20.0),
+            "Selected Container",
+            "shippingbox.fill",
+            rect(34.0, y + 1.0, width - 68.0, 22.0),
             mtm,
-            TextStyle::Heading,
         );
         y = add_runtime_container_detail(
             parent,
@@ -7227,20 +6937,9 @@ fn add_runtime_list(
             handler,
             mtm,
         ) - 30.0;
-    } else {
-        add_label(
-            parent,
-            &tr(
-                "Select a container below for inspect, logs, resource stats, and terminal actions.",
-            ),
-            rect(34.0, y - 10.0, width - 68.0, 36.0),
-            mtm,
-            TextStyle::Caption,
-        );
-        y -= 52.0;
     }
 
-    let Some(command_path) = command_path else {
+    let (Some(command_path), Some(overview)) = (command_path, overview) else {
         let is_orbstack = selected_nav == NAV_ORBSTACK;
         let is_apple_container = selected_nav == NAV_APPLE_CONTAINER;
         let has_install_action = is_orbstack || is_apple_container;
@@ -7307,39 +7006,18 @@ fn add_runtime_list(
         return;
     };
 
-    let overview = runtime_overview(selected_nav, &command_path, &child_path);
-    add_runtime_overview_card(parent, width, y, runtime.title, &overview, mtm);
-    y -= 198.0;
-
-    add_card(parent, rect(24.0, y - 58.0, width - 48.0, 88.0), mtm);
-    add_label(
-        parent,
-        &tr("Command"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    add_label(
-        parent,
-        &command_path.display().to_string(),
-        rect(38.0, y - 18.0, width - 76.0, 18.0),
-        mtm,
-        TextStyle::Mono,
-    );
-    y -= 104.0;
-
     if selected_nav == NAV_APPLE_CONTAINER {
         add_apple_container_system_controls(parent, width, y, overview.status, handler, mtm);
-        y -= 156.0;
+        y -= 114.0;
 
         let compatibility = apple_container_compatibility(&command_path, &child_path);
         add_card(parent, rect(24.0, y - 192.0, width - 48.0, 222.0), mtm);
-        add_label(
+        components::section(
             parent,
-            &tr("Compatibility"),
-            rect(38.0, y + 8.0, width - 76.0, 20.0),
+            "Compatibility",
+            "checkmark.shield",
+            rect(38.0, y + 1.0, width - 76.0, 22.0),
             mtm,
-            TextStyle::Heading,
         );
         add_label(
             parent,
@@ -7391,12 +7069,12 @@ fn add_runtime_list(
         let publish_socket_ready = compatibility.publish_socket;
 
         add_card(parent, rect(24.0, y - 150.0, width - 48.0, 180.0), mtm);
-        add_label(
+        components::section(
             parent,
-            &tr("GUI Transport"),
-            rect(38.0, y + 8.0, width - 76.0, 20.0),
+            "GUI Transport",
+            "arrow.left.arrow.right",
+            rect(38.0, y + 1.0, width - 76.0, 22.0),
             mtm,
-            TextStyle::Heading,
         );
         add_label(
             parent,
@@ -7426,8 +7104,7 @@ fn add_runtime_list(
         );
         y -= 196.0;
 
-        add_apple_container_inventory(parent, width, y, &container_rows, handler, mtm);
-        y -= 340.0;
+        y = add_runtime_inventory(parent, width, y, "apple", &container_rows, handler, mtm);
     } else if selected_nav == NAV_DOCKER {
         add_docker_context_inventory(parent, width, y, &child_path, handler, mtm);
         y -= 206.0;
@@ -7447,12 +7124,12 @@ fn add_runtime_list(
             y -= machine_height + 18.0;
         } else {
             add_card(parent, rect(24.0, y - 96.0, width - 48.0, 126.0), mtm);
-            add_label(
+            components::section(
                 parent,
-                &tr("OrbStack Provider"),
-                rect(38.0, y + 8.0, width - 76.0, 20.0),
+                "OrbStack Provider",
+                "square.stack.3d.up",
+                rect(38.0, y + 1.0, width - 76.0, 22.0),
                 mtm,
-                TextStyle::Heading,
             );
             add_label(
                 parent,
@@ -7478,8 +7155,7 @@ fn add_runtime_list(
             y -= 144.0;
         }
 
-        add_docker_container_inventory(parent, width, y, &container_rows, handler, mtm);
-        y -= 318.0;
+        y = add_runtime_inventory(parent, width, y, "docker", &container_rows, handler, mtm);
     } else if selected_nav == NAV_ORBSTACK {
         let machine_height = add_orbstack_machine_inventory(
             parent,
@@ -7493,41 +7169,58 @@ fn add_runtime_list(
         );
         y -= machine_height + 18.0;
 
-        add_orbstack_docker_inventory(
-            parent,
-            width,
-            y,
-            &child_path,
-            orbstack_running,
-            &container_rows,
-            handler,
-            mtm,
-        );
-        y -= 316.0;
+        if orbstack_running {
+            let lines = docker_context_lines(&child_path);
+            let context = lines
+                .iter()
+                .take(2)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            y = components::text_card(
+                parent,
+                "Docker Context",
+                "network",
+                &context,
+                24.0,
+                y + 30.0,
+                width - 48.0,
+                mtm,
+            ) - 46.0;
+            y = add_runtime_inventory(parent, width, y, "orbstack", &container_rows, handler, mtm);
+        } else {
+            y -= components::inventory_notice(
+                parent,
+                "Start OrbStack to inspect its Docker-compatible containers.",
+                "shippingbox",
+                width,
+                y + 30.0,
+                mtm,
+            ) + 6.0;
+        }
     }
 
     for check in runtime.checks {
-        add_card(parent, rect(24.0, y - 88.0, width - 48.0, 118.0), mtm);
-        add_label(
+        if check.args == ["--version"] {
+            continue;
+        }
+        let lines = command_preview_lines(&command_path, &child_path, check.args);
+        let body = lines
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        y = components::text_card(
             parent,
             check.label,
-            rect(38.0, y + 8.0, width - 76.0, 20.0),
+            "terminal",
+            &body,
+            24.0,
+            y + 30.0,
+            width - 48.0,
             mtm,
-            TextStyle::Heading,
-        );
-        let lines = command_preview_lines(&command_path, &child_path, check.args);
-        let mut line_y = y - 18.0;
-        for line in lines.iter().take(4) {
-            add_label(
-                parent,
-                line,
-                rect(38.0, line_y, width - 76.0, 18.0),
-                mtm,
-                TextStyle::Mono,
-            );
-            line_y -= 20.0;
-        }
-        y -= 134.0;
+        ) - 46.0;
     }
 }
 
@@ -7539,25 +7232,20 @@ fn add_apple_container_system_controls(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    add_card(parent, rect(24.0, y - 110.0, width - 48.0, 140.0), mtm);
-    add_label(
+    add_card(parent, rect(24.0, y - 68.0, width - 48.0, 98.0), mtm);
+    components::section(
         parent,
-        &tr("System Controls"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
+        "System Controls",
+        "power",
+        rect(38.0, y + 1.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
-    add_label(
-        parent,
-        &tr("Thin wrappers around Apple Container CLI commands."),
-        rect(38.0, y - 24.0, width - 76.0, 24.0),
-        mtm,
-        TextStyle::Caption,
-    );
+    let item_w = ((width - 106.0) / 4.0).min(206.0);
+    let frame = |i: f64| rect(38.0 + (item_w + 10.0) * i, y - 49.0, item_w, 30.0);
     let start = add_button(
         parent,
         &tr("Start System"),
-        rect(38.0, y - 58.0, 104.0, 28.0),
+        frame(0.0),
         handler,
         sel!(startAppleContainerSystem:),
         mtm,
@@ -7565,7 +7253,7 @@ fn add_apple_container_system_controls(
     let stop = add_button(
         parent,
         &tr("Stop System"),
-        rect(152.0, y - 58.0, 104.0, 28.0),
+        frame(1.0),
         handler,
         sel!(stopAppleContainerSystem:),
         mtm,
@@ -7573,7 +7261,7 @@ fn add_apple_container_system_controls(
     let status = add_button(
         parent,
         &tr("Copy Status"),
-        rect(38.0, y - 92.0, 104.0, 28.0),
+        frame(2.0),
         handler,
         sel!(copyContainerCommand:),
         mtm,
@@ -7581,11 +7269,15 @@ fn add_apple_container_system_controls(
     let releases = add_button(
         parent,
         &tr("Latest Release"),
-        rect(152.0, y - 92.0, 104.0, 28.0),
+        frame(3.0),
         handler,
         sel!(openAppleContainerReleases:),
         mtm,
     );
+    components::button_icon(&start, "play.fill", "Start System", true);
+    components::button_icon(&stop, "stop.fill", "Stop System", true);
+    components::button_icon(&status, "doc.on.doc", "Copy Status", true);
+    components::button_icon(&releases, "arrow.up.right", "Latest Release", true);
     unsafe {
         let _: () = msg_send![&*start, setToolTip:
             &*NSString::from_str(&tr("Run `container system start` asynchronously"))];
@@ -7619,35 +7311,38 @@ fn add_apple_container_system_controls(
     }
 }
 
-fn add_apple_container_inventory(
+fn add_runtime_inventory(
     parent: &NSView,
     width: f64,
     y: f64,
+    runtime: &str,
     rows: &[RuntimeContainerRow],
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
-) {
-    add_card(parent, rect(24.0, y - 294.0, width - 48.0, 324.0), mtm);
-    add_label(
+) -> f64 {
+    let title = if runtime == "orbstack" {
+        "Docker-compatible Containers"
+    } else {
+        "Containers"
+    };
+    let top = y + 30.0;
+    let rows = &rows[..rows.len().min(10)];
+    let row_height = |row: &RuntimeContainerRow| if row.name.is_some() { 54.0 } else { 32.0 };
+    let height = 62.0 + rows.iter().map(row_height).sum::<f64>();
+    add_card(parent, rect(24.0, top - height, width - 48.0, height), mtm);
+    components::section(
         parent,
-        &tr("Containers"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
+        title,
+        "shippingbox",
+        rect(38.0, top - 38.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
-    add_label(
-        parent,
-        &tr("Start, stop, or delete local instances without leaving Cocoa-Way."),
-        rect(38.0, y - 40.0, width - 76.0, 30.0),
-        mtm,
-        TextStyle::Caption,
-    );
-
-    let mut row_y = y - 82.0;
-    for row in rows.iter().take(4) {
-        add_runtime_container_row(parent, width, row_y, "apple", row, handler, mtm);
-        row_y -= if row.name.is_some() { 54.0 } else { 24.0 };
+    let mut row_y = top - 60.0;
+    for row in rows {
+        add_runtime_container_row(parent, width, row_y, runtime, row, handler, mtm);
+        row_y -= row_height(row);
     }
+    y - height - 16.0
 }
 
 fn apple_container_rows(
@@ -7745,12 +7440,12 @@ fn add_docker_context_inventory(
     mtm: MainThreadMarker,
 ) {
     add_card(parent, rect(24.0, y - 158.0, width - 48.0, 188.0), mtm);
-    add_label(
+    components::section(
         parent,
-        &tr("Docker Context"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
+        "Docker Context",
+        "network",
+        rect(38.0, y + 1.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
     add_label(
         parent,
@@ -7800,37 +7495,6 @@ fn add_docker_context_inventory(
     }
 }
 
-fn add_docker_container_inventory(
-    parent: &NSView,
-    width: f64,
-    y: f64,
-    rows: &[RuntimeContainerRow],
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    add_card(parent, rect(24.0, y - 262.0, width - 48.0, 292.0), mtm);
-    add_label(
-        parent,
-        &tr("Containers"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    add_label(
-        parent,
-        &tr("Stop running containers or remove stopped containers below."),
-        rect(38.0, y - 28.0, width - 76.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-
-    let mut row_y = y - 70.0;
-    for row in rows.iter().take(4) {
-        add_runtime_container_row(parent, width, row_y, "docker", row, handler, mtm);
-        row_y -= if row.name.is_some() { 54.0 } else { 24.0 };
-    }
-}
-
 fn add_orbstack_machine_inventory(
     parent: &NSView,
     width: f64,
@@ -7849,12 +7513,12 @@ fn add_orbstack_machine_inventory(
         rect(24.0, y - card_height + 30.0, width - 48.0, card_height),
         mtm,
     );
-    add_label(
+    components::section(
         parent,
-        &tr("Machines"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
+        "Machines",
+        "desktopcomputer",
+        rect(38.0, y + 1.0, width - 76.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
     add_label(
         parent,
@@ -8018,66 +7682,6 @@ fn send_orbstack_machine_action(sender: &AnyObject, action: &str) {
     });
 }
 
-fn add_orbstack_docker_inventory(
-    parent: &NSView,
-    width: f64,
-    y: f64,
-    child_path: &str,
-    running: bool,
-    rows: &[RuntimeContainerRow],
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    add_card(parent, rect(24.0, y - 266.0, width - 48.0, 296.0), mtm);
-    add_label(
-        parent,
-        &tr("Docker-compatible Containers"),
-        rect(38.0, y + 8.0, width - 76.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    add_label(
-        parent,
-        if running {
-            "Uses Docker CLI when the OrbStack context is active."
-        } else {
-            "OrbStack is stopped. Docker inventory is paused so Cocoa-Way does not wake it."
-        },
-        rect(38.0, y - 38.0, width - 76.0, 32.0),
-        mtm,
-        TextStyle::Caption,
-    );
-
-    if !running {
-        add_label(
-            parent,
-            &tr("Start OrbStack to inspect its Docker-compatible containers."),
-            rect(38.0, y - 82.0, width - 76.0, 36.0),
-            mtm,
-            TextStyle::Body,
-        );
-        return;
-    }
-
-    let lines = docker_context_lines(child_path);
-    let mut line_y = y - 76.0;
-    for line in lines.iter().take(2) {
-        add_label(
-            parent,
-            line,
-            rect(38.0, line_y, width - 76.0, 18.0),
-            mtm,
-            TextStyle::Mono,
-        );
-        line_y -= 22.0;
-    }
-    line_y -= 12.0;
-    for row in rows.iter().take(3) {
-        add_runtime_container_row(parent, width, line_y, "orbstack", row, handler, mtm);
-        line_y -= if row.name.is_some() { 54.0 } else { 24.0 };
-    }
-}
-
 fn add_runtime_container_row(
     parent: &NSView,
     width: f64,
@@ -8090,10 +7694,10 @@ fn add_runtime_container_row(
     let Some(name) = row.name.as_ref() else {
         add_label(
             parent,
-            &short_text(&row.label, chars_for_width(width - 76.0, TextStyle::Mono)),
-            rect(38.0, y, width - 76.0, 18.0),
+            &tr(&row.label),
+            rect(38.0, y - 11.0, width - 76.0, 22.0),
             mtm,
-            TextStyle::Mono,
+            TextStyle::Caption,
         );
         return;
     };
@@ -8111,24 +7715,40 @@ fn add_runtime_container_row(
             false
         }
     };
-    add_card(parent, rect(38.0, y - 36.0, width - 76.0, 46.0), mtm);
-    if selected {
-        add_runtime_accent(
-            parent,
-            runtime_nav(runtime),
-            rect(38.0, y - 36.0, 4.0, 46.0),
-            mtm,
-        );
-    }
-    let text_width = width - 282.0;
+    let frame = rect(38.0, y - 36.0, width - 76.0, 46.0);
+    panel_shell::selection(parent, frame, selected, mtm);
+    let (_, tint) = components::runtime_mark(runtime);
+    components::symbol(
+        parent,
+        "shippingbox.fill",
+        &tint,
+        rect(50.0, y - 26.0, 24.0, 26.0),
+        17.0,
+        mtm,
+    );
     add_label(
         parent,
-        &short_text(&row.label, chars_for_width(text_width, TextStyle::Mono)),
-        rect(52.0, y - 6.0, text_width, 18.0),
+        name,
+        rect(84.0, y - 23.0, width - 407.0, 20.0),
         mtm,
-        TextStyle::Mono,
+        TextStyle::Heading,
     );
-
+    let status_color = unsafe {
+        if row.running {
+            NSColor::systemGreenColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        }
+    };
+    components::badge(
+        parent,
+        if row.running { "Running" } else { "Stopped" },
+        &status_color,
+        width - 310.0,
+        y - 23.0,
+        102.0,
+        mtm,
+    );
     let select_index = {
         let mut actions = RUNTIME_CONTAINER_SELECT_ACTIONS.lock().unwrap();
         let index = actions.len();
@@ -8141,24 +7761,21 @@ fn add_runtime_container_row(
         });
         index
     };
-    add_hit_button(
+    let hit = add_hit_button(
         parent,
-        rect(38.0, y - 36.0, (width - 272.0).max(96.0), 46.0),
+        rect(38.0, y - 36.0, width - 240.0, 46.0),
         select_index,
         handler,
         sel!(selectRuntimeContainer:),
         mtm,
     );
 
+    components::identify(&hit, &row.label, selected);
     let action_index = push_runtime_container_action(runtime, name, row.docker_target.clone());
     let primary = add_button(
         parent,
-        if row.running {
-            "Stop Container"
-        } else {
-            "Start Container"
-        },
-        rect(width - 226.0, y - 12.0, 108.0, 24.0),
+        if row.running { "Stop" } else { "Start" },
+        rect(width - 194.0, y - 27.0, 108.0, 28.0),
         handler,
         if row.running {
             sel!(stopRuntimeContainer:)
@@ -8166,6 +7783,20 @@ fn add_runtime_container_row(
             sel!(startRuntimeContainer:)
         },
         mtm,
+    );
+    components::button_icon(
+        &primary,
+        if row.running {
+            "stop.fill"
+        } else {
+            "play.fill"
+        },
+        if row.running {
+            "Stop Container"
+        } else {
+            "Start Container"
+        },
+        true,
     );
     unsafe {
         let _: () = msg_send![&*primary, setTag: action_index as isize];
@@ -8177,15 +7808,15 @@ fn add_runtime_container_row(
         let _: () = msg_send![&*primary, setToolTip: &*NSString::from_str(tooltip)];
     }
 
-    let action_index = push_runtime_container_action(runtime, name, row.docker_target.clone());
     let delete = add_button(
         parent,
         &tr("Delete"),
-        rect(width - 108.0, y - 12.0, 74.0, 24.0),
+        rect(width - 78.0, y - 27.0, 32.0, 28.0),
         handler,
         sel!(deleteRuntimeContainer:),
         mtm,
     );
+    components::button_icon(&delete, "trash", "Delete", false);
     unsafe {
         let _: () = msg_send![&*delete, setTag: action_index as isize];
         let deletion_captured =
@@ -8704,45 +8335,99 @@ fn add_runtime_overview_card(
     width: f64,
     y: f64,
     title: &str,
+    command_path: &std::path::Path,
     overview: &RuntimeOverview,
+    handler: *mut AnyObject,
     mtm: MainThreadMarker,
-) {
-    add_card(parent, rect(24.0, y - 152.0, width - 48.0, 182.0), mtm);
-    add_label(
+) -> f64 {
+    let top = y + 30.0;
+    let (detail, h) =
+        components::measured(&tr(&overview.detail), TextStyle::Caption, width - 84.0, mtm);
+    let bottom = top - h - 164.0;
+    add_card(parent, rect(24.0, bottom, width - 48.0, top - bottom), mtm);
+    let nav = runtime_nav(title);
+    let (symbol, tint) = components::runtime_mark(title);
+    components::tile(
         parent,
-        title,
-        rect(38.0, y + 8.0, width - 190.0, 20.0),
+        symbol,
+        &tint,
+        rect(42.0, top - 62.0, 44.0, 44.0),
         mtm,
-        TextStyle::Heading,
     );
-    add_label(
+    let space = if nav == NAV_APPLE_CONTAINER {
+        168.0
+    } else {
+        0.0
+    };
+    let color = unsafe {
+        match overview.status {
+            RuntimeStatus::Ready => NSColor::systemGreenColor(),
+            RuntimeStatus::Failed => NSColor::systemRedColor(),
+            _ => NSColor::systemOrangeColor(),
+        }
+    };
+    components::badge(
         parent,
         overview.status.label(),
-        rect(width - 142.0, y + 8.0, 104.0, 20.0),
+        &color,
+        100.0,
+        top - 39.0,
+        width - 160.0 - space,
         mtm,
-        TextStyle::Heading,
     );
     add_label(
         parent,
-        &overview.detail,
-        rect(38.0, y - 40.0, width - 76.0, 42.0),
+        &command_path.display().to_string(),
+        rect(100.0, top - 64.0, width - 142.0 - space, 18.0),
         mtm,
-        TextStyle::Caption,
+        TextStyle::Mono,
     );
-    add_label(
-        parent,
-        &format!("Version\n{}", overview.version),
-        rect(38.0, y - 104.0, (width - 92.0) * 0.52, 50.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    add_label(
-        parent,
-        &format!("Resources\n{}\n{}", overview.resources, overview.provider),
-        rect(width * 0.55, y - 126.0, width * 0.45 - 38.0, 72.0),
-        mtm,
-        TextStyle::Caption,
-    );
+    if nav == NAV_APPLE_CONTAINER {
+        let open = add_button(
+            parent,
+            "Open Data Root",
+            rect(width - 198.0, top - 55.0, 156.0, 30.0),
+            handler,
+            sel!(openAppleContainerDataRoot:),
+            mtm,
+        );
+        components::button_icon(&open, "folder", "Open Data Root", true);
+        unsafe {
+            let _: () = msg_send![&*open, setToolTip:
+                &*NSString::from_str(&tr("Open Apple Container's local data directory in Finder"))];
+        }
+    }
+    unsafe {
+        detail.setFrame(rect(42.0, bottom + 86.0, width - 84.0, h));
+        parent.addSubview(&detail);
+    }
+    add_separator(parent, rect(42.0, bottom + 75.0, width - 84.0, 1.0), mtm);
+    let column = (width - 84.0) / 3.0;
+    for (i, (caption, value)) in [
+        ("Version", &overview.version),
+        ("Resources", &overview.resources),
+        ("Provider", &overview.provider),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 42.0 + i as f64 * column;
+        add_label(
+            parent,
+            &tr(caption),
+            rect(x, bottom + 45.0, column - 10.0, 17.0),
+            mtm,
+            TextStyle::Caption,
+        );
+        add_label(
+            parent,
+            &tr(value),
+            rect(x, bottom + 17.0, column - 10.0, 23.0),
+            mtm,
+            TextStyle::Heading,
+        );
+    }
+    bottom - 46.0
 }
 
 struct RuntimeCheck {
@@ -9096,80 +8781,6 @@ fn resource_preview_lines(
         .collect()
 }
 
-fn command_items() -> Vec<String> {
-    let config_path = container_sessions::config_path();
-    let mut commands = vec![
-        format!("container system status"),
-        format!("container image list"),
-        format!("container image pull docker.io/library/alpine:3.20"),
-        format!("container image load --input /tmp/cocoa-way-niri.tar"),
-        format!("docker image ls"),
-        format!(
-            "open '{}'",
-            apple_container_data_root().replace('\'', "'\\''")
-        ),
-        format!("open -R {}", config_path.display()),
-    ];
-    if let Ok((containerfile, context)) =
-        smoke_image_build_paths(crate::image_resources::resolve_example_image_resources())
-    {
-        // Optional entries go last so resource changes cannot retarget existing Copy tags.
-        commands.push(smoke_image_build_command_for_paths(
-            &containerfile,
-            &context,
-        ));
-        commands.push(format!(
-            "docker buildx build -f {} --output type=oci,dest=/tmp/cocoa-way-niri.tar {}",
-            shell_single_quote(&containerfile),
-            shell_single_quote(&context),
-        ));
-    }
-    commands
-}
-
-fn add_commands_list(
-    parent: &NSView,
-    width: f64,
-    content_height: f64,
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    let commands = command_items();
-    let mut y = content_height - 58.0;
-    add_label(
-        parent,
-        &tr("Useful Commands"),
-        rect(34.0, y, width - 68.0, 24.0),
-        mtm,
-        TextStyle::Title,
-    );
-    y -= 42.0;
-    for (index, command) in commands.iter().enumerate() {
-        add_card(parent, rect(24.0, y - 18.0, width - 48.0, 48.0), mtm);
-        add_label(
-            parent,
-            command,
-            rect(38.0, y, width - 142.0, 18.0),
-            mtm,
-            TextStyle::Mono,
-        );
-        let copy = add_button(
-            parent,
-            &tr("Copy"),
-            rect(width - 86.0, y - 6.0, 62.0, 28.0),
-            handler,
-            sel!(copyContainerCommand:),
-            mtm,
-        );
-        unsafe {
-            let _: () = msg_send![&*copy, setTag: index as isize];
-            let _: () = msg_send![&*copy, setToolTip:
-                &*NSString::from_str(&tr("Copy this command to the clipboard"))];
-        }
-        y -= 62.0;
-    }
-}
-
 struct ImageInventory {
     runtime: &'static str,
     runtime_key: &'static str,
@@ -9246,7 +8857,10 @@ fn apple_registry_login_summary(child_path: &str) -> String {
     if registries.is_empty() {
         "Public pulls ready; no private registry login saved.".into()
     } else {
-        format!("Signed in: {}", registries.join(", "))
+        tr_format(
+            "Signed in: {registries}",
+            &[("registries", &registries.join(", "))],
+        )
     }
 }
 
@@ -10235,9 +9849,13 @@ fn add_detail_panel(
         handler,
         mtm,
     );
-    add_separator(parent, rect(x, height - toolbar_height, width, 1.0), mtm);
+    add_separator(
+        parent,
+        rect(x + 20.0, height - toolbar_height, width - 40.0, 1.0),
+        mtm,
+    );
 
-    let summary_height = panel_shell::FOOTER_HEIGHT;
+    let summary_height = panel_shell::FOOTER_HEIGHT + panel_shell::EDGE;
     let scroll_height = (height - toolbar_height - summary_height).max(0.0);
     let scroll = unsafe {
         NSScrollView::initWithFrame(
@@ -10246,6 +9864,8 @@ fn add_detail_panel(
         )
     };
     unsafe {
+        scroll.setDrawsBackground(false);
+        scroll.setAutohidesScrollers(true);
         scroll.setHasVerticalScroller(true);
         scroll.setHasHorizontalScroller(false);
         scroll.setAutoresizingMask(
@@ -10270,7 +9890,7 @@ fn add_detail_panel(
         2200.0_f64.max(scroll_height)
     } else if selected_runtime.is_some() {
         860.0_f64.max(scroll_height)
-    } else if matches!(selected_nav, NAV_IMAGES | NAV_VOLUMES) {
+    } else if has_detail && matches!(selected_nav, NAV_IMAGES | NAV_VOLUMES) {
         900.0_f64.max(scroll_height)
     } else {
         scroll_height
@@ -10297,21 +9917,19 @@ fn add_detail_panel(
             mtm,
         );
     } else if matches!(selected_nav, NAV_SESSIONS | NAV_RUNNING) {
-        let content_x = 42.0;
-        let content_y = document_height * 0.52;
-        add_label(
+        let icon = match selected_tab {
+            1 => "doc.text.magnifyingglass",
+            2 => "terminal",
+            3 => "folder",
+            _ => "square.grid.2x2",
+        };
+        panel_shell::empty_state(
             &document,
-            &tr("No Selection"),
-            rect(content_x, content_y, document_width - 84.0, 42.0),
+            document.bounds(),
+            icon,
+            "Select an application",
+            detail_empty_message(selected_tab),
             mtm,
-            TextStyle::Hero,
-        );
-        add_label(
-            &document,
-            &tr(detail_empty_message(selected_tab)),
-            rect(content_x, content_y - 40.0, document_width - 84.0, 40.0),
-            mtm,
-            TextStyle::Body,
         );
     } else if selected_nav == NAV_IMAGES {
         if let Some(image) = SELECTED_IMAGE.lock().unwrap().clone() {
@@ -10398,9 +10016,9 @@ fn add_detail_panel(
         *DETAIL_SCROLL_VIEW.lock().unwrap() = Some(TrackedScrollView {
             pointer: (&*scroll as *const NSScrollView) as usize,
             key: scroll_key,
+            installed_height: Some(viewport.height),
         });
     }
-    add_separator(parent, rect(x, summary_height, width, 1.0), mtm);
 }
 
 fn detail_scroll_key(
@@ -10408,15 +10026,20 @@ fn detail_scroll_key(
     selected_tab: usize,
     selected_session: Option<usize>,
 ) -> String {
-    if let Some(index) = selected_session {
-        return format!("detail:{selected_nav}:application:{index}:tab:{selected_tab}");
+    if let Some(id) = selected_session.and_then(profile_id_at) {
+        return format!("detail:{selected_nav}:application:{id}:tab:{selected_tab}");
     }
     if selected_nav == NAV_IMAGES {
         return SELECTED_IMAGE
             .lock()
             .unwrap()
             .as_ref()
-            .map(|image| format!("detail:{selected_nav}:image:{}", image.reference))
+            .map(|image| {
+                format!(
+                    "detail:{selected_nav}:image:{}:{}",
+                    image.runtime_key, image.reference
+                )
+            })
             .unwrap_or_else(|| format!("detail:{selected_nav}:empty"));
     }
     if selected_nav == NAV_VOLUMES {
@@ -10424,7 +10047,12 @@ fn detail_scroll_key(
             .lock()
             .unwrap()
             .as_ref()
-            .map(|volume| format!("detail:{selected_nav}:volume:{}", volume.name))
+            .map(|volume| {
+                format!(
+                    "detail:{selected_nav}:volume:{}:{}",
+                    volume.runtime_key, volume.name
+                )
+            })
             .unwrap_or_else(|| format!("detail:{selected_nav}:empty"));
     }
     if let Some(container) = SELECTED_RUNTIME_CONTAINER.lock().unwrap().as_ref() {
@@ -10454,7 +10082,11 @@ unsafe fn capture_tracked_scroll_position(slot: &Mutex<Option<TrackedScrollView>
         .unwrap_or(bounds.size.height);
     SCROLL_POSITIONS.lock().unwrap().insert(
         tracked.key,
-        scroll_distance_from_top(document_height, bounds.size.height, bounds.origin.y),
+        scroll_distance_from_top(
+            document_height,
+            tracked.installed_height.unwrap_or(bounds.size.height),
+            bounds.origin.y,
+        ),
     );
 }
 
@@ -10481,204 +10113,20 @@ fn add_session_detail(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    let content_x = x + 42.0;
-    let header_y = y + height - 72.0;
-    add_label(
+    let content_x = x + applications::MARGIN;
+    let content_width = width - 2.0 * applications::MARGIN;
+    let panel_top = applications::heading(
         parent,
-        &session.name,
-        rect(content_x, header_y, width - 84.0, 34.0),
-        mtm,
-        TextStyle::Title,
-    );
-    add_label(
-        parent,
-        &tr_format(
-            "{runtime} application backed by {image}",
-            &[
-                ("runtime", runtime_label(&session.runtime)),
-                ("image", &session.image),
-            ],
-        ),
-        rect(content_x, header_y - 28.0, width - 84.0, 20.0),
-        mtm,
-        TextStyle::Body,
-    );
-    let actions_y = header_y - 72.0;
-    let primary_frames = action_frames(
+        index,
+        session,
+        state,
         content_x,
-        actions_y,
-        width - 84.0,
-        &[128.0, 88.0, 92.0],
-        30.0,
-    );
-    let secondary_y = primary_frames.last().unwrap().origin.y - 40.0;
-    let secondary_frames = action_frames(
-        content_x,
-        secondary_y,
-        width - 84.0,
-        &[104.0, 142.0, 170.0],
-        28.0,
-    );
-    let active = active_session(index);
-    let missing_image = state.is_some_and(is_missing_image_state);
-    let transport_blocked = session_has_apple_transport_block(session);
-    let stop_enabled = active.is_some() || session_can_stop(state);
-    let launch_busy = active.is_some() || session_is_launch_busy(state);
-    let check = add_button(
-        parent,
-        &tr("Run Health Check"),
-        primary_frames[0],
+        y + height,
+        content_width,
+        selected_tab == 0,
         handler,
-        sel!(checkContainerSession:),
         mtm,
     );
-    let primary_label = if launch_busy {
-        state.map(session_state_label).unwrap_or("Running")
-    } else if transport_blocked {
-        "Blocked"
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            "Build"
-        } else if is_local_image_reference(&session.image) {
-            "Load OCI"
-        } else {
-            "Pull"
-        }
-    } else {
-        "Launch"
-    };
-    let primary_selector = if launch_busy || transport_blocked {
-        sel!(checkContainerSession:)
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            sel!(buildSmokeContainerSessionImage:)
-        } else if is_local_image_reference(&session.image) {
-            sel!(loadContainerSessionImage:)
-        } else {
-            sel!(pullContainerSessionImage:)
-        }
-    } else {
-        sel!(launchContainerSession:)
-    };
-    let primary_tooltip = if state.is_some_and(|state| state.checking) {
-        "Running launch preflight checks."
-    } else if launch_busy {
-        "This application already has an active instance. Stop it before launching again."
-    } else if transport_blocked {
-        "Apple Container GUI relay is currently unavailable"
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            "Build the bundled example image with Apple Container before launching"
-        } else if is_local_image_reference(&session.image) {
-            "Load an OCI archive into Apple Container before launching"
-        } else {
-            "Pull the missing image before launching"
-        }
-    } else {
-        "Launch this application"
-    };
-    let primary = add_button(
-        parent,
-        &tr(primary_label),
-        primary_frames[1],
-        handler,
-        primary_selector,
-        mtm,
-    );
-    let force_stop = state.is_some_and(|state| state.force_stop_available);
-    let stop = add_button(
-        parent,
-        if force_stop { "Force Stop" } else { "Stop" },
-        primary_frames[2],
-        handler,
-        if force_stop {
-            sel!(forceStopContainerSession:)
-        } else {
-            sel!(stopContainerSession:)
-        },
-        mtm,
-    );
-    unsafe {
-        bind_profile_control(&check, index);
-        check.setEnabled(session_can_check(state));
-        let _: () = msg_send![&*check, setToolTip:
-            &*NSString::from_str(&tr("Validate the profile, runtime, image, command, and transport without launching"))];
-        bind_profile_control(&primary, index);
-        let _: () = msg_send![&*primary, setToolTip:
-            &*NSString::from_str(&tr(primary_tooltip))];
-        if launch_busy || transport_blocked {
-            let _: () = msg_send![&*primary, setEnabled: false];
-        }
-        bind_profile_control(&stop, index);
-        let _: () = msg_send![&*stop, setToolTip:
-        &*NSString::from_str(if force_stop {
-            "Immediately terminate the application after graceful stop timed out"
-        } else {
-            "Ask the running application instance to exit gracefully"
-        })];
-        if !stop_enabled {
-            let _: () = msg_send![&*stop, setEnabled: false];
-        }
-    }
-
-    let edit = add_button(
-        parent,
-        &tr("Edit Profile"),
-        secondary_frames[0],
-        handler,
-        sel!(editContainerSession:),
-        mtm,
-    );
-    let more = add_popup(
-        parent,
-        secondary_frames[1],
-        &[
-            &tr("More…"),
-            &tr("Duplicate Profile"),
-            &tr("Export Profile"),
-            &tr("View Raw Configuration"),
-            &tr("Delete Profile"),
-            &tr("Resources & Platform..."),
-        ],
-        0,
-        mtm,
-    );
-    unsafe {
-        bind_profile_control(&edit, index);
-        let _: () = msg_send![&*edit, setToolTip:
-            &*NSString::from_str(&tr("Edit this saved application profile. Running instances are not changed until their next launch."))];
-        let _: () = msg_send![&*more, setTarget: handler];
-        let _: () = msg_send![&*more, setAction:
-            sel!(applicationProfileMoreAction:)];
-        bind_profile_control(&more, index);
-        let _: () = msg_send![&*more, setToolTip:
-        &*NSString::from_str(if stop_enabled || launch_busy {
-            "Duplicate, export, or inspect this profile. Stop the running instance before deleting it."
-        } else {
-            "Duplicate, export, inspect, or delete this saved application profile"
-        })];
-    }
-
-    let presentation = add_popup(
-        parent,
-        secondary_frames[2],
-        &[&tr("Desktop compositor"), &tr("Rootless Wayland apps")],
-        usize::from(session.presentation_mode().is_rootless()),
-        mtm,
-    );
-    unsafe {
-        let _: () = msg_send![&*presentation, setTarget: handler];
-        let _: () = msg_send![&*presentation, setAction:
-            sel!(changeContainerSessionPresentation:)];
-        bind_profile_control(&presentation, index);
-        let _: () = msg_send![&*presentation, setToolTip:
-            &*NSString::from_str(&tr("Use desktop for a compositor such as niri/Hyprland, or rootless for native Wayland applications such as foot"))];
-        if active.is_some() {
-            let _: () = msg_send![&*presentation, setEnabled: false];
-        }
-    }
-
-    let panel_top = secondary_frames.last().unwrap().origin.y - 24.0;
     match selected_tab {
         1 => add_session_logs(
             parent,
@@ -10686,8 +10134,9 @@ fn add_session_detail(
             session,
             state,
             content_x,
-            panel_top - 292.0,
-            width - 84.0,
+            panel_top,
+            content_width,
+            handler,
             mtm,
         ),
         2 => add_session_terminal(
@@ -10695,19 +10144,12 @@ fn add_session_detail(
             index,
             session,
             content_x,
-            panel_top - 226.0,
-            width - 84.0,
+            panel_top,
+            content_width,
             handler,
             mtm,
         ),
-        3 => add_session_files(
-            parent,
-            session,
-            content_x,
-            panel_top - 178.0,
-            width - 84.0,
-            mtm,
-        ),
+        3 => add_session_files(parent, session, content_x, panel_top, content_width, mtm),
         _ => add_session_info(
             parent,
             index,
@@ -10715,7 +10157,7 @@ fn add_session_detail(
             state,
             content_x,
             panel_top,
-            width - 84.0,
+            content_width,
             handler,
             mtm,
         ),
@@ -10739,6 +10181,8 @@ fn add_session_info(
         .map(|state| {
             if state.checking {
                 "Checking"
+            } else if is_missing_image_state(state) {
+                "Missing image"
             } else {
                 state.profile.label()
             }
@@ -10768,7 +10212,14 @@ fn add_session_info(
         ),
     ];
     let mut cursor = top;
-    if let Some(failure) = state.filter(|state| session_has_failure(state)) {
+    let missing = state.is_some_and(is_missing_image_state);
+    if missing {
+        cursor =
+            applications::missing_image(parent, index, session, x, cursor, width, handler, mtm)
+                - 16.0;
+    } else if let Some(failure) =
+        state.filter(|state| !state.checking && session_has_failure(state))
+    {
         cursor =
             add_session_failure_card(parent, index, failure, x, cursor, width, handler, mtm) - 18.0;
     } else if let Some(check) = state
@@ -10881,7 +10332,15 @@ fn add_session_info(
     let status_detail = active
         .as_ref()
         .map(|_| "Application process and Waypipe worker are tracked by Cocoa-Way.".to_string())
-        .or_else(|| state.map(|state| state.detail.clone()))
+        .or_else(|| {
+            state.map(|state| {
+                if missing {
+                    tr("See Logs for the original runtime response.").into_owned()
+                } else {
+                    state.detail.clone()
+                }
+            })
+        })
         .unwrap_or_else(|| {
             if derived_transport_blocked {
                 apple_transport_blocked_detail(session)
@@ -10893,13 +10352,23 @@ fn add_session_info(
         (
             "Health".to_string(),
             state
-                .map(|state| session_state_label(state).to_string())
+                .map(|state| {
+                    if missing {
+                        "Missing image"
+                    } else {
+                        session_state_label(state)
+                    }
+                    .to_string()
+                })
                 .unwrap_or_else(|| "Not checked".into()),
         ),
         ("Detail".to_string(), status_detail),
     ];
     if let Some(step) = state.and_then(|state| state.failed_step) {
-        diagnostic_rows.push(("Failed step".to_string(), step.label().into()));
+        diagnostic_rows.push((
+            "Failed step".to_string(),
+            if missing { "Check image" } else { step.label() }.into(),
+        ));
     }
     if let Some(check) = state.and_then(|state| state.health_check.as_ref()) {
         diagnostic_rows.push(("Waypipe version".into(), check.waypipe_version.clone()));
@@ -10982,7 +10451,7 @@ fn add_session_info(
         let task_y = actions_y - 18.0 - task_height;
         add_application_task_card(parent, task, x, task_y, width, handler, mtm);
         supporting_card_y = task_y - 114.0;
-    } else if state.is_some_and(session_has_failure) {
+    } else if !missing && state.is_some_and(session_has_failure) {
         let error_y = actions_y - 18.0 - application_error_card_height(width);
         add_application_error_card(
             parent,
@@ -10997,18 +10466,11 @@ fn add_session_info(
         supporting_card_y = error_y - 114.0;
     }
 
-    if state.is_some_and(is_missing_image_state) {
-        add_missing_image_card(
-            parent,
-            index,
-            session,
-            x,
-            supporting_card_y,
-            width,
-            handler,
-            mtm,
-        );
-    } else if state.is_some_and(is_apple_container_stopped_state) {
+    if missing {
+        return;
+    } else if container_sessions::is_apple_container_session(session)
+        && state.is_some_and(is_apple_container_stopped_state)
+    {
         add_apple_container_stopped_card(parent, x, supporting_card_y, width, handler, mtm);
     } else if derived_transport_blocked {
         add_apple_container_transport_card(parent, x, supporting_card_y - 14.0, width, mtm);
@@ -11135,12 +10597,20 @@ fn add_labeled_rows_card(
     let card_height = 58.0 + row_heights.iter().sum::<f64>();
     let card_y = top - card_height;
     add_detail_card(parent, x, card_y, width, card_height, mtm);
-    add_label(
+    let icon = match title {
+        "Configuration" => "slider.horizontal.3",
+        "Running Instances" => "play.circle",
+        "Diagnostics" => "waveform.path.ecg",
+        "Image Details" => "square.stack.3d.up",
+        "Volume Details" => "externaldrive",
+        _ => "info.circle",
+    };
+    components::section(
         parent,
-        &tr(title),
+        title,
+        icon,
         rect(x + 22.0, top - 38.0, width - 44.0, 22.0),
         mtm,
-        TextStyle::Heading,
     );
     let mut row_y = top - 68.0;
     for ((key, value), row_height) in rows.iter().zip(row_heights) {
@@ -11481,7 +10951,7 @@ fn detail_value_is_ui_state(key: &str, value: &str) -> bool {
 }
 
 fn is_missing_image_state(state: &SessionState) -> bool {
-    state.detail.contains("not available locally")
+    !state.checking && session_has_failure(state) && state.detail.contains("not available locally")
 }
 
 fn is_apple_container_stopped_state(state: &SessionState) -> bool {
@@ -11491,11 +10961,11 @@ fn is_apple_container_stopped_state(state: &SessionState) -> bool {
 }
 
 fn is_local_image_reference(image: &str) -> bool {
-    image.starts_with("localhost/") || image.starts_with("localhost:") || !image.contains('/')
+    image.starts_with("localhost/") || image.starts_with("localhost:")
 }
 
 fn is_smoke_image_reference(image: &str) -> bool {
-    image.contains("cocoa-way-niri") || image.contains("cocoa-way-smoke")
+    image == smoke_image_reference() || image == smoke_image_reference().trim_end_matches(":latest")
 }
 
 fn smoke_image_build_command() -> Result<String, String> {
@@ -11514,108 +10984,6 @@ fn smoke_image_build_command_for_paths(containerfile: &str, context: &str) -> St
         shell_single_quote(smoke_image_reference()),
         shell_single_quote(context),
     )
-}
-
-fn add_missing_image_card(
-    parent: &NSView,
-    index: usize,
-    session: &ContainerSession,
-    x: f64,
-    y: f64,
-    width: f64,
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    let local_image = is_local_image_reference(&session.image);
-    add_detail_card(parent, x, y, width, 96.0, mtm);
-    add_label(
-        parent,
-        if local_image {
-            "Local image missing"
-        } else {
-            "Missing image"
-        },
-        rect(x + 22.0, y + 60.0, width - 44.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    let message = if local_image {
-        format!(
-            "'{}' is a local tag. Build/export OCI, then load it.",
-            short_text(&session.image, 48)
-        )
-    } else {
-        format!(
-            "'{}' is not in Apple Container yet.",
-            short_text(&session.image, 54)
-        )
-    };
-    add_label(
-        parent,
-        &message,
-        rect(x + 22.0, y + 36.0, width - 44.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    let mut button_x = x + 22.0;
-    if local_image && is_smoke_image_reference(&session.image) {
-        let build = add_button(
-            parent,
-            &tr("Build"),
-            rect(button_x, y + 6.0, 78.0, 28.0),
-            handler,
-            sel!(buildSmokeContainerSessionImage:),
-            mtm,
-        );
-        unsafe {
-            bind_profile_control(&build, index);
-            let _: () = msg_send![&*build, setToolTip:
-                &*NSString::from_str(&tr("Build the bundled example image with Apple Container"))];
-        }
-        button_x += 88.0;
-    } else if !local_image {
-        let pull = add_button(
-            parent,
-            &tr("Pull Image"),
-            rect(button_x, y + 6.0, 96.0, 28.0),
-            handler,
-            sel!(pullContainerSessionImage:),
-            mtm,
-        );
-        unsafe {
-            bind_profile_control(&pull, index);
-            let _: () = msg_send![&*pull, setToolTip:
-                &*NSString::from_str(&tr("Pull the application image with Apple Container"))];
-        }
-        button_x += 106.0;
-    }
-    let load = add_button(
-        parent,
-        &tr("Load OCI"),
-        rect(button_x, y + 6.0, 88.0, 28.0),
-        handler,
-        sel!(loadContainerSessionImage:),
-        mtm,
-    );
-    unsafe {
-        bind_profile_control(&load, index);
-        let _: () = msg_send![&*load, setToolTip:
-            &*NSString::from_str(&tr("Load an OCI archive into Apple Container"))];
-    }
-    if local_image && is_smoke_image_reference(&session.image) {
-        let build = add_button(
-            parent,
-            &tr("Copy Build Cmd"),
-            rect(button_x + 98.0, y + 6.0, 128.0, 28.0),
-            handler,
-            sel!(copySmokeImageBuildCommand:),
-            mtm,
-        );
-        unsafe {
-            let _: () = msg_send![&*build, setToolTip:
-                &*NSString::from_str(&tr("Copy an Apple Container build command for the bundled example image"))];
-        }
-    }
 }
 
 fn add_apple_container_stopped_card(
@@ -11763,54 +11131,56 @@ fn add_session_logs(
     session: &ContainerSession,
     state: Option<&SessionState>,
     x: f64,
-    y: f64,
+    top: f64,
     width: f64,
+    handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    add_detail_card(parent, x, y, width, 292.0, mtm);
-    add_label(
-        parent,
-        &tr("Launch Logs"),
-        rect(x + 22.0, y + 244.0, width - 44.0, 24.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    add_label(
-        parent,
-        &tr(
-            "Live stdout/stderr from the container runtime and waypipe client is captured for this app session.",
-        ),
-        rect(x + 22.0, y + 200.0, width - 44.0, 40.0),
-        mtm,
-        TextStyle::Body,
-    );
-    let logs = session_logs(index);
-    if logs.is_empty() {
-        let fallback = state
-            .map(|state| state.detail.clone())
-            .unwrap_or_else(|| format!("No process output captured for '{}'.", session.name));
-        add_label(
-            parent,
-            &fallback,
-            rect(x + 22.0, y + 22.0, width - 44.0, 170.0),
-            mtm,
-            TextStyle::Caption,
-        );
-        return;
+    let mut redactor = profile_diagnostic_redactor(session);
+    let lines = session_logs(index);
+    let mut output = String::new();
+    if let Some(state) = state.filter(|s| session_has_failure(s) || lines.is_empty()) {
+        output.push_str(&redactor.redact(&state.detail));
+        if !output.is_empty() && !lines.is_empty() {
+            output.push_str("\n\n");
+        }
     }
-
-    let max_chars = chars_for_width(width - 44.0, TextStyle::Mono).min(120);
-    let visible_lines = wrapped_log_lines(&logs, max_chars, 8);
-    let mut row_y = y + 176.0;
-    for line in visible_lines {
-        add_label(
+    // Keep the existing bounded history, not a second live log buffer.
+    for line in lines {
+        output.push_str(&redactor.redact(&line));
+        output.push('\n');
+    }
+    let output = output.trim_end();
+    let text = if output.is_empty() {
+        tr("No output yet")
+    } else {
+        std::borrow::Cow::Borrowed(output)
+    };
+    let w = width - 36.0;
+    let (label, text_height) = components::measured(&text, TextStyle::Mono, w, mtm);
+    unsafe {
+        let bottom = top - 78.0 - text_height;
+        add_detail_card(parent, x, bottom, width, top - bottom, mtm);
+        components::section(
             parent,
-            &line,
-            rect(x + 22.0, row_y, width - 44.0, 18.0),
+            "Launch Logs",
+            "doc.text",
+            rect(x + 18.0, top - 40.0, w - 154.0, 23.0),
             mtm,
-            TextStyle::Mono,
         );
-        row_y -= 22.0;
+        let copy = add_button(
+            parent,
+            "Copy Diagnostics",
+            rect(x + width - 160.0, top - 43.0, 142.0, 28.0),
+            handler,
+            sel!(copyApplicationDiagnostics:),
+            mtm,
+        );
+        bind_profile_control(&copy, index);
+        add_separator(parent, rect(x + 18.0, top - 53.0, w, 1.0), mtm);
+        label.setFrame(rect(x + 18.0, bottom + 12.0, w, text_height));
+        label.setSelectable(true);
+        parent.addSubview(&label);
     }
 }
 
@@ -11819,63 +11189,67 @@ fn add_session_terminal(
     index: usize,
     session: &ContainerSession,
     x: f64,
-    y: f64,
+    top: f64,
     width: f64,
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    add_detail_card(parent, x, y, width, 226.0, mtm);
-    add_label(
-        parent,
-        &tr("Terminal Bridge"),
-        rect(x + 22.0, y + 178.0, width - 44.0, 24.0),
+    let body_width = width - 44.0;
+    let target = format!(
+        "{}  ·  {}",
+        runtime_label(&session.runtime),
+        container_sessions::container_name(session)
+    );
+    let (command, h) = components::measured(
+        &container_sessions::terminal_command(session),
+        TextStyle::Mono,
+        body_width,
         mtm,
-        TextStyle::Heading,
+    );
+    let running = active_session(index).is_some();
+    let hint = if running {
+        "Open macOS Terminal and attach to this running GUI container"
+    } else {
+        "Launch this application before opening a shell"
+    };
+    let (hint_label, hint_h) = components::measured(&tr(hint), TextStyle::Caption, body_width, mtm);
+    let y = top - 160.0 - h - hint_h;
+    add_detail_card(parent, x, y, width, top - y, mtm);
+    components::section(
+        parent,
+        "Terminal Bridge",
+        "terminal",
+        rect(x + 22.0, top - 40.0, body_width, 24.0),
+        mtm,
     );
     add_label(
         parent,
-        &tr(
-            "Open a macOS Terminal shell inside the running GUI container. Launch the session first, then attach here.",
-        ),
-        rect(x + 22.0, y + 142.0, width - 44.0, 34.0),
+        &target,
+        rect(x + 22.0, top - 66.0, body_width, 20.0),
         mtm,
         TextStyle::Body,
     );
-    add_label(
-        parent,
-        &format!(
-            "Target runtime: {}    container: {}",
-            runtime_label(&session.runtime),
-            container_sessions::container_name(session)
-        ),
-        rect(x + 22.0, y + 104.0, width - 44.0, 24.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    add_label(
-        parent,
-        &container_sessions::terminal_command(session),
-        rect(x + 22.0, y + 70.0, width - 44.0, 20.0),
-        mtm,
-        TextStyle::Mono,
-    );
+    add_separator(parent, rect(x + 22.0, top - 77.0, body_width, 1.0), mtm);
+    unsafe {
+        command.setFrame(rect(x + 22.0, top - 89.0 - h, body_width, h));
+        command.setSelectable(true);
+        parent.addSubview(&command);
+        hint_label.setFrame(rect(x + 22.0, y + 58.0, body_width, hint_h));
+        parent.addSubview(&hint_label);
+    }
     let button = add_button(
         parent,
         &tr("Open Shell"),
-        rect(x + 22.0, y + 24.0, 116.0, 30.0),
+        rect(x + 22.0, y + 16.0, 150.0, 30.0),
         handler,
         sel!(openContainerTerminal:),
         mtm,
     );
+    components::button_icon(&button, "terminal", "Open Shell", true);
     unsafe {
         bind_profile_control(&button, index);
-        let _: () = msg_send![&*button, setToolTip:
-            &*NSString::from_str(&tr("Open macOS Terminal and attach to this running GUI container"))];
-        if active_session(index).is_none() {
-            let _: () = msg_send![&*button, setEnabled: false];
-            let _: () = msg_send![&*button, setToolTip:
-                &*NSString::from_str(&tr("Launch this application before opening a shell"))];
-        }
+        button.setEnabled(running);
+        let _: () = msg_send![&*button, setToolTip: &*NSString::from_str(&tr(hint))];
     }
 }
 
@@ -11883,54 +11257,38 @@ fn add_session_files(
     parent: &NSView,
     session: &ContainerSession,
     x: f64,
-    y: f64,
+    top: f64,
     width: f64,
     mtm: MainThreadMarker,
 ) {
-    add_detail_card(parent, x, y, width, 178.0, mtm);
-    add_label(
-        parent,
-        &tr("Shared Files"),
-        rect(x + 22.0, y + 130.0, width - 44.0, 24.0),
-        mtm,
-        TextStyle::Heading,
-    );
     if session.mounts.is_empty() {
-        add_label(
-            parent,
-            &tr(
-                "Declare mounts in container-sessions.toml to share project folders with this application.",
-            ),
-            rect(x + 22.0, y + 94.0, width - 44.0, 34.0),
-            mtm,
-            TextStyle::Body,
+        let hint = tr(
+            "Declare mounts in container-sessions.toml to share project folders with this application.",
         );
-        add_label(
+        let (body, h) = components::measured(&hint, TextStyle::Body, width - 44.0, mtm);
+        add_detail_card(parent, x, top - h - 74.0, width, h + 74.0, mtm);
+        components::section(
             parent,
-            &format!("No file mounts are declared for '{}'.", session.name),
-            rect(x + 22.0, y + 54.0, width - 44.0, 26.0),
+            "No shared folders",
+            "folder",
+            rect(x + 22.0, top - 40.0, width - 44.0, 24.0),
             mtm,
-            TextStyle::Caption,
         );
-    } else {
-        add_label(
-            parent,
-            &tr("Mounted folders are passed to the container runtime at launch."),
-            rect(x + 22.0, y + 98.0, width - 44.0, 28.0),
-            mtm,
-            TextStyle::Body,
-        );
-        let mut row_y = y + 64.0;
-        for mount in session.mounts.iter().take(3) {
-            add_label(
-                parent,
-                mount,
-                rect(x + 22.0, row_y, width - 44.0, 18.0),
-                mtm,
-                TextStyle::Mono,
-            );
-            row_y -= 22.0;
+        unsafe {
+            body.setFrame(rect(x + 22.0, top - h - 52.0, width - 44.0, h));
+            parent.addSubview(&body);
         }
+    } else {
+        components::text_card(
+            parent,
+            "Shared Files",
+            "folder.fill",
+            &session.mounts.join("\n"),
+            x,
+            top,
+            width,
+            mtm,
+        );
     }
 }
 
@@ -11975,21 +11333,16 @@ fn add_image_detail(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    let content_x = x + 42.0;
-    let header_y = y + height - 124.0;
-    add_label(
+    let content_x = x + 22.0;
+    let header_y = y + height - 46.0;
+    components::resource_heading(
         parent,
-        &short_text(&image.reference, 52),
-        rect(content_x, header_y, width - 84.0, 34.0),
+        &image.reference,
+        &image.runtime,
+        &image.runtime_key,
+        "square.stack.3d.up.fill",
+        rect(content_x, header_y - 21.0, width - 44.0, 48.0),
         mtm,
-        TextStyle::Title,
-    );
-    add_label(
-        parent,
-        &format!("{} image in the local runtime store", image.runtime),
-        rect(content_x, header_y - 28.0, width - 84.0, 20.0),
-        mtm,
-        TextStyle::Body,
     );
 
     let create_index = {
@@ -12011,23 +11364,24 @@ fn add_image_detail(
     let create = add_button(
         parent,
         &tr("Create Application"),
-        rect(content_x, header_y - 72.0, 142.0, 30.0),
+        rect(content_x, header_y - 68.0, 166.0, 30.0),
         handler,
         sel!(createContainerSessionFromImage:),
         mtm,
     );
     let image_has_tag = image_reference_has_tag(&image.reference);
+    let remove = tr("Remove Tag");
+    let delete = tr("Delete Image");
+    let tagged = ["…", remove.as_ref(), delete.as_ref()];
+    let untagged = ["…", delete.as_ref()];
     let more = add_popup(
         parent,
-        rect(content_x + 154.0, header_y - 72.0, 126.0, 30.0),
-        if image_has_tag {
-            &["More…", "Remove Tag", "Delete Image"]
-        } else {
-            &["More…", "Delete Image"]
-        },
+        rect(content_x + 176.0, header_y - 68.0, 32.0, 30.0),
+        if image_has_tag { &tagged } else { &untagged },
         0,
         mtm,
     );
+    panel_shell::style_more(&more);
     unsafe {
         let _: () = msg_send![&*create, setTag: create_index as isize];
         let _: () = msg_send![&*create, setToolTip:
@@ -12107,32 +11461,28 @@ fn add_image_detail(
         "Image Details",
         &rows,
         content_x,
-        header_y - 112.0,
-        width - 84.0,
+        header_y - 92.0,
+        width - 44.0,
         mtm,
     );
 
-    let inspect_y = card_y - 178.0;
-    add_detail_card(parent, content_x, inspect_y, width - 84.0, 158.0, mtm);
-    add_label(
-        parent,
-        &tr("Inspect Preview"),
-        rect(content_x + 22.0, inspect_y + 118.0, width - 128.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
     let lines = resource_preview_lines(&image.runtime_key, "image", "inspect", &image.reference);
-    let mut line_y = inspect_y + 90.0;
-    for line in lines.iter().take(4) {
-        add_label(
-            parent,
-            line,
-            rect(content_x + 22.0, line_y, width - 128.0, 18.0),
-            mtm,
-            TextStyle::Mono,
-        );
-        line_y -= 22.0;
-    }
+    let preview = lines
+        .iter()
+        .take(4)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    components::text_card(
+        parent,
+        "Inspect Preview",
+        "doc.text.magnifyingglass",
+        &preview,
+        content_x,
+        card_y - 16.0,
+        width - 44.0,
+        mtm,
+    );
 }
 
 fn add_volume_detail(
@@ -12145,21 +11495,16 @@ fn add_volume_detail(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    let content_x = x + 42.0;
-    let header_y = y + height - 124.0;
-    add_label(
+    let content_x = x + 22.0;
+    let header_y = y + height - 46.0;
+    components::resource_heading(
         parent,
-        &short_text(&volume.name, 52),
-        rect(content_x, header_y, width - 84.0, 34.0),
+        &volume.name,
+        &volume.runtime,
+        &volume.runtime_key,
+        "externaldrive.fill",
+        rect(content_x, header_y - 21.0, width - 44.0, 48.0),
         mtm,
-        TextStyle::Title,
-    );
-    add_label(
-        parent,
-        &format!("{} local volume", volume.runtime),
-        rect(content_x, header_y - 28.0, width - 84.0, 20.0),
-        mtm,
-        TextStyle::Body,
     );
 
     let delete_index = {
@@ -12176,7 +11521,7 @@ fn add_volume_detail(
     let delete = add_button(
         parent,
         &tr("Delete Volume"),
-        rect(content_x, header_y - 72.0, 124.0, 30.0),
+        rect(content_x, header_y - 68.0, 152.0, 30.0),
         handler,
         sel!(deleteLocalContainerVolume:),
         mtm,
@@ -12230,32 +11575,28 @@ fn add_volume_detail(
         "Volume Details",
         &rows,
         content_x,
-        header_y - 112.0,
-        width - 84.0,
+        header_y - 92.0,
+        width - 44.0,
         mtm,
     );
 
-    let inspect_y = card_y - 178.0;
-    add_detail_card(parent, content_x, inspect_y, width - 84.0, 158.0, mtm);
-    add_label(
-        parent,
-        &tr("Inspect Preview"),
-        rect(content_x + 22.0, inspect_y + 118.0, width - 128.0, 20.0),
-        mtm,
-        TextStyle::Heading,
-    );
     let lines = resource_preview_lines(&volume.runtime_key, "volume", "inspect", &volume.name);
-    let mut line_y = inspect_y + 90.0;
-    for line in lines.iter().take(4) {
-        add_label(
-            parent,
-            line,
-            rect(content_x + 22.0, line_y, width - 128.0, 18.0),
-            mtm,
-            TextStyle::Mono,
-        );
-        line_y -= 22.0;
-    }
+    let preview = lines
+        .iter()
+        .take(4)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    components::text_card(
+        parent,
+        "Inspect Preview",
+        "doc.text.magnifyingglass",
+        &preview,
+        content_x,
+        card_y - 16.0,
+        width - 44.0,
+        mtm,
+    );
 }
 
 fn runtime_container_detail_selection(
@@ -12630,8 +11971,8 @@ fn add_section_detail(
     mtm: MainThreadMarker,
 ) {
     let detail = match title {
-        "Images" => "Create sessions, pull/load images, and keep cleanup separate.",
-        "Volumes" => "Inspect local volumes. Deletes ask for confirmation.",
+        "Images" => "Select an image to inspect its tags or create an application.",
+        "Volumes" => "Select a volume to check its size and see which containers use it.",
         "Displays" => {
             "Create managed display windows for scripts and explicit session assignment, or let auto use the default window and allocate dedicated displays."
         }
@@ -12647,22 +11988,14 @@ fn add_section_detail(
         }
         _ => "Runtime status and diagnostics are shown on the left.",
     };
-    let content_x = x + 42.0;
-    let content_y = y + height * 0.52;
-    add_label(
-        parent,
-        &tr(title),
-        rect(content_x, content_y, width - 84.0, 42.0),
-        mtm,
-        TextStyle::Hero,
-    );
-    add_label(
-        parent,
-        &tr(detail),
-        rect(content_x, content_y - 48.0, width - 84.0, 42.0),
-        mtm,
-        TextStyle::Body,
-    );
+    let icon = match title {
+        "Images" => "square.stack.3d.up",
+        "Volumes" => "externaldrive",
+        "Activity" => "waveform.path.ecg",
+        "Commands" => "terminal",
+        _ => "info.circle",
+    };
+    panel_shell::empty_state(parent, rect(x, y, width, height), icon, title, detail, mtm);
 }
 
 fn add_detail_card(
@@ -12821,231 +12154,6 @@ fn apple_container_data_root() -> String {
         .to_string()
 }
 
-unsafe fn add_session_row(
-    parent: &NSView,
-    session: &ContainerSession,
-    index: usize,
-    selected: bool,
-    state: Option<SessionState>,
-    y: f64,
-    width: f64,
-    handler: *mut AnyObject,
-    mtm: MainThreadMarker,
-) {
-    let card_w = (width - 24.0).max(0.0);
-    let process_active = active_session(index).is_some();
-    let state_label = state
-        .as_ref()
-        .map(|state| session_state_label(&state))
-        .unwrap_or(if process_active {
-            "Running"
-        } else if session_has_apple_transport_block(session) {
-            "Blocked"
-        } else {
-            "Validating"
-        });
-    let missing_image = state.as_ref().is_some_and(is_missing_image_state);
-    let transport_blocked = session_has_apple_transport_block(session);
-    let launch_busy = process_active || session_is_launch_busy(state.as_ref());
-    let card_frame = rect(12.0, y + 10.0, card_w, 160.0);
-    add_profile_card(
-        parent,
-        card_frame,
-        selected,
-        runtime_nav(&session.runtime),
-        mtm,
-    );
-    add_label(
-        parent,
-        &session.name,
-        rect(32.0, y + 136.0, card_w - 174.0, 24.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    let status = add_label(
-        parent,
-        &tr(state_label),
-        rect(card_w - 132.0, y + 138.0, 112.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    if let Some(detail) = state.as_ref().map(|state| state.detail.as_str()) {
-        unsafe {
-            let _: () = msg_send![&*status, setToolTip: &*NSString::from_str(detail)];
-        }
-    }
-    add_label(
-        parent,
-        &format!(
-            "{} · {}",
-            session_display_command(session),
-            tr(session_presentation_summary(session))
-        ),
-        rect(32.0, y + 112.0, card_w - 52.0, 20.0),
-        mtm,
-        TextStyle::Body,
-    );
-    add_label(
-        parent,
-        runtime_label(&session.runtime),
-        rect(32.0, y + 90.0, card_w - 52.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    add_label(
-        parent,
-        &short_image_label(&session.image, 54),
-        rect(32.0, y + 68.0, card_w - 52.0, 20.0),
-        mtm,
-        TextStyle::Body,
-    );
-    add_label(
-        parent,
-        &tr(if process_active {
-            "1 active instance"
-        } else {
-            "No running instances"
-        }),
-        rect(32.0, y + 46.0, card_w - 52.0, 18.0),
-        mtm,
-        TextStyle::Caption,
-    );
-    add_hit_button(
-        parent,
-        card_frame,
-        index,
-        handler,
-        sel!(selectContainerSession:),
-        mtm,
-    );
-
-    let primary_label = if process_active {
-        "Open"
-    } else if launch_busy {
-        state.as_ref().map(session_state_label).unwrap_or("Running")
-    } else if transport_blocked {
-        "Blocked"
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            "Build"
-        } else if is_local_image_reference(&session.image) {
-            "Load OCI"
-        } else {
-            "Pull"
-        }
-    } else {
-        "Launch"
-    };
-    let primary_selector = if process_active {
-        sel!(selectContainerSession:)
-    } else if launch_busy || transport_blocked {
-        sel!(checkContainerSession:)
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            sel!(buildSmokeContainerSessionImage:)
-        } else if is_local_image_reference(&session.image) {
-            sel!(loadContainerSessionImage:)
-        } else {
-            sel!(pullContainerSessionImage:)
-        }
-    } else {
-        sel!(launchContainerSession:)
-    };
-    let primary_tooltip = if process_active {
-        "Open this application profile and inspect its running instance"
-    } else if state.as_ref().is_some_and(|state| state.checking) {
-        "Running launch preflight checks."
-    } else if launch_busy {
-        "This application is starting or stopping"
-    } else if transport_blocked {
-        "Apple Container GUI relay is currently unavailable"
-    } else if missing_image {
-        if is_smoke_image_reference(&session.image) {
-            "Build the bundled example image with Apple Container before launching"
-        } else if is_local_image_reference(&session.image) {
-            "Load an OCI archive into Apple Container before launching"
-        } else {
-            "Pull the missing image before launching"
-        }
-    } else {
-        "Launch an application instance from this saved profile"
-    };
-    let primary = add_button(
-        parent,
-        &tr(primary_label),
-        rect(32.0, y + 14.0, 82.0, 28.0),
-        handler,
-        primary_selector,
-        mtm,
-    );
-    unsafe {
-        bind_profile_control(&primary, index);
-        let _: () = msg_send![&*primary, setToolTip:
-            &*NSString::from_str(&tr(primary_tooltip))];
-        if !process_active && (launch_busy || transport_blocked) {
-            let _: () = msg_send![&*primary, setEnabled: false];
-        }
-    }
-
-    if process_active || matches!(state_label, "Running" | "Stopping") {
-        let force_stop = state
-            .as_ref()
-            .is_some_and(|state| state.force_stop_available);
-        let stop = add_button(
-            parent,
-            if force_stop {
-                "Force Stop"
-            } else {
-                "Stop Instance"
-            },
-            rect(
-                124.0,
-                y + 14.0,
-                if force_stop { 100.0 } else { 112.0 },
-                28.0,
-            ),
-            handler,
-            if force_stop {
-                sel!(forceStopContainerSession:)
-            } else {
-                sel!(stopContainerSession:)
-            },
-            mtm,
-        );
-        unsafe {
-            bind_profile_control(&stop, index);
-            let _: () = msg_send![&*stop, setToolTip:
-            &*NSString::from_str(if force_stop {
-                "Immediately terminate an application that did not stop gracefully"
-            } else {
-                "Ask the application to exit gracefully"
-            })];
-        }
-    }
-
-    let more = add_popup(
-        parent,
-        rect(card_w - 58.0, y + 14.0, 46.0, 28.0),
-        &[
-            &tr("…"),
-            &tr("Duplicate Profile"),
-            &tr("Export Profile"),
-            &tr("View Raw Configuration"),
-            &tr("Delete Profile"),
-            &tr("Resources & Platform..."),
-        ],
-        0,
-        mtm,
-    );
-    unsafe {
-        let _: () = msg_send![&*more, setTarget: handler];
-        let _: () = msg_send![&*more, setAction: sel!(applicationProfileMoreAction:)];
-        bind_profile_control(&more, index);
-        let _: () = msg_send![&*more, setToolTip:
-            &*NSString::from_str(&tr("More profile actions"))];
-    }
-}
-
 fn session_display_command(session: &ContainerSession) -> String {
     if let Some(command) = session.command.as_deref() {
         return profile_diagnostic_redactor(session).redact(command);
@@ -13142,7 +12250,6 @@ fn short_text(value: &str, max_chars: usize) -> String {
 
 fn chars_for_width(width: f64, style: TextStyle) -> usize {
     let average_char_width = match style {
-        TextStyle::Hero => 15.0,
         TextStyle::Title => 12.0,
         TextStyle::Heading => 8.5,
         TextStyle::Section | TextStyle::Caption => 6.5,
@@ -13218,10 +12325,6 @@ fn split_at_char_count(value: &str, max_chars: usize) -> (&str, &str) {
     value.split_at(split)
 }
 
-fn short_image_label(image: &str, max_chars: usize) -> String {
-    short_text(image, max_chars)
-}
-
 fn runtime_label(runtime: &str) -> &'static str {
     match runtime.trim().to_ascii_lowercase().as_str() {
         "docker" => "Docker",
@@ -13261,6 +12364,7 @@ fn add_label(
         let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
         label.setFrame(frame);
         label.setSelectable(false);
+        native_layout::tint(&label, style);
         let font = label_font(style);
         let _: () = msg_send![&*label, setFont: &*font];
         // Headings must stay on one line; treating every tall label as multiline
@@ -13306,7 +12410,6 @@ fn add_label(
 
 fn line_height_for_style(style: TextStyle) -> f64 {
     match style {
-        TextStyle::Hero => 34.0,
         TextStyle::Title => 27.0,
         TextStyle::Heading => 20.0,
         TextStyle::Section => 17.0,
@@ -13402,7 +12505,7 @@ fn add_hit_button(
     handler: *mut AnyObject,
     action: objc2::runtime::Sel,
     mtm: MainThreadMarker,
-) {
+) -> Retained<NSButton> {
     unsafe {
         let button = NSButton::buttonWithTitle_target_action(
             &NSString::from_str(&tr("")),
@@ -13418,6 +12521,7 @@ fn add_hit_button(
             bind_profile_control(&button, tag);
         }
         parent.addSubview(&button);
+        button
     }
 }
 
@@ -13426,61 +12530,6 @@ fn add_card(parent: &NSView, frame: NSRect, mtm: MainThreadMarker) {
         let card = NSBox::initWithFrame(mtm.alloc::<NSBox>(), frame);
         native_layout::style_card(&card);
         parent.addSubview(&card);
-    }
-}
-
-fn add_profile_card(
-    parent: &NSView,
-    frame: NSRect,
-    selected: bool,
-    runtime_nav: usize,
-    mtm: MainThreadMarker,
-) {
-    if !selected {
-        add_card(parent, frame, mtm);
-        return;
-    }
-    unsafe {
-        let card = NSBox::initWithFrame(mtm.alloc::<NSBox>(), frame);
-        card.setBoxType(NSBoxType::NSBoxCustom);
-        card.setTitle(&NSString::from_str(&tr("")));
-        card.setTransparent(false);
-        card.setCornerRadius(12.0);
-        card.setBorderWidth(1.5);
-        let accent = NSColor::controlAccentColor();
-        card.setFillColor(&accent.colorWithAlphaComponent(0.09));
-        card.setBorderColor(&accent.colorWithAlphaComponent(0.75));
-        parent.addSubview(&card);
-    }
-    add_runtime_accent(
-        parent,
-        runtime_nav,
-        rect(
-            frame.origin.x,
-            frame.origin.y + 10.0,
-            4.0,
-            frame.size.height - 20.0,
-        ),
-        mtm,
-    );
-}
-
-fn add_runtime_accent(parent: &NSView, nav: usize, frame: NSRect, mtm: MainThreadMarker) {
-    unsafe {
-        let accent = NSBox::initWithFrame(mtm.alloc::<NSBox>(), frame);
-        accent.setBoxType(NSBoxType::NSBoxCustom);
-        accent.setTitle(&NSString::from_str(&tr("")));
-        accent.setTransparent(false);
-        accent.setCornerRadius(frame.size.width / 2.0);
-        accent.setBorderWidth(0.0);
-        let color = match nav {
-            NAV_APPLE_CONTAINER => NSColor::systemBlueColor(),
-            NAV_DOCKER => NSColor::systemTealColor(),
-            NAV_ORBSTACK => NSColor::systemOrangeColor(),
-            _ => NSColor::controlAccentColor(),
-        };
-        accent.setFillColor(&color.colorWithAlphaComponent(0.9));
-        parent.addSubview(&accent);
     }
 }
 
@@ -14170,14 +13219,11 @@ mod tests {
             2560.0,
         ] {
             for nav in 0..=NAV_RUNNING {
-                let (sidebar, list, detail) = panel_pane_widths(width, nav);
+                let (sidebar, list, detail) = panel_pane_widths(width, nav, false);
                 assert!((sidebar + list + detail - width).abs() < 0.001);
-                assert!(sidebar >= 208.0);
+                assert!(sidebar >= 200.0);
                 assert!(list >= LIST_MIN_WIDTH);
-                if matches!(
-                    nav,
-                    NAV_DISPLAYS | NAV_APPLE_CONTAINER | NAV_DOCKER | NAV_ORBSTACK
-                ) {
+                if !panel_shell::split(nav) {
                     assert_eq!(detail, 0.0);
                 } else {
                     assert!(detail >= DETAIL_MIN_WIDTH);
@@ -14231,7 +13277,7 @@ mod tests {
     #[test]
     fn layout_application_actions_fit_with_legacy_scroller_width() {
         for width in [PANEL_MIN_WIDTH, 1040.0, 1180.0, 1440.0] {
-            let (_, _, detail) = panel_pane_widths(width, NAV_SESSIONS);
+            let (_, _, detail) = panel_pane_widths(width, NAV_SESSIONS, false);
             let content_width = detail - 15.0 - 84.0;
             for widths in [&[128.0, 88.0, 92.0][..], &[104.0, 142.0, 170.0][..]] {
                 let frames = action_frames(42.0, 300.0, content_width, widths, 30.0);

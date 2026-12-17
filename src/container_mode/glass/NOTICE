@@ -1,0 +1,6 @@
+AetherGlass
+Copyright 2026 J-x-Z
+
+Built with AetherLang 0.3.2 (https://github.com/J-x-Z/AetherLang).
+Cocoa-Way adapts the native opening and background renderer and includes
+compiled portions of AetherLang's standard library under the Apache License 2.0.

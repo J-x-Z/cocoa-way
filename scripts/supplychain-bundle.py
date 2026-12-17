@@ -85,6 +85,11 @@ def check_bundle(app, version, arch):
         info = plistlib.load(stream)
     require(info["CFBundleVersion"] == info["CFBundleShortVersionString"] == version, "Bundle version mismatch")
     require(info["CFBundleExecutable"] == "cocoa-way", "Wrong bundle executable")
+    require(info.get("CFBundleIconFile") == "AppIcon.icns", "Wrong application icon")
+    icon = inside(app / "Contents/Resources/AppIcon.icns", app)
+    require(icon.read_bytes() == (ROOT / "assets/AppIcon.icns").read_bytes(), "Application icon mismatch")
+    for name in ("LICENSE", "NOTICE"):
+        inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
     binaries = [app / "Contents/MacOS" / name for name in EXECUTABLES]
     framework_dir = app / "Contents/Frameworks"
@@ -146,12 +151,16 @@ def create_bundle(app, version):
     resources.mkdir()
     for name in EXECUTABLES:
         shutil.copy2(ROOT / "target/release" / name, binaries / name)
-    shutil.copy2(ROOT / "assets/icon.png", resources / "AppIcon.png")
+    shutil.copy2(ROOT / "assets/AppIcon.icns", resources / "AppIcon.icns")
+    credits = resources / "AetherGlass"
+    credits.mkdir()
+    for name in ("LICENSE", "NOTICE"):
+        shutil.copy2(ROOT / "src/container_mode/glass" / name, credits / name)
     info = {
         "CFBundleExecutable": "cocoa-way", "CFBundleIdentifier": "com.jxz.cocoa-way",
         "CFBundleName": "Cocoa-Way", "CFBundleDisplayName": "Cocoa-Way",
         "CFBundleVersion": version, "CFBundleShortVersionString": version,
-        "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon",
+        "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon.icns",
         "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
     }

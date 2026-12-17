@@ -3,10 +3,7 @@ use std::collections::HashSet;
 
 use objc2::rc::Retained;
 use objc2::{msg_send, sel};
-use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSLayoutAttribute as Attribute, NSStackView, NSView,
-    NSWindow,
-};
+use objc2_app_kit::{NSButton, NSStackView, NSWindow};
 use objc2_foundation::{MainThreadMarker, NSString};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
@@ -25,9 +22,7 @@ struct DetailToggle {
 }
 
 struct DisplaysPage {
-    root: Retained<NSView>,
-    sidebar: ScrollStack,
-    content: ScrollStack,
+    layout: panel_shell::WidePage,
     details: Vec<DetailToggle>,
 }
 
@@ -57,11 +52,7 @@ pub(super) fn relayout() -> bool {
             let Some(page) = page.as_ref() else {
                 return false;
             };
-            unsafe {
-                page.root.layoutSubtreeIfNeeded();
-            }
-            page.sidebar.reflow();
-            page.content.reflow();
+            page.layout.reflow();
             true
         })
     })
@@ -104,130 +95,26 @@ pub(super) fn install(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    let (width, height) = content_size(window);
-    let root = ui::view(mtm);
-    unsafe {
-        root.setFrame(rect(0.0, 0.0, width, height));
-        root.setAutoresizingMask(
-            NSAutoresizingMaskOptions::NSViewWidthSizable
-                | NSAutoresizingMaskOptions::NSViewHeightSizable,
-        );
-    }
-    let sidebar_host = add_sidebar_background(&root, panel_shell::SIDEBAR_WIDTH, height, mtm);
-    let sidebar = panel_shell::sidebar(&sidebar_host, sessions.len(), NAV_DISPLAYS, handler, mtm);
-
-    let main = ui::view(mtm);
-    ui::attach(&root, &main);
-    ui::constrain(
-        &main,
-        Attribute::Leading,
-        Some((&root, Attribute::Leading)),
-        panel_shell::SIDEBAR_WIDTH,
-    );
-    ui::constrain(
-        &main,
-        Attribute::Trailing,
-        Some((&root, Attribute::Trailing)),
-        0.0,
-    );
-    ui::constrain(&main, Attribute::Top, Some((&root, Attribute::Top)), 0.0);
-    ui::constrain(
-        &main,
-        Attribute::Bottom,
-        Some((&root, Attribute::Bottom)),
-        0.0,
-    );
-
-    let header = ui::view(mtm);
-    ui::attach(&main, &header);
-    ui::constrain(
-        &header,
-        Attribute::Leading,
-        Some((&main, Attribute::Leading)),
-        0.0,
-    );
-    ui::constrain(
-        &header,
-        Attribute::Trailing,
-        Some((&main, Attribute::Trailing)),
-        0.0,
-    );
-    ui::constrain(&header, Attribute::Top, Some((&main, Attribute::Top)), 0.0);
-    ui::constrain(&header, Attribute::Height, None, panel_shell::HEADER_HEIGHT);
-    panel_shell::populate_header(&header, NAV_DISPLAYS, handler, mtm);
-
-    let footer = ui::view(mtm);
-    ui::attach(&main, &footer);
-    ui::constrain(
-        &footer,
-        Attribute::Leading,
-        Some((&main, Attribute::Leading)),
-        0.0,
-    );
-    ui::constrain(
-        &footer,
-        Attribute::Trailing,
-        Some((&main, Attribute::Trailing)),
-        0.0,
-    );
-    ui::constrain(
-        &footer,
-        Attribute::Bottom,
-        Some((&main, Attribute::Bottom)),
-        0.0,
-    );
-    ui::constrain(&footer, Attribute::Height, None, panel_shell::FOOTER_HEIGHT);
-    panel_shell::populate_footer(&footer, mtm);
-
-    let mut content = ScrollStack::new(24.0, mtm);
-    ui::attach(&main, &content.scroll);
-    ui::constrain(
-        &content.scroll,
-        Attribute::Leading,
-        Some((&main, Attribute::Leading)),
-        0.0,
-    );
-    ui::constrain(
-        &content.scroll,
-        Attribute::Trailing,
-        Some((&main, Attribute::Trailing)),
-        0.0,
-    );
-    ui::constrain(
-        &content.scroll,
-        Attribute::Top,
-        Some((&header, Attribute::Bottom)),
-        0.0,
-    );
-    ui::constrain(
-        &content.scroll,
-        Attribute::Bottom,
-        Some((&footer, Attribute::Top)),
-        0.0,
-    );
-
+    let mut layout = panel_shell::WidePage::new(window, sessions.len(), NAV_DISPLAYS, handler, mtm);
     let mut details = Vec::new();
     populate(
-        &mut content,
+        &mut layout.content,
         &mut details,
         sessions,
         config_error,
         handler,
         mtm,
     );
-    let scroll_pointer = Retained::as_ptr(&content.scroll) as usize;
+    let scroll_pointer = Retained::as_ptr(&layout.content.scroll) as usize;
+    let root = layout.root.clone();
     PAGE.with(|page| {
-        page.replace(Some(DisplaysPage {
-            root: root.clone(),
-            sidebar,
-            content,
-            details,
-        }));
+        page.replace(Some(DisplaysPage { layout, details }));
     });
     *DETAIL_SCROLL_VIEW.lock().unwrap() = None;
     *LIST_SCROLL_VIEW.lock().unwrap() = Some(TrackedScrollView {
         pointer: scroll_pointer,
         key: "list:3".into(),
+        installed_height: None,
     });
     window.setContentView(Some(&root));
     relayout();
@@ -239,7 +126,7 @@ pub(super) fn install(
                 .get("list:3")
                 .copied()
                 .unwrap_or(0.0);
-            page.content.restore(distance);
+            page.layout.content.restore(distance);
         }
     });
 }

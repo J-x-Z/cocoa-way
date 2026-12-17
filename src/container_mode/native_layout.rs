@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{ClassType, msg_send, msg_send_id};
+use objc2::{msg_send, msg_send_id};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBox, NSBoxType, NSButton, NSColor, NSFont, NSImage, NSImageView,
     NSLayoutAttribute as Attribute, NSLayoutConstraint, NSLayoutConstraintOrientation as Axis,
@@ -12,7 +12,6 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy)]
 pub(super) enum TextStyle {
-    Hero,
     Title,
     Heading,
     Section,
@@ -24,7 +23,6 @@ pub(super) enum TextStyle {
 pub(super) fn label_font(style: TextStyle) -> Retained<NSFont> {
     unsafe {
         match style {
-            TextStyle::Hero => NSFont::boldSystemFontOfSize(28.0),
             TextStyle::Title => NSFont::boldSystemFontOfSize(22.0),
             TextStyle::Heading => NSFont::boldSystemFontOfSize(15.0),
             TextStyle::Section => NSFont::boldSystemFontOfSize(12.0),
@@ -128,9 +126,14 @@ pub(super) fn toolbar(
     actions: &NSView,
     mtm: MainThreadMarker,
 ) -> Retained<NSStackView> {
-    // Keep the title and controls on separate rows even at the narrowest pane.
-    let toolbar = stack(true, 8.0, mtm);
-    arranged(&toolbar, title, true);
+    // Give the actions their intrinsic width; only the title may compress.
+    // NSTextField's frame extends beyond its alignment rect on both edges.
+    let toolbar = stack(false, 12.0, mtm);
+    unsafe {
+        title.setContentHuggingPriority_forOrientation(240.0, Axis::Horizontal);
+        title.setContentCompressionResistancePriority_forOrientation(245.0, Axis::Horizontal);
+    }
+    arranged(&toolbar, title, false);
     arranged(&toolbar, actions, false);
     toolbar
 }
@@ -150,10 +153,14 @@ pub(super) fn wrapping_label(
         label.setTranslatesAutoresizingMaskIntoConstraints(false);
         label.setContentCompressionResistancePriority_forOrientation(249.0, Axis::Horizontal);
         label.setContentCompressionResistancePriority_forOrientation(1000.0, Axis::Vertical);
-        if matches!(style, TextStyle::Caption) {
-            let _: () = msg_send![&*label, setTextColor: &*NSColor::secondaryLabelColor()];
-        }
+        tint(&label, style);
         label
+    }
+}
+
+pub(super) fn tint(label: &NSTextField, style: TextStyle) {
+    if matches!(style, TextStyle::Caption | TextStyle::Section) {
+        unsafe { label.setTextColor(Some(&NSColor::secondaryLabelColor())) };
     }
 }
 
@@ -194,13 +201,26 @@ pub(super) fn button(
     }
 }
 
+pub(super) fn symbol_image(name: &str, description: &str) -> Option<Retained<NSImage>> {
+    let description = NSString::from_str(description);
+    // Symbols introduced after the deployment target are absent on older Macs.
+    [name, "square.grid.2x2", "circle"]
+        .into_iter()
+        .find_map(|candidate| unsafe {
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(candidate),
+                Some(&description),
+            )
+        })
+}
+
 pub(super) fn symbol(
     name: &str,
     description: &str,
     mtm: MainThreadMarker,
 ) -> Retained<NSImageView> {
     unsafe {
-        let image: Option<Retained<NSImage>> = msg_send_id![NSImage::class(), imageWithSystemSymbolName: &*NSString::from_str(name), accessibilityDescription: &*NSString::from_str(description)];
+        let image = symbol_image(name, description);
         let view: Retained<NSImageView> =
             msg_send_id![mtm.alloc::<NSImageView>(), initWithFrame: rect(0.0, 0.0, 20.0, 20.0)];
         let _: () = msg_send![&*view, setImage: image.as_deref()];
@@ -242,14 +262,18 @@ pub(super) fn card(body: &NSStackView, mtm: MainThreadMarker) -> Retained<NSBox>
 }
 
 pub(super) fn style_card(card: &NSBox) {
+    surface(card, 15.0, 0.27);
+}
+
+pub(super) fn surface(card: &NSBox, radius: f64, opacity: f64) {
     unsafe {
         card.setBoxType(NSBoxType::NSBoxCustom);
         card.setTitle(&NSString::from_str(""));
         card.setTransparent(false);
-        card.setCornerRadius(12.0);
-        card.setBorderWidth(0.5);
-        card.setBorderColor(&NSColor::separatorColor().colorWithAlphaComponent(0.35));
-        card.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(0.8));
+        card.setCornerRadius(radius);
+        card.setBorderWidth(0.7);
+        card.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.11));
+        card.setFillColor(&NSColor::controlBackgroundColor().colorWithAlphaComponent(opacity));
     }
 }
 

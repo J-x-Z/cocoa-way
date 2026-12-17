@@ -1,0 +1,90 @@
+// A single closed thread runs through three lobes. Each half-lobe follows a
+// circular shoulder, a straight run and a rounded turn. Use the same topology
+// in the app mark and the Fourier synthesis (no raster assets).
+use field::{Field,TAU,ease,clamp};
+extern "C" {fn sin(v:f64)->f64;fn cos(v:f64)->f64;}
+struct Spectra {re:[f64;31],im:[f64;31]}
+struct XY {x:f64,y:f64}
+
+fn mark(u:f64)->XY {
+    let sector:u32=(3.0*u) as u32;
+    let v:f64=6.0*u-2.0*(sector as f64);
+    let k:f64=if v>1.0 {2.0-v} else {v};
+    let mut x:f64=0.312;
+    let mut y:f64= -0.548;
+    if k<0.41 {
+        let a:f64=TAU*0.25*k/0.41;
+        x=0.312*sin(a);y-=0.312*cos(a);
+    } else if k<0.92 {
+        y+=0.618*(k-0.41)/0.51;
+    } else {
+        let a:f64=(k-0.92)/0.08;
+        x-=0.0954*a*a;y=0.07+0.2202*a-0.05505*a*a;
+    }
+    if v>1.0 {
+        let tmp:f64=x;
+        x=0.5*tmp+0.866025403784*y;y=0.866025403784*tmp-0.5*y;
+    }
+    let angle:f64= -TAU*(sector as f64)/3.0;
+    XY{x:x*cos(angle)-y*sin(angle),y:y*cos(angle)+x*sin(angle)}
+}
+
+// 144-point discrete Fourier transform. Retain the 31 low, signed modes.
+// Threefold symmetry cancels all but the k == -1 (mod 3) harmonics.
+fn spectrum()->Spectra {
+    let mut s:Spectra=Spectra{re:[0.0;31],im:[0.0;31]};
+    let mut i:u32=0;
+    while i<144 {
+        let u:f64=(i as f64)/144.0;
+        let p:XY=mark(u);
+        let mut k:i32= -13;
+        while k<=14 {
+            let phase:f64=TAU*(k as f64)*u;
+            s.re[k+15]+=(p.x*cos(phase)+p.y*sin(phase))/144.0;
+            s.im[k+15]+=(p.y*cos(phase)-p.x*sin(phase))/144.0;
+            k+=3;
+        }
+        i+=1;
+    }
+    s
+}
+pub fn threads(out:*f32,f:*Field,x:*f64,steps:u32,count:u32) {
+    let s:Spectra=spectrum();
+    let time:f64=x[10];
+    let release:f64=x[11];
+    let mut j:u32=0;
+    while j<count {
+        let ratio:f64=(j as f64)/(count as f64);
+        let phase:f64=TAU*ratio;
+        let w:f64=f.wave[j%12];
+        let mut i:u32=0;
+        while i<=steps {
+            let u:f64=(i as f64)/(steps as f64);
+            let start:f64=ease((time-0.21*(1.0-u)-0.12*ratio)/0.86);
+            let burst:f64=ease((release-0.11*ratio-0.19*(1.0-u))/0.70);
+            let curl:f64=(1.0-start)*(1.0+0.48*(1.0-u));
+            let t:f64=TAU*u+time*0.42+0.014*w+phase*curl*0.83;
+            let mut re:f64=0.0;
+            let mut im:f64=0.0;
+            let mut k:i32= -13;
+            while k<=14 {
+                let a:f64=(k as f64)*t;
+                let strength:f64=if k==2 {1.0} else {start};
+                re+=strength*(s.re[k+15]*cos(a)-s.im[k+15]*sin(a));
+                im+=strength*(s.re[k+15]*sin(a)+s.im[k+15]*cos(a));
+                k+=3;
+            }
+            let c:f64=0.092+0.014*w;
+            re+=c*cos(phase+3.0*t+time);
+            im+=c*sin(phase+3.0*t+time);
+            let a:f64=0.044*f.wave[7]-4.9*curl+burst*(1.0+0.58*w);
+            let radius:f64=1.0+curl*(2.8+0.86*w)+burst*burst*(9.3+2.0*w);
+            let off:u32=64+3*(j*(steps+1)+i);
+            out[off]=(radius*(re*cos(a)-im*sin(a))) as f32;
+            out[off+1]=(radius*(re*sin(a)+im*cos(a))) as f32;
+            out[off+2]=((1.0-burst)*(0.53+0.47*start)*(0.74+0.26*sin(phase+2.0*t+time))) as f32;
+            i+=1;
+        }
+        j+=1;
+    }
+}

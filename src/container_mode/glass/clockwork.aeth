@@ -1,0 +1,27 @@
+// Time-based motion instead of a per-frame advance. The host supplies only
+// deltas, targets, direct manipulation and a bounded action impulse.
+use field::{clamp,ease};
+extern "C" {fn exp(x:f64)->f64;}
+
+pub const HOLD_MIN:f64=0.5;
+pub const GATHER:f64=1.38;
+pub const SCATTER:f64=0.65;
+
+pub fn opening_phase(seconds:f64,ready_at:f64,motion:bool)->f64 {
+    let hold:f64=if motion {GATHER} else {HOLD_MIN};
+    if ready_at<0.0 || seconds<hold || seconds<ready_at {return 0.0;}
+    if !motion {return 1.0;}
+    let start:f64=if ready_at>hold {ready_at} else {hold};
+    clamp((seconds-start)/SCATTER,0.0,1.0)
+}
+
+pub fn advance(x:*f64,dt:f64,tx:f64,ty:f64,speed:f64,enabled:bool) {
+    let d:f64=if enabled {clamp(dt,0.0,0.075)} else {0.0};
+    x[0]+=d*speed*0.01;
+    if x[0]>999990.0 {x[0]=0.0;}
+    let pull:f64=1.0-exp(-8.5*d);
+    x[2]+=(tx-x[2])*pull;
+    x[3]+=(ty-x[3])*pull;
+    x[4]=if enabled {x[4]*exp(-3.4*d)} else {0.0};
+    x[7]=if enabled {clamp(x[7]+d/0.74,0.0,1.0)} else {1.0};
+}

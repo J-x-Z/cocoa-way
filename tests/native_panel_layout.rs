@@ -28,6 +28,13 @@ fn main() {
         MainThreadMarker::new().expect("Native layout tests must run on the AppKit main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert!(ui::symbol_image("cocoa.way.no.such.symbol", "Application").is_some());
+    unsafe {
+        let card = objc2_app_kit::NSBox::initWithFrame(mtm.alloc(), frame(180.0, 80.0));
+        ui::surface(&card, 14.0, 0.27);
+        assert!((card.fillColor().alphaComponent() - 0.27).abs() < 0.01);
+        assert_eq!(card.cornerRadius(), 14.0);
+    }
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc::<NSWindow>(),
@@ -237,14 +244,19 @@ fn main() {
 fn check_application_toolbar(mtm: MainThreadMarker) {
     let root = ui::view(mtm);
     let title = ui::single_line("Applications", TextStyle::Title, mtm);
-    let actions = ui::stack(false, 8.0, mtm);
-    let buttons: Vec<Retained<NSButton>> = ["New Application", "Reload"]
+    let actions = ui::stack(false, 6.0, mtm);
+    let buttons: Vec<Retained<NSButton>> = ["+", "↻"]
         .iter()
         .map(|title| unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
         })
         .collect();
     for button in &buttons {
+        unsafe {
+            button.setBordered(false);
+        }
+        ui::constrain(button, Attribute::Width, None, 32.0);
+        ui::constrain(button, Attribute::Height, None, 30.0);
         ui::arranged(&actions, button, false);
     }
     let toolbar = ui::toolbar(&title, &actions, mtm);
@@ -263,25 +275,20 @@ fn check_application_toolbar(mtm: MainThreadMarker) {
     );
     ui::constrain(
         &toolbar,
-        Attribute::Top,
-        Some((&root, Attribute::Top)),
-        14.0,
-    );
-    ui::constrain(
-        &toolbar,
-        Attribute::Bottom,
-        Some((&root, Attribute::Bottom)),
-        -14.0,
+        Attribute::CenterY,
+        Some((&root, Attribute::CenterY)),
+        0.0,
     );
     for width in [344.0, 380.0, 470.0, 344.0] {
         unsafe {
-            root.setFrame(frame(width, 96.0));
+            root.setFrame(frame(width, 64.0));
             root.layoutSubtreeIfNeeded();
             assert!((root.frame().size.width - width).abs() < 0.5);
             assert!(
-                title.frame().origin.y
-                    >= actions.frame().origin.y + actions.frame().size.height + 7.0,
-                "Application heading overlaps its controls at width {width}"
+                title.frame().origin.x + title.frame().size.width + 9.5 <= actions.frame().origin.x,
+                "Insufficient toolbar gap at width {width}: title={:?}, actions={:?}",
+                title.frame(),
+                actions.frame()
             );
             assert!(actions.frame().size.width <= width - 40.0);
             for button in &buttons {
@@ -290,11 +297,12 @@ fn check_application_toolbar(mtm: MainThreadMarker) {
                 assert!(
                     bounds.origin.x >= 18.0 && bounds.origin.x + bounds.size.width <= width - 18.0
                 );
-                assert!(bounds.origin.y >= 10.0);
+                assert!(bounds.origin.y >= 10.0 && bounds.origin.y + bounds.size.height <= 54.0);
+                assert!((bounds.origin.y + bounds.size.height * 0.5 - 32.0).abs() <= 1.0);
             }
         }
     }
     println!(
-        "Applications toolbar: separate title/actions fit panes 344, 380, 470 logical pixels."
+        "Applications toolbar: compact title and actions fit panes 344, 380, 470 logical pixels."
     );
 }

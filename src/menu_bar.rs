@@ -500,7 +500,7 @@ fn show_connection_save_error(message: &str, mtm: MainThreadMarker) {
 }
 
 fn install_application_icon(app: &NSApplication, mtm: MainThreadMarker) {
-    static ICON: &[u8] = include_bytes!("../assets/icon.png");
+    static ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
     let data = NSData::with_bytes(ICON);
     match NSImage::initWithData(mtm.alloc::<NSImage>(), &data) {
         Some(icon) => unsafe { app.setApplicationIconImage(Some(&icon)) },

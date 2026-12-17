@@ -3,6 +3,24 @@ fn main() {
     {
         // Use pkg-config so Homebrew/Nix/other setups can resolve dependencies.
         check_pkg_config("xkbcommon", "libxkbcommon");
+        // AetherGlass's native AetherLang output is checked in so source builds
+        // and Homebrew don't need the compiler or a WebView at runtime.
+        let field = "src/container_mode/glass/backdrop.c";
+        println!("cargo:rerun-if-changed={field}");
+        cc::Build::new()
+            .file(field)
+            .opt_level(2)
+            .flag("-fno-builtin")
+            .warnings(false)
+            .compile("cocoa_way_glass");
+        let opening = "src/container_mode/glass/opening.m";
+        println!("cargo:rerun-if-changed={opening}");
+        cc::Build::new()
+            .file(opening)
+            .flag("-fobjc-arc")
+            .compile("cocoa_way_opening");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=AppKit");
     }
 }
 

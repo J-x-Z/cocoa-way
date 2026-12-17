@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) const RESERVED_HEIGHT: f64 = 280.0;
-const CARD_HEIGHT: f64 = 242.0;
+const CARD_HEIGHT: f64 = 152.0;
+pub(super) const RESERVED_HEIGHT: f64 = CARD_HEIGHT + 16.0;
 static SELECTIONS: LazyLock<Mutex<HashMap<usize, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static OPTIONS: Mutex<Vec<SelectedRuntimeContainer>> = Mutex::new(Vec::new());
@@ -34,11 +34,17 @@ fn selected_index(options: &[SelectedRuntimeContainer], name: Option<&str>) -> O
 }
 
 fn button_frames(width: f64, bottom: f64) -> [NSRect; 4] {
-    let button_width = (width - 86.0) / 2.0;
+    let columns = if width >= 650.0 { 4 } else { 2 };
+    let button_width = (width - 76.0 - (columns - 1) as f64 * 10.0) / columns as f64;
     std::array::from_fn(|index| {
         rect(
-            38.0 + (index % 2) as f64 * (button_width + 10.0),
-            bottom + if index < 2 { 56.0 } else { 18.0 },
+            38.0 + (index % columns) as f64 * (button_width + 10.0),
+            bottom
+                + if columns == 2 && index < 2 {
+                    56.0
+                } else {
+                    18.0
+                },
             button_width,
             30.0,
         )
@@ -80,22 +86,6 @@ pub(super) fn add(
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) -> f64 {
-    let bottom = y + 18.0 - CARD_HEIGHT;
-    add_card(parent, rect(24.0, bottom, width - 48.0, CARD_HEIGHT), mtm);
-    add_label(
-        parent,
-        &tr("Container Quick Controls"),
-        rect(38.0, bottom + 206.0, width - 76.0, 22.0),
-        mtm,
-        TextStyle::Heading,
-    );
-    add_label(
-        parent,
-        &tr("Controls container lifecycle, not application launch."),
-        rect(38.0, bottom + 166.0, width - 76.0, 34.0),
-        mtm,
-        TextStyle::Caption,
-    );
     let options = options(nav, rows);
     let index = {
         let mut selections = SELECTIONS.lock().unwrap();
@@ -107,47 +97,61 @@ pub(super) fn add(
         }
         index
     };
-    let names: Vec<&str> = if options.is_empty() {
-        vec!["—"]
-    } else {
-        options.iter().map(|row| row.name.as_str()).collect()
+    let Some(index) = index else {
+        OPTIONS.lock().unwrap().clear();
+        return y;
     };
+    let top = y + 30.0;
+    let extra = if width < 650.0 { 38.0 } else { 0.0 };
+    let bottom = top - CARD_HEIGHT - extra;
+    add_card(parent, rect(24.0, bottom, width - 48.0, top - bottom), mtm);
+    components::section(
+        parent,
+        "Container Quick Controls",
+        "switch.2",
+        rect(38.0, top - 39.0, width - 76.0, 22.0),
+        mtm,
+    );
+    let names: Vec<&str> = options.iter().map(|row| row.name.as_str()).collect();
     let popup = add_popup(
         parent,
-        rect(38.0, bottom + 126.0, width - 76.0, 30.0),
+        rect(38.0, top - 86.0, width - 186.0, 30.0),
         &names,
-        index.unwrap_or(0),
+        index,
         mtm,
     );
     unsafe {
         let _: () = msg_send![&*popup, setTarget: handler];
         let _: () = msg_send![&*popup, setAction: sel!(selectQuickRuntimeContainer:)];
         let _: () = msg_send![&*popup, setTag: nav as isize];
-        let _: () = msg_send![&*popup, setEnabled: index.is_some()];
         let _: () = msg_send![&*popup, setToolTip: &*NSString::from_str(&tr("Select a container"))];
     }
-    let selected = index.map(|index| &options[index]);
-    let running = selected.is_some_and(|row| row.running);
-    add_label(
+    let row = &options[index];
+    let running = row.running;
+    let color = unsafe {
+        if running {
+            NSColor::systemGreenColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        }
+    };
+    components::badge(
         parent,
-        &tr(match selected {
-            Some(row) if row.running => "Running",
-            Some(_) => "Stopped",
-            None => "No actionable containers. Reload after starting the runtime.",
-        }),
-        rect(38.0, bottom + 92.0, width - 76.0, 30.0),
+        if running { "Running" } else { "Stopped" },
+        &color,
+        width - 134.0,
+        top - 81.0,
+        96.0,
         mtm,
-        TextStyle::Caption,
     );
-    let action_index = selected.map(|row| {
-        push_runtime_container_action(&row.runtime, &row.name, row.docker_target.clone())
-    });
-    let detail_index = selected.map(|row| {
+    let action_index =
+        push_runtime_container_action(&row.runtime, &row.name, row.docker_target.clone());
+    let detail_index = {
         let mut actions = RUNTIME_CONTAINER_SELECT_ACTIONS.lock().unwrap();
         let index = actions.len();
         actions.push(row.clone());
         index
-    });
+    };
     let actions = [
         (
             if running { "Stop" } else { "Start" },
@@ -157,7 +161,7 @@ pub(super) fn add(
                 sel!(startRuntimeContainer:)
             },
             action_index,
-            selected.is_some(),
+            true,
         ),
         (
             "Restart",
@@ -171,24 +175,27 @@ pub(super) fn add(
             action_index,
             running,
         ),
-        (
-            "Details",
-            sel!(selectRuntimeContainer:),
-            detail_index,
-            selected.is_some(),
-        ),
+        ("Details", sel!(selectRuntimeContainer:), detail_index, true),
     ];
     for ((title, action, tag, enabled), frame) in
         actions.into_iter().zip(button_frames(width, bottom))
     {
         let button = add_button(parent, title, frame, handler, action, mtm);
+        let symbol = match title {
+            "Stop" => "stop.fill",
+            "Start" => "play.fill",
+            "Restart" => "arrow.clockwise",
+            "Terminal" => "terminal",
+            _ => "info.circle",
+        };
+        components::button_icon(&button, symbol, title, true);
         unsafe {
-            let _: () = msg_send![&*button, setTag: tag.map_or(-1, |index| index as isize)];
+            let _: () = msg_send![&*button, setTag: tag as isize];
             let _: () = msg_send![&*button, setEnabled: enabled];
         }
     }
     *OPTIONS.lock().unwrap() = options;
-    y - RESERVED_HEIGHT
+    y - RESERVED_HEIGHT - extra
 }
 
 #[cfg(test)]
@@ -251,8 +258,13 @@ mod tests {
                 assert!(frame.origin.y + frame.size.height <= 186.0);
             }
             assert!(frames[0].origin.x + frames[0].size.width < frames[1].origin.x);
-            assert!(frames[2].origin.y + frames[2].size.height < frames[0].origin.y);
+            if width >= 650.0 {
+                assert!(frames[1].origin.x + frames[1].size.width < frames[2].origin.x);
+                assert_eq!(frames[0].origin.y, frames[3].origin.y);
+            } else {
+                assert!(frames[2].origin.y + frames[2].size.height < frames[0].origin.y);
+            }
         }
-        assert!(RESERVED_HEIGHT > CARD_HEIGHT + 18.0);
+        assert!(RESERVED_HEIGHT > CARD_HEIGHT);
     }
 }

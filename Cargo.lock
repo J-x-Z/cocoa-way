@@ -172,9 +172,10 @@ dependencies = [
 
 [[package]]
 name = "cocoa-way"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "block2",
+ "cc",
  "libc",
  "log",
  "objc2",
