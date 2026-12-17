@@ -3,11 +3,12 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 256 * MIB;
 const MAX_TEXTURE_ALLOCATIONS: usize = 4096;
 // Base renderer share plus at most one oversized frame. Preserve a bounded base
 // cache for root/UI subsurfaces so a valid 6K/8K child can also be displayed.
-const MAX_RENDERER_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RENDERER_TEXTURE_BYTES: usize = 64 * MIB;
 const MAX_RENDERER_TEXTURE_ALLOCATIONS: usize = 1024;
 
 pub(crate) struct BudgetWake {
@@ -17,6 +18,7 @@ pub(crate) struct BudgetWake {
     allocations: AtomicUsize,
     oversized_bytes: AtomicUsize,
     oversized_allocations: AtomicUsize,
+    drawable_bytes: AtomicUsize,
 }
 
 impl BudgetWake {
@@ -28,7 +30,19 @@ impl BudgetWake {
             allocations: AtomicUsize::new(0),
             oversized_bytes: AtomicUsize::new(0),
             oversized_allocations: AtomicUsize::new(0),
+            drawable_bytes: AtomicUsize::new(0),
         })
+    }
+
+    // Only a native drawable, never a client-supplied buffer, can grow the share.
+    // Allow for the presented and incoming root plus their full-size subsurfaces.
+    pub(crate) fn set_drawable_size(&self, width: u32, height: u32) {
+        let working_set = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4 * 4)
+            .min(MAX_TEXTURE_BYTES / 2)
+            .next_multiple_of(8 * MIB);
+        self.drawable_bytes.store(working_set, Ordering::Relaxed);
     }
 }
 
@@ -66,6 +80,24 @@ impl TextureBudget {
     #[cfg(test)]
     pub(super) fn new(max_bytes: usize, max_allocations: usize) -> Arc<Self> {
         Self::with_client_limits(max_bytes, max_allocations, max_bytes, max_allocations)
+    }
+
+    fn drawable_limit(&self, wake: &BudgetWake) -> usize {
+        wake.drawable_bytes
+            .load(Ordering::Relaxed)
+            .min(self.max_bytes / 2)
+            .max(self.max_client_bytes)
+    }
+
+    pub(crate) fn describe(&self, wake: &BudgetWake) -> String {
+        format!(
+            "process limit={}MiB/{} allocations, renderer={}MiB or {}MiB plus one oversized frame/{} allocations",
+            self.max_bytes / MIB,
+            self.max_allocations,
+            self.drawable_limit(wake) / MIB,
+            self.max_client_bytes / MIB,
+            self.max_client_allocations
+        )
     }
 
     fn with_client_limits(
@@ -139,10 +171,21 @@ impl TextureBudget {
             .load(Ordering::Relaxed)
             .saturating_sub(usize::from(credit.is_some()));
         let oversized = bytes > self.max_client_bytes;
+        // Borrow the oversized slot for a large window's ordinary textures, never
+        // both. On downsizing, allow shrinking an idle image even if the rest of
+        // the cache hasn't caught up with the smaller drawable yet.
+        let normal_limit = if oversized || oversized_allocations != 0 {
+            self.max_client_bytes
+        } else {
+            self.drawable_limit(wake)
+        };
+        let shrinking =
+            !oversized && credit.is_some_and(|old| !old.oversized && bytes <= old.bytes);
+        let normal_charge = normal_bytes.saturating_add(if oversized { 0 } else { bytes });
         if bytes > self.max_bytes.saturating_sub(state.bytes)
             || state.allocations >= self.max_allocations
             || (oversized && oversized_allocations != 0)
-            || (!oversized && bytes > self.max_client_bytes.saturating_sub(normal_bytes))
+            || (!shrinking && normal_charge > normal_limit)
             || local_allocations >= self.max_client_allocations
         {
             Self::wait(&mut state, wake);
@@ -421,6 +464,86 @@ mod tests {
     }
 
     #[test]
+    fn retina_firefox_admits_the_next_frame_with_live_subsurfaces() {
+        let budget = TextureBudget::with_client_limits(
+            MAX_TEXTURE_BYTES,
+            MAX_TEXTURE_ALLOCATIONS,
+            MAX_RENDERER_TEXTURE_BYTES,
+            MAX_RENDERER_TEXTURE_ALLOCATIONS,
+        );
+        let (window, _) = wake();
+        let (other, _) = wake();
+        let bytes = (3600usize * 2260 * 4).next_multiple_of(64 * 1024);
+        window.set_drawable_size(1800, 1130);
+        let current = budget.try_reserve(bytes, &window).unwrap();
+        let chrome = budget.try_reserve(8 * MIB, &window).unwrap();
+        current.begin_read();
+        // At the original 64 MiB limit the very next upload in #33 is refused.
+        assert_eq!(budget.drawable_limit(&window), 64 * MIB);
+        assert!(matches!(
+            budget.try_reserve(bytes, &window),
+            Err(BudgetError::Pressure)
+        ));
+        window.set_drawable_size(3600, 2260);
+        assert_eq!(budget.drawable_limit(&window), 128 * MIB);
+        assert_eq!(budget.drawable_limit(&other), 64 * MIB);
+        for _ in 0..120 {
+            let _next = budget.try_reserve(bytes, &window).unwrap();
+            let _content = budget.try_reserve(bytes, &window).unwrap();
+            assert!(matches!(
+                budget.try_reserve(bytes, &window),
+                Err(BudgetError::Pressure)
+            ));
+            assert!(matches!(
+                budget.try_reserve(80 * MIB, &window),
+                Err(BudgetError::Pressure)
+            ));
+        }
+        current.end_read();
+        let next = budget.try_reserve(bytes, &window).unwrap();
+        window.set_drawable_size(1280, 720);
+        let smaller = budget
+            .try_reserve_replacing(30 * MIB, &window, Some(&current))
+            .unwrap();
+        assert!(matches!(
+            budget.try_reserve(1, &window),
+            Err(BudgetError::Pressure)
+        ));
+        drop((current, next, smaller, chrome));
+        assert_eq!(budget.state.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn large_drawables_share_a_hard_process_limit_even_on_resize() {
+        let budget = TextureBudget::with_client_limits(
+            MAX_TEXTURE_BYTES,
+            MAX_TEXTURE_ALLOCATIONS,
+            MAX_RENDERER_TEXTURE_BYTES,
+            MAX_RENDERER_TEXTURE_ALLOCATIONS,
+        );
+        let (a, _) = wake();
+        let (b, _) = wake();
+        let (c, _) = wake();
+        let mut textures = Vec::new();
+        for client in [&a, &b] {
+            client.set_drawable_size(u32::MAX, u32::MAX);
+            assert_eq!(budget.drawable_limit(client), MAX_TEXTURE_BYTES / 2);
+            textures.push(budget.try_reserve(64 * MIB, client).unwrap());
+            textures.push(budget.try_reserve(64 * MIB, client).unwrap());
+        }
+        assert!(matches!(
+            budget.try_reserve(1, &c),
+            Err(BudgetError::Pressure)
+        ));
+        assert!(matches!(
+            budget.try_reserve_replacing(1, &a, Some(&textures[0])),
+            Err(BudgetError::Pressure)
+        ));
+        drop(textures);
+        assert!(budget.try_reserve(1, &c).is_ok());
+    }
+
+    #[test]
     fn six_k_and_eight_k_frames_get_one_frame_shares_not_unbounded_rings() {
         let budget = TextureBudget::with_client_limits(
             MAX_TEXTURE_BYTES,
@@ -432,6 +555,7 @@ mod tests {
         let (other, _) = wake();
         let other_frame = budget.try_reserve(32 * 1024 * 1024, &other).unwrap();
         for (width, height) in [(6016usize, 3384usize), (7680, 4320)] {
+            large.set_drawable_size(width as u32, height as u32);
             let bytes = (width * height * 4).next_multiple_of(64 * 1024);
             assert!(bytes > MAX_RENDERER_TEXTURE_BYTES && bytes < MAX_TEXTURE_BYTES);
             let frame = budget.try_reserve(bytes, &large).unwrap();

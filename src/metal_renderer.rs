@@ -378,6 +378,7 @@ impl MetalRenderer {
             let border_pipeline = make_pipeline(&device, &vert, &frag_border, true)?;
             let wake_window = window.clone();
             let budget_wake = BudgetWake::new(move || wake_window.request_redraw());
+            budget_wake.set_drawable_size(size.width, size.height);
 
             Ok(Self {
                 width: size.width,
@@ -469,6 +470,7 @@ impl MetalRenderer {
         }
         self.width = width;
         self.height = height;
+        self.budget_wake.set_drawable_size(width, height);
         unsafe {
             self.layer.setDrawableSize(objc2_foundation::CGSize {
                 width: width as f64,
@@ -877,7 +879,8 @@ impl MetalRenderer {
             );
             if result == PixelDrawResult::Rejected || !self.allocation_warning.replace(true) {
                 log::warn!(
-                    "Metal texture admission {result:?} ({tex_w}x{tex_h}, {denial:?}); process limit=256MiB/4096 allocations, renderer base=64MiB plus one oversized frame/1024 allocations"
+                    "Metal texture admission {result:?} ({tex_w}x{tex_h}, {denial:?}); {}",
+                    self.texture_budget.describe(&self.budget_wake)
                 );
             }
             if result == PixelDrawResult::Deferred {

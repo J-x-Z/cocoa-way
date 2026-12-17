@@ -10,6 +10,15 @@ fn texture(
     height: usize,
     target: bool,
 ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+    texture_and_cost(device, width, height, target).0
+}
+
+fn texture_and_cost(
+    device: &ProtocolObject<dyn MTLDevice>,
+    width: usize,
+    height: usize,
+    target: bool,
+) -> (Retained<ProtocolObject<dyn MTLTexture>>, usize) {
     let desc = unsafe { MTLTextureDescriptor::new() };
     desc.setTextureType(MTLTextureType::MTLTextureType2D);
     desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -35,7 +44,7 @@ fn texture(
         "{width}x{height} target={target}: allocated={} heap_estimate={estimate}",
         texture.allocatedSize()
     );
-    texture
+    (texture, estimate)
 }
 
 fn region(width: usize, height: usize) -> MTLRegion {
@@ -47,6 +56,54 @@ fn region(width: usize, height: usize) -> MTLRegion {
             depth: 1,
         },
     }
+}
+
+#[test]
+#[ignore = "explicit opt-in: requires Metal and two offscreen Retina textures"]
+fn headless_metal_retina_replacement_budget() {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let device =
+            Retained::<ProtocolObject<dyn MTLDevice>>::from_raw(MTLCreateSystemDefaultDevice())
+                .expect("Metal device required for explicit GPU validation");
+        let budget = TextureBudget::shared();
+        let window = BudgetWake::new(|| {});
+        let (front, cost) = texture_and_cost(&device, 3600, 2260, false);
+        let current = budget.try_reserve(cost, &window).unwrap();
+        current.begin_read();
+        let (_child, child_cost) = texture_and_cost(&device, 2048, 1024, false);
+        let _child_hold = budget.try_reserve(child_cost, &window).unwrap();
+        assert!(matches!(
+            budget.try_reserve_replacing(cost, &window, Some(&current)),
+            Err(BudgetError::Pressure)
+        ));
+        window.set_drawable_size(3600, 2260);
+        let _next_hold = budget
+            .try_reserve_replacing(cost, &window, Some(&current))
+            .unwrap();
+        let (next, next_cost) = texture_and_cost(&device, 3600, 2260, false);
+        assert_eq!(cost, next_cost);
+        let frames = [(&front, [1u8, 2, 3, 255]), (&next, [7, 8, 9, 255])];
+        for (texture, pixel) in frames {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(1, 1),
+                0,
+                slice_bytes(&pixel),
+                4,
+            );
+        }
+        for (texture, expected) in frames {
+            let mut pixel = [0u8; 4];
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(pixel.as_mut_ptr().cast()).unwrap(),
+                4,
+                region(1, 1),
+                0,
+            );
+            assert_eq!(pixel, expected);
+        }
+        current.end_read();
+        eprintln!("Retina replacement: {cost} bytes per frame + {child_cost} bytes for child");
+    });
 }
 
 // Independent surface-edge -> raw-buffer-edge reference (6x8 source pixels).
