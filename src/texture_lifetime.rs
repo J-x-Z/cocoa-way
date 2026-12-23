@@ -1056,10 +1056,10 @@ mod tests {
     }
 
     #[test]
-    fn completion_racing_retirement_is_either_prunable_or_wakes_maintenance() {
+    fn completion_racing_retirement_is_either_prunable_or_requests_a_trim() {
         use std::sync::Barrier;
 
-        for _ in 0..100 {
+        for round in 0..=100 {
             let budget = TextureBudget::new(8, 2);
             let wake = BudgetWake::new(|| {});
             let gate = Arc::new(FrameGate::default());
@@ -1074,14 +1074,25 @@ mod tests {
                 other_barrier.wait();
                 frame.complete()
             });
-            barrier.wait();
+            // Force one completion after the sweep, then race all other rounds.
+            if round != 0 {
+                barrier.wait();
+            }
             accounted_upload(&mut versions, &budget, &wake, 4, 2, &mut allocations).unwrap();
-            let removed = versions.prune_idle();
-            let woke = completed.join().unwrap();
-            // Completion can also allow the upload to update the original slot
-            // in place; then there is no alternate requiring reclamation at all.
-            assert!(removed != 0 || woke || !versions.has_alternates());
             versions.prune_idle();
+            if round == 0 {
+                assert!(versions.has_alternates());
+                barrier.wait();
+            }
+            assert!(!completed.join().unwrap(), "no redraw was requested");
+            // Early completion allows in-place reuse or immediate pruning. A late
+            // completion must instead leave a trim request for the owning cache.
+            if versions.has_alternates() {
+                assert!(wake.take_trim_request());
+                assert_eq!(versions.prune_idle(), 1);
+                assert!(!wake.take_trim_request());
+            }
+            assert_eq!(*versions.current().unwrap().pixels.lock().unwrap(), [2; 4]);
             assert!(budget.reserve(4, &wake).is_some());
         }
     }
