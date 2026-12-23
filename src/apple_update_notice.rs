@@ -464,18 +464,19 @@ mod native {
 mod tests {
     use super::*;
 
-    const BASELINE: Version = (1, 6, 0);
+    const BASELINE: Version = APPLE_SECURITY_BASELINE;
 
     #[test]
     fn confirmed_older_cli_is_offered() {
         let installed = confirmed_cli_version(true, b"container CLI version 1.5.2 (build: abc)\n");
         assert_eq!(installed, Some((1, 5, 2)));
         assert!(should_offer(installed, BASELINE, false));
+        assert!(should_offer(Some((1, 7, 1)), BASELINE, false));
     }
 
     #[test]
     fn equal_and_newer_versions_do_not_prompt() {
-        for text in ["1.6.0", "1.6.1", "1.10.0", "2.0.0", "1.6.0+build.12"] {
+        for text in ["1.8.0", "1.8.1", "1.10.0", "2.0.0", "1.8.0+build.12"] {
             assert!(!should_offer(parse_version(text), BASELINE, false));
         }
     }
@@ -545,7 +546,7 @@ mod tests {
         let mut preferences = std::collections::BTreeMap::new();
         let key = dismissal_key(BASELINE);
         assert_eq!(crate::macos_preferences::DOMAIN, "com.jxz.cocoa-way");
-        assert_eq!(key, "appleContainerUpdateDismissed.1.6.0");
+        assert_eq!(key, "appleContainerUpdateDismissed.1.8.0");
         preferences.insert(key.clone(), DISMISSAL_VALUE);
         assert_eq!(
             preferences.get(&dismissal_key(BASELINE)),
@@ -556,9 +557,9 @@ mod tests {
             BASELINE,
             preferences.contains_key(&key)
         ));
-        let next = (1, 7, 0);
+        let next = (1, 9, 0);
         assert!(should_offer(
-            Some((1, 6, 0)),
+            Some(BASELINE),
             next,
             preferences.contains_key(&dismissal_key(next))
         ));

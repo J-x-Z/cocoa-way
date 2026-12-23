@@ -100,7 +100,7 @@ impl FrameLifetime {
         prepared.ptr_eq(&Arc::downgrade(self)) && !self.completion_started.load(Ordering::Acquire)
     }
 
-    /// Signal success OR GPU error. Wake deferred demand or reclaim retired cache slots.
+    /// Signal success OR GPU error. Only deferred demand needs another frame.
     pub(crate) fn complete(&self) -> bool {
         if self.completion_started.swap(true, Ordering::AcqRel) {
             return false;
@@ -117,9 +117,9 @@ impl FrameLifetime {
         self.completed.store(true, Ordering::Release);
         // Publish completion BEFORE checking retirement: if retirement races us,
         // either its pruning sees an idle slot or this check requests maintenance.
-        let reclaim = TextureReservation::notify_reclaimable(&reservations);
+        TextureReservation::notify_reclaimable(&reservations);
         drop(reservations); // Budget callbacks run outside the frame's reader lock.
-        self.gate.release() || reclaim
+        self.gate.release()
     }
 
     pub(crate) fn retain_reservation(&self, reservation: &Arc<TextureReservation>) {
@@ -564,20 +564,33 @@ mod tests {
     }
 
     #[test]
-    fn retired_completion_requests_reclamation_without_polling_current_images() {
-        let budget = TextureBudget::shared();
-        let wake = BudgetWake::new(|| {});
+    fn retired_completion_trims_only_its_owner_without_requesting_a_frame() {
+        let budget = TextureBudget::new(32, 4);
+        let wake = BudgetWake::new(|| panic!("no redraw demand"));
+        let other = BudgetWake::new(|| panic!("unrelated window"));
         let reservation = budget.reserve(4, &wake).unwrap();
+        let spare = budget.reserve(4, &wake).unwrap();
+        let _unrelated = budget.reserve(4, &other).unwrap();
         let gate = Arc::new(FrameGate::default());
         let frame = gate.begin().unwrap();
+        let last = gate.begin().unwrap();
         frame.retain_reservation(&reservation);
+        last.retain_reservation(&reservation);
+        last.retain_reservation(&spare);
         reservation.set_retired(true);
-        assert!(frame.complete());
+        spare.set_retired(true);
+        assert!(!frame.complete());
+        assert!(!wake.take_trim_request());
+        assert!(!last.complete());
+        assert!(wake.take_trim_request());
+        assert!(!wake.take_trim_request());
+        assert!(!other.take_trim_request());
         assert!(!frame.complete());
         reservation.set_retired(false); // Reuse an idle version as the current image.
         let frame = gate.begin().unwrap();
         frame.retain_reservation(&reservation);
         assert!(!frame.complete()); // A cached fallback cannot start a redraw loop.
+        assert!(!wake.take_trim_request());
     }
 
     #[test]

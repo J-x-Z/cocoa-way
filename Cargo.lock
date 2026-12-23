@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "cocoa-way"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "block2",
  "cc",

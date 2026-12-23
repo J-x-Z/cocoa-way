@@ -6,9 +6,6 @@ use objc2_app_kit::{
     NSAppearance, NSBezierPath, NSGradient, NSGradientDrawingOptions, NSImage, NSImageScaling,
     NSImageView, NSResponder, NSWindowOcclusionState, NSWorkspace,
 };
-use objc2_app_kit::{
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-};
 use objc2_foundation::NSTimer;
 use std::cell::{Cell, RefCell};
 
@@ -149,15 +146,15 @@ fn draw_sky(bounds: NSRect) -> objc2::runtime::Bool {
     let night = dark();
     let NSSize { width, height } = bounds.size;
     unsafe {
-        let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+        let solid = native_layout::solid_background();
         color(
             if night { 0x050d1d } else { 0xeaf2fa },
             if solid {
                 1.0
             } else if night {
-                0.24
+                0.19
             } else {
-                0.28
+                0.23
             },
         )
         .setFill();
@@ -210,9 +207,12 @@ declare_class!(
             let size = self.bounds().size;
             let night = dark();
             for (strip, rgb) in points.chunks_exact(POINTS * 2).zip([0x44dfff, 0x829bff, 0x47dec3]) {
-                for (offset, weight, alpha) in [
-                    (0.0, 17.0, 0.03), (0.0, 6.0, 0.06), (0.0, 1.0, 0.43),
-                    (0.05, 0.65, 0.20), (0.14, 0.55, 0.14), (0.30, 0.5, 0.09),
+                // The artwork is above the system blur. Give it a soft core
+                // rather than drawing a sharp line through labels and badges.
+                for (offset, strokes) in [
+                    (0.0, &[(24.0, 0.035), (12.0, 0.055), (5.0, 0.10), (2.0, 0.14)][..]),
+                    (0.14, &[(2.0, 0.065)][..]),
+                    (0.30, &[(1.5, 0.04)][..]),
                 ] {
                     unsafe {
                         let path = NSBezierPath::bezierPath();
@@ -223,9 +223,11 @@ declare_class!(
                             }
                         });
                         path.appendBezierPathWithPoints_count(line.as_mut_ptr(), POINTS as isize);
-                        color(if night {rgb} else {0x307dca}, if night {alpha} else {alpha*0.68}).setStroke();
-                        path.setLineWidth(weight);
-                        path.stroke();
+                        for &(weight, alpha) in strokes {
+                            color(if night {rgb} else {0x307dca}, if night {alpha} else {alpha*0.68}).setStroke();
+                            path.setLineWidth(weight);
+                            path.stroke();
+                        }
                     }
                 }
             }
@@ -240,17 +242,7 @@ pub(super) fn backdrop(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSView>
         let root = native_layout::view(mtm);
         root.setFrame(frame);
         root.setAutoresizingMask(stretch);
-        // Mix the desktop through the system blur, not through the controls.
-        // A low material weight lets sharp details behind the window compete
-        // with labels. Keep the tint subtle instead.
-        let material = NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), frame);
-        material.setAutoresizingMask(stretch);
-        material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        material.setMaterial(NSVisualEffectMaterial::Sidebar);
-        material.setState(NSVisualEffectState::Active);
-        if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency() {
-            material.setAlphaValue(0.86);
-        }
+        let material = native_layout::window_material(root.bounds(), mtm);
         root.addSubview(&material);
         let image = NSImage::imageWithSize_flipped_drawingHandler(
             NSSize {

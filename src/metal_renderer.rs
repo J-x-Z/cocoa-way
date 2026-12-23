@@ -231,7 +231,7 @@ struct TextureReclamation {
     pending: bool,
 }
 
-fn prune_idle_texture_versions(reclaim_spares: bool) -> TextureReclamation {
+fn reclaim_idle_texture_spares() -> TextureReclamation {
     let mut reclamation = TextureReclamation::default();
     TEXTURE_CACHES.with(|caches| {
         caches.borrow_mut().retain(|cache| {
@@ -240,18 +240,8 @@ fn prune_idle_texture_versions(reclaim_spares: bool) -> TextureReclamation {
             };
             if let Ok(mut entries) = cache.try_borrow_mut() {
                 for entry in entries.values_mut() {
-                    if reclaim_spares {
-                        reclamation.removed |= entry.textures.prune_idle() != 0;
-                        reclamation.pending |= entry.textures.has_alternates();
-                    } else {
-                        let size = entry
-                            .textures
-                            .current()
-                            .map(|texture| (texture.width, texture.height));
-                        entry.textures.retain_idle_spare(|texture| {
-                            Some((texture.width, texture.height)) == size
-                        });
-                    }
+                    reclamation.removed |= entry.textures.prune_idle() != 0;
+                    reclamation.pending |= entry.textures.has_alternates();
                 }
             }
             true
@@ -479,9 +469,27 @@ impl MetalRenderer {
         }
     }
 
+    /// Coalesce GPU retirements on the next normal event-loop turn. Allocation
+    /// pressure can still reclaim idle spares across all windows immediately.
+    pub fn trim_retired_textures(&self) {
+        if !self.budget_wake.take_trim_request() {
+            return;
+        }
+        for entry in self.texture_cache.borrow_mut().values_mut() {
+            if entry.textures.has_alternates() {
+                let size = entry
+                    .textures
+                    .current()
+                    .map(|texture| (texture.width, texture.height));
+                entry
+                    .textures
+                    .retain_idle_spare(|texture| Some((texture.width, texture.height)) == size);
+            }
+        }
+    }
+
     /// Begin a frame: set clear colour, acquire drawable, start the render pass.
     pub fn clear(&self, r: f32, g: f32, b: f32, a: f32) -> bool {
-        prune_idle_texture_versions(false);
         let mut frame_slot = self.frame.borrow_mut();
         // Drop any leftover frame state from a previous incomplete frame.
         *frame_slot = None;
@@ -857,7 +865,7 @@ impl MetalRenderer {
                     return Err(PixelDrawResult::Deferred);
                 }
                 Err(PrepareError::Allocation(Some(BudgetError::Pressure))) if attempt == 0 => {
-                    prune_idle_texture_versions(true);
+                    reclaim_idle_texture_spares();
                     continue;
                 }
                 Err(PrepareError::Allocation(denial)) => denial,
@@ -866,7 +874,7 @@ impl MetalRenderer {
             // Observe alternates as well as reader counts: a just-idled alternate
             // can still own the charge even after its last reader has disappeared.
             let reclamation = if denial == Some(BudgetError::Pressure) {
-                prune_idle_texture_versions(true)
+                reclaim_idle_texture_spares()
             } else {
                 TextureReclamation::default()
             };

@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-2.1.5-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
+[![Version](https://img.shields.io/badge/version-2.1.6-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
 [![Build Status](https://github.com/J-x-Z/cocoa-way/actions/workflows/release.yml/badge.svg)](https://github.com/J-x-Z/cocoa-way/actions)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -30,9 +30,7 @@ Applications are modeled around three objects:
 
 Version 2.1 adds an opt-in interactive desktop background, event-driven Wayland wakeups, display-aware frame pacing, and bounded transport backpressure. It also reduces dependency maintenance with pinned upstream Smithay, a small reproducible patch set, no unused Pixman linkage, and pinned native window bindings. Existing SSH, container, Desktop, and Rootless workflows remain available.
 
-Version 2.1.1 focuses on startup diagnostics, clearer native controls, language settings, bounded client dispatch, and safer application and rendering lifecycles. End-to-end input and display latency remains under investigation; this update does not claim to eliminate it.
-
-**2.1.5** fixes a texture budget limit that could leave large Rootless Firefox windows stuck on the first frame on Retina displays. The native panel now groups actions by status, shows how to recover a missing image, and lets you switch between a dynamic and static backdrop. The Dock and Finder use the same rounded icon.
+**2.1.6** adds optional menu bar reminders for new releases and explains when the Apple Container service needs to start. It also refines the panel backdrop and avoids redundant rendering work when several windows are open.
 
 ## Demo
 
@@ -70,7 +68,7 @@ Apple Container is a separate Apple runtime and is not bundled with Cocoa-Way. A
 2. Open Cocoa-Way and select **Container > Apple Container**.
 3. Use **Start System**, then confirm that the Compatibility card reports a running service.
 
-Use the latest official release. [1.6.0](https://github.com/apple/container/releases/tag/1.6.0) adds pinned-image digest verification and build-context security fixes and remains the recommended security baseline. Install the complete package: `build` and `builder` are CLI plugins. Cocoa-Way checks runtime capabilities separately from the version number. [Apple Container 1.7.1](https://github.com/apple/container/releases/tag/1.7.1) was tested with its default init image for managed launch, Transport V2, bidirectional text and PNG clipboard, and audio delivery to CoreAudio.
+Use [Apple Container 1.8.0](https://github.com/apple/container/releases/tag/1.8.0) or newer for filesystem and forwarded socket permission fixes. Install the complete package: `build` and `builder` are CLI plugins. Cocoa-Way checks runtime capabilities separately from the version number. [Apple Container 1.7.1](https://github.com/apple/container/releases/tag/1.7.1) was tested with its default init image for managed launch, Transport V2, bidirectional text and PNG clipboard, and audio delivery to CoreAudio.
 
 This runtime is optional when Cocoa-Way is used only with SSH, Docker, OrbStack, or an existing local Waypipe socket.
 
@@ -110,6 +108,8 @@ cocoa-way
 ```
 
 Startup installs the menu bar controls without opening an application panel or an empty display window. The Cocoa-Way icon on the right side of the macOS menu bar provides applications, saved connections, displays, environment checks, and diagnostic logs. Open the panel from this menu when needed; closing it keeps Cocoa-Way running. Use **Quit Cocoa-Way** to exit. A Desktop display opens when a client connects, or through **New Display Window**. Rootless applications still open their own native windows.
+
+Cocoa-Way checks GitHub for stable releases at startup and caches results for 12 hours. It never downloads or installs updates automatically. Use the menu bar to hide a reminder or skip a version. To disable checks, turn off **Settings > Check for Cocoa-Way updates at startup**.
 
 Connect to an SSH host with the compatibility script:
 

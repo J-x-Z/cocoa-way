@@ -41,18 +41,22 @@ fn defaults_for_suite(
 pub(crate) mod tests {
     use super::*;
     use objc2::msg_send;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(crate) struct OwnedSuite(pub(crate) String);
 
     impl OwnedSuite {
         pub(crate) fn new() -> Self {
+            // Parallel tests can see the same wall-clock tick on macOS.
+            static NEXT_SUITE: AtomicUsize = AtomicUsize::new(0);
             Self(format!(
-                "com.jxz.cocoa-way.preferences-test.{}.{}",
+                "com.jxz.cocoa-way.preferences-test.{}.{}.{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_SUITE.fetch_add(1, Ordering::Relaxed)
             ))
         }
 

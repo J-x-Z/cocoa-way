@@ -11,6 +11,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+mod app_update;
 mod apple_runtime;
 mod apple_update_notice;
 mod application_model;
@@ -4377,6 +4378,14 @@ fn create_event_handler(
                 CompositorMessage::StartupDiagnosticsFinished(report) => {
                     container_mode::finish_startup_diagnostics(report);
                 }
+                CompositorMessage::AppReleaseChecked { latest, fresh } => {
+                    if display_worker_slot.is_none()
+                        && !lifecycle_producers::GLOBAL.closing()
+                        && let Some(mtm) = objc2_foundation::MainThreadMarker::new()
+                    {
+                        menu_bar::set_update(app_update::finish(latest, fresh), mtm);
+                    }
+                }
                 CompositorMessage::AppleContainerUpdateAvailable(version) => {
                     if display_worker_slot.is_none()
                         && let Some(mtm) = objc2_foundation::MainThreadMarker::new()
@@ -6912,6 +6921,7 @@ fn create_event_handler(
                 }
             }
             Event::AboutToWait => {
+                renderer.trim_retired_textures();
                 let now = std::time::Instant::now();
                 if let Some(parent_pid) = display_worker_parent
                     && now.duration_since(last_parent_check) >= std::time::Duration::from_secs(1)
@@ -7044,14 +7054,18 @@ fn create_event_handler(
                         );
                     }
                     for (id, window) in &rootless_windows {
+                        window.renderer.trim_retired_textures();
+                        if pending_native_redraws.contains(id) || waiting_for_renderer.contains(id)
+                        {
+                            continue;
+                        }
                         let root = window.surface_id();
                         let has_work = state.rootless_dirty_surfaces.contains(&root)
                             || state
                                 .pending_frame_callbacks
                                 .iter()
                                 .any(|callback| callback.root_surface.as_ref() == Some(&root));
-                        if pending_native_redraws.contains(id) || waiting_for_renderer.contains(id)
-                        {
+                        if !has_work {
                             continue;
                         }
                         let size = window.renderer.window.inner_size();
@@ -7119,6 +7133,7 @@ fn create_event_handler(
                         mtm,
                     );
                     apple_update_notice::probe(sender.clone());
+                    app_update::probe(sender.clone());
                     container_mode::set_event_sender(sender);
                     // Disable macOS tab bar via NSView -> NSWindow
                     {

@@ -8,7 +8,8 @@ use crate::apple_runtime::{self, Probe as AppleProbe};
 use crate::container_sessions::{self, ContainerSession};
 use crate::i18n::{tr, tr_format};
 
-pub(crate) const APPLE_SECURITY_BASELINE: (u64, u64, u64) = (1, 6, 0);
+pub(crate) const APPLE_SECURITY_BASELINE: (u64, u64, u64) = (1, 8, 0);
+pub(crate) const APPLE_UPDATE_HINT: &str = "Update to Apple Container 1.8.0 or newer for filesystem and forwarded socket permission fixes.";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_PROFILES: usize = 24;
@@ -223,8 +224,16 @@ fn collect_with(
             } else {
                 Status::Warning
             };
-            report.push("Apple Container version", status, output.detail(),
-                if status == Status::Pass { "" } else { "Cocoa-Way's current security baseline is Apple Container 1.6.0, including pinned-image digest and build-context security fixes. Version alone does not prove runtime readiness." });
+            report.push(
+                "Apple Container version",
+                status,
+                output.detail(),
+                if status == Status::Pass {
+                    ""
+                } else {
+                    APPLE_UPDATE_HINT
+                },
+            );
             parsed
         }
         result => {
@@ -454,8 +463,10 @@ mod tests {
         for (version, expected) in [
             ("1.4.1", Status::Warning),
             ("1.5.0", Status::Warning),
-            ("1.6.0", Status::Pass),
-            ("1.7.0", Status::Pass),
+            ("1.6.0", Status::Warning),
+            ("1.7.1", Status::Warning),
+            ("1.8.0", Status::Pass),
+            ("1.10.0", Status::Pass),
         ] {
             let report = collect_with(Ok(Vec::new()), |name, args| match (name, args) {
                 ("waypipe", ["--version"]) => output("waypipe 0.11.0", true),

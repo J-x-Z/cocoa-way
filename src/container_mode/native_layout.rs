@@ -5,7 +5,8 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBox, NSBoxType, NSButton, NSColor, NSFont, NSImage, NSImageView,
     NSLayoutAttribute as Attribute, NSLayoutConstraint, NSLayoutConstraintOrientation as Axis,
     NSLayoutRelation, NSScrollView, NSStackView, NSStackViewDistribution, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView,
+    NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use std::cell::Cell;
@@ -55,6 +56,34 @@ pub(super) fn scroll_origin_for_distance(max_y: f64, distance: f64) -> f64 {
 
 pub(super) fn view(mtm: MainThreadMarker) -> Retained<NSView> {
     unsafe { msg_send_id![mtm.alloc::<NSView>(), initWithFrame: rect(0.0, 0.0, 0.0, 0.0)] }
+}
+
+pub(super) fn solid_background() -> bool {
+    unsafe {
+        let workspace = NSWorkspace::sharedWorkspace();
+        workspace.accessibilityDisplayShouldReduceTransparency()
+            || workspace.accessibilityDisplayShouldIncreaseContrast()
+    }
+}
+
+pub(super) fn window_material(
+    frame: NSRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSVisualEffectView> {
+    unsafe {
+        let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), frame);
+        effect.setAutoresizingMask(
+            NSAutoresizingMaskOptions::NSViewWidthSizable
+                | NSAutoresizingMaskOptions::NSViewHeightSizable,
+        );
+        // AppKit controls the blur radius. Let a little of the desktop through
+        // without making the text and controls themselves translucent.
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setMaterial(NSVisualEffectMaterial::Sidebar);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setAlphaValue(if solid_background() { 1.0 } else { 0.94 });
+        effect
+    }
 }
 
 pub(super) fn attach(parent: &NSView, child: &NSView) {

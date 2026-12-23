@@ -68,9 +68,7 @@ pub(super) fn chrome_width(width: f64, nav: usize, compact: bool) -> f64 {
 pub(super) fn lens(parent: &NSView, frame: NSRect, mtm: MainThreadMarker) -> Retained<NSBox> {
     unsafe {
         let pane = NSBox::initWithFrame(mtm.alloc::<NSBox>(), frame);
-        let opaque = objc2_app_kit::NSWorkspace::sharedWorkspace()
-            .accessibilityDisplayShouldReduceTransparency();
-        ui::surface(&pane, 24.0, if opaque { 1.0 } else { 0.36 });
+        ui::surface(&pane, 24.0, if ui::solid_background() { 1.0 } else { 0.46 });
         pane.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.13));
         pane.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewHeightSizable);
         parent.addSubview(&pane);

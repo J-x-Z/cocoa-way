@@ -30,6 +30,10 @@ pub enum CompositorMessage {
     OpenPanel(crate::container_mode::PanelPage),
     StartupDiagnosticsFinished(crate::startup_diagnostics::Report),
     AppleContainerUpdateAvailable(String),
+    AppReleaseChecked {
+        latest: crate::apple_runtime::Version,
+        fresh: bool,
+    },
     HideDefaultDisplay,
     DesktopToplevelCreated,
     ToggleHiDpi,

@@ -6,6 +6,8 @@ mod i18n;
 mod macos_preferences;
 #[path = "../src/container_mode/native_layout.rs"]
 mod native_layout;
+#[path = "../src/app_update/controls.rs"]
+mod update_controls;
 
 use native_layout::{self as ui, ResponsiveActions, ScrollStack, TextStyle};
 use objc2::rc::Retained;
@@ -49,6 +51,26 @@ fn main() {
         root.setFrame(frame(760.0, 600.0));
     }
     window.setContentView(Some(&root));
+    unsafe {
+        use objc2_app_kit::{NSVisualEffectBlendingMode, NSVisualEffectState};
+        let material = ui::window_material(root.bounds(), mtm);
+        root.addSubview(&material);
+        assert_eq!(
+            material.blendingMode(),
+            NSVisualEffectBlendingMode::BehindWindow
+        );
+        assert_eq!(material.state(), NSVisualEffectState::Active);
+        if ui::solid_background() {
+            assert_eq!(material.alphaValue(), 1.0);
+        } else {
+            assert!((0.92..0.98).contains(&material.alphaValue()));
+        }
+        assert_eq!(root.alphaValue(), 1.0);
+        for size in [(1100.0, 750.0), (760.0, 600.0)] {
+            window.setContentSize(frame(size.0, size.1).size);
+            assert_eq!(material.frame(), root.bounds());
+        }
+    }
     let mut page = ScrollStack::new(24.0, mtm);
     ui::attach(&root, &page.scroll);
     for edge in [
@@ -236,9 +258,54 @@ fn main() {
         );
     }
     check_application_toolbar(mtm);
+    check_update_controls(mtm);
     println!(
         "Native panel layout regression checks passed; no windows displayed or runtimes started."
     );
+}
+
+fn check_update_controls(mtm: MainThreadMarker) {
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+
+    unsafe {
+        let menu = NSMenu::new(mtm);
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(""),
+            None,
+            &NSString::from_str(""),
+        );
+        item.setSubmenu(Some(&NSMenu::new(mtm)));
+        menu.addItem(&item);
+        let badge =
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("CW"), None, None, mtm);
+        update_controls::render(&item, Some(&badge), None);
+        assert!(item.isHidden());
+        assert_eq!(badge.title().to_string(), "CW");
+        badge.setImage(Some(&ui::symbol_image("display", "Cocoa-Way").unwrap()));
+        update_controls::render(&item, Some(&badge), Some("2.2.0"));
+        assert!(!item.isHidden() && item.isEnabled());
+        assert!(item.title().to_string().contains("2.2.0"));
+        assert!(badge.title().to_string().contains("2.2.0"));
+        assert!(badge.toolTip().unwrap().to_string().contains("2.2.0"));
+        update_controls::render(&item, Some(&badge), None);
+        assert!(item.isHidden());
+        assert!(badge.title().to_string().is_empty());
+        assert!(!badge.toolTip().unwrap().to_string().contains("2.2.0"));
+        for language in i18n::Language::ALL {
+            let toggle = update_controls::checkbox(language, true, mtm);
+            assert_eq!(toggle.state(), 1);
+            toggle.sizeToFit();
+            let size = toggle.frame().size;
+            assert!(
+                size.width <= 440.0 && size.height <= 26.0,
+                "{language:?}: {size:?}"
+            );
+            toggle.performClick(None);
+            assert_eq!(toggle.state(), 0);
+        }
+    }
+    println!("Update badge, dismissal and localized settings checkbox passed.");
 }
 
 fn check_application_toolbar(mtm: MainThreadMarker) {

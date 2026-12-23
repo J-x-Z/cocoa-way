@@ -17,10 +17,11 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{ClassType, DeclaredClass, msg_send, msg_send_id, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSString};
+use objc2_foundation::{MainThreadMarker, NSData, NSString, NSURL};
 
+use crate::apple_runtime::{Version, version_text};
 use crate::connections::Connection;
 use crate::container_sessions::ContainerSession;
 use crate::event_loop_signal::Sender;
@@ -40,6 +41,8 @@ struct DesktopBackgroundMenuState {
 struct NativeMenuState {
     handler: Option<Retained<MenuHandler>>,
     status_item: Option<Retained<NSStatusItem>>,
+    update_item: Option<Retained<NSMenuItem>>,
+    update: Option<Version>,
 }
 
 thread_local! {
@@ -143,6 +146,38 @@ declare_class!(
             // AppKit delivers menu actions on the main thread.
             activate_application();
             crate::container_mode::show_settings();
+        }
+
+        #[method(viewAppRelease:)]
+        fn view_app_release(&self, _sender: &AnyObject) {
+            let Some(version) = NATIVE_MENU.with(|s| s.borrow().update) else { return };
+            let page = crate::app_update::release_page(version);
+            let opened = unsafe {
+                NSURL::URLWithString(&NSString::from_str(&page))
+                    .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+            };
+            if !opened {
+                log::warn!("Cannot open the Cocoa-Way release page");
+            }
+        }
+
+        #[method(hideAppRelease:)]
+        fn hide_app_release(&self, _sender: &AnyObject) {
+            dismiss_update();
+        }
+
+        #[method(skipAppRelease:)]
+        fn skip_app_release(&self, _sender: &AnyObject) {
+            if let Some(version) = NATIVE_MENU.with(|s| s.borrow().update) {
+                crate::app_update::skip(version);
+            }
+            dismiss_update();
+        }
+
+        #[method(disableAppUpdates:)]
+        fn disable_app_updates(&self, _sender: &AnyObject) {
+            crate::app_update::set_enabled(false);
+            dismiss_update();
         }
 
         #[method(checkEnvironment:)]
@@ -250,6 +285,8 @@ pub fn remove_status_item(mtm: MainThreadMarker) {
             }
         }
         state.handler = None;
+        state.update_item = None;
+        state.update = None;
     });
     let _ = mtm;
 }
@@ -772,6 +809,29 @@ unsafe fn action_item(
     item
 }
 
+fn dismiss_update() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        set_update(None, mtm);
+    }
+}
+
+/// Keep the menu-bar-only startup model: no modal alert, focus or new window.
+pub(crate) fn set_update(version: Option<Version>, mtm: MainThreadMarker) {
+    let (item, status) = NATIVE_MENU.with(|state| {
+        let mut state = state.borrow_mut();
+        state.update = version;
+        (state.update_item.clone(), state.status_item.clone())
+    });
+    if let Some(item) = item {
+        let button = status.and_then(|item| unsafe { item.button(mtm) });
+        crate::app_update::controls::render(
+            &item,
+            button.as_deref().map(|b| &**b),
+            version.map(version_text).as_deref(),
+        );
+    }
+}
+
 unsafe fn install_status_menu(
     connections: &[Connection],
     sessions: &[ContainerSession],
@@ -788,6 +848,19 @@ unsafe fn install_status_menu(
         title.setEnabled(false);
     }
     menu.addItem(&title);
+    let update = unsafe { label_item("", mtm) };
+    let choices = NSMenu::new(mtm);
+    for (title, action) in [
+        ("View Release on GitHub...", sel!(viewAppRelease:)),
+        ("Hide Until Restart", sel!(hideAppRelease:)),
+        ("Skip This Version", sel!(skipAppRelease:)),
+        ("Turn Off Update Checks", sel!(disableAppUpdates:)),
+    ] {
+        let item = unsafe { action_item(&tr(title), action, handler, mtm) };
+        choices.addItem(&item);
+    }
+    update.setSubmenu(Some(&choices));
+    menu.addItem(&update);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     for (title, action) in [
         ("Applications...", sel!(openApplications:)),
@@ -860,8 +933,9 @@ unsafe fn install_status_menu(
         quit.setTarget(Some(app));
     }
     menu.addItem(&quit);
-    NATIVE_MENU.with(|state| {
+    let version = NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();
+        state.update_item = Some(update);
         let item = state.status_item.get_or_insert_with(|| unsafe {
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength)
         });
@@ -877,17 +951,14 @@ unsafe fn install_status_menu(
                         height: 18.0,
                     });
                     button.setImage(Some(&image));
-                    button.setTitle(&NSString::from_str(""));
-                } else {
-                    button.setTitle(&NSString::from_str("CW"));
+                    button.setImagePosition(objc2_app_kit::NSCellImagePosition::NSImageLeft);
                 }
-                button.setToolTip(Some(&NSString::from_str(&tr(
-                    "Cocoa-Way: applications, connections and diagnostics",
-                ))));
             }
             item.setMenu(Some(&menu));
         }
+        state.update
     });
+    set_update(version, mtm);
 }
 
 /// Disable macOS window tab bar (removes "Show Tab Bar" from the View menu).

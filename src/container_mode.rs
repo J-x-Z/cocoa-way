@@ -4366,12 +4366,12 @@ fn show_container_settings_dialog() {
         let _: () = msg_send![&*alert, setInformativeText:
             &*NSString::from_str(&tr("Personalize Cocoa-Way without changing your Linux applications."))];
         let view: Retained<NSView> = msg_send_id![
-            mtm.alloc::<NSView>(), initWithFrame: rect(0.0, 0.0, 440.0, 322.0)
+            mtm.alloc::<NSView>(), initWithFrame: rect(0.0, 0.0, 440.0, 362.0)
         ];
         add_label(
             &view,
             &tr("Interface language"),
-            rect(0.0, 294.0, 440.0, 22.0),
+            rect(0.0, 334.0, 440.0, 22.0),
             mtm,
             TextStyle::Heading,
         );
@@ -4390,13 +4390,13 @@ fn show_container_settings_dialog() {
             .iter()
             .position(|language| *language == crate::i18n::preference())
             .unwrap_or(0);
-        let languages = add_popup(&view, rect(0.0, 254.0, 440.0, 30.0), &names, selected, mtm);
+        let languages = add_popup(&view, rect(0.0, 294.0, 440.0, 30.0), &names, selected, mtm);
         add_label(
             &view,
             &tr(
                 "Language changes apply immediately to Cocoa-Way. Linux application languages and keyboard layouts are not changed.",
             ),
-            rect(0.0, 196.0, 440.0, 48.0),
+            rect(0.0, 236.0, 440.0, 48.0),
             mtm,
             TextStyle::Body,
         );
@@ -4405,10 +4405,15 @@ fn show_container_settings_dialog() {
             &tr(
                 "English and Simplified Chinese cover the main interface. Other languages currently translate navigation and common actions; remaining text falls back to English.",
             ),
-            rect(0.0, 137.0, 440.0, 52.0),
+            rect(0.0, 177.0, 440.0, 52.0),
             mtm,
             TextStyle::Caption,
         );
+        let automatic = crate::app_update::enabled();
+        let updates =
+            crate::app_update::controls::checkbox(crate::i18n::current_language(), automatic, mtm);
+        updates.setFrame(rect(0.0, 141.0, 440.0, 26.0));
+        view.addSubview(&updates);
         let config_path = container_sessions::config_path();
         add_label(
             &view,
@@ -4457,6 +4462,15 @@ fn show_container_settings_dialog() {
             if let Some(language) = Language::ALL.get(popup_index(&languages).max(0) as usize) {
                 match crate::i18n::set_preference(*language) {
                     Ok(()) => {
+                        let enabled = updates.state() == 1;
+                        if enabled != automatic {
+                            crate::app_update::set_enabled(enabled);
+                            if !enabled {
+                                crate::menu_bar::set_update(None, mtm);
+                            } else if let Some(sender) = SENDER.lock().unwrap().clone() {
+                                crate::app_update::probe(sender);
+                            }
+                        }
                         crate::menu_bar::refresh_localized_menu(mtm);
                         if let Some(pointer) = *WINDOW.lock().unwrap() {
                             let window = &*(pointer as *const NSWindow);
@@ -8652,12 +8666,12 @@ fn apple_container_compatibility(
         ui_command_error("Transport capability unavailable", error)
     } else if !versions_match {
         "Client/API version mismatch".into()
-    } else if cli_version != "unknown" && !security_current {
-        "Compatible; security update strongly recommended".into()
-    } else if publish_socket == Some(false) {
-        "Legacy transport fallback required".into()
     } else if system_status != "running" {
         "Installed; management service is not running".into()
+    } else if publish_socket == Some(false) {
+        "Legacy transport fallback required".into()
+    } else if cli_version != "unknown" && !security_current {
+        "Compatible; security update strongly recommended".into()
     } else {
         "Compatible with Cocoa-Way".into()
     };
@@ -8666,21 +8680,17 @@ fn apple_container_compatibility(
     } else if !versions_match {
         "The CLI and API server differ. Restart or reinstall Apple Container before launching applications."
             .into()
-    } else if cli_version != "unknown" && !security_current {
-        format!(
-            "Apple Container {} can run through Cocoa-Way, but 1.6.0 adds pinned-image digest and build-context security fixes. Update to the latest official release before normal use.",
-            cli_version
-        )
-    } else if publish_socket == Some(false) {
-        "Cocoa-Way can use its compatibility relay, but Transport V2 requires `container run --publish-socket`."
-            .into()
     } else if system_status != "running" {
         format!(
             "Apple Container is {system_status}. Use Start System before launching applications."
         )
-    } else if transport_v2_version {
-        "Apple Container 1.6.0+ satisfies Cocoa-Way's current security and Transport V2 compatibility baseline."
+    } else if publish_socket == Some(false) {
+        "Cocoa-Way can use its compatibility relay, but Transport V2 requires `container run --publish-socket`."
             .into()
+    } else if cli_version != "unknown" && !security_current {
+        crate::startup_diagnostics::APPLE_UPDATE_HINT.into()
+    } else if transport_v2_version {
+        "Apple Container meets the recommended version and supports Transport V2.".into()
     } else {
         "This CLI predates reliable non-root published sockets. Cocoa-Way will use its compatibility relay."
             .into()
@@ -13975,7 +13985,11 @@ mod tests {
             "1.5.0",
             APPLE_CONTAINER_SECURITY_BASELINE
         ));
-        assert!(version_at_least("1.6.0", APPLE_CONTAINER_SECURITY_BASELINE));
+        assert!(!version_at_least(
+            "1.7.1",
+            APPLE_CONTAINER_SECURITY_BASELINE
+        ));
+        assert!(version_at_least("1.8.0", APPLE_CONTAINER_SECURITY_BASELINE));
         assert!(version_at_least("2.0.0", APPLE_CONTAINER_SECURITY_BASELINE));
         assert!(!version_at_least(
             "1.3.1",

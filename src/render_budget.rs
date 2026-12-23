@@ -14,6 +14,7 @@ const MAX_RENDERER_TEXTURE_ALLOCATIONS: usize = 1024;
 pub(crate) struct BudgetWake {
     notify: Box<dyn Fn() + Send + Sync>,
     waiting: AtomicBool,
+    trim_pending: AtomicBool,
     bytes: AtomicUsize,
     allocations: AtomicUsize,
     oversized_bytes: AtomicUsize,
@@ -26,12 +27,17 @@ impl BudgetWake {
         Arc::new(Self {
             notify: Box::new(notify),
             waiting: AtomicBool::new(false),
+            trim_pending: AtomicBool::new(false),
             bytes: AtomicUsize::new(0),
             allocations: AtomicUsize::new(0),
             oversized_bytes: AtomicUsize::new(0),
             oversized_allocations: AtomicUsize::new(0),
             drawable_bytes: AtomicUsize::new(0),
         })
+    }
+
+    pub(crate) fn take_trim_request(&self) -> bool {
+        self.trim_pending.load(Ordering::Acquire) && self.trim_pending.swap(false, Ordering::AcqRel)
     }
 
     // Only a native drawable, never a client-supplied buffer, can grow the share.
@@ -289,16 +295,18 @@ impl TextureReservation {
 
     /// Call after publishing frame completion, outside its reader lock. Cached
     /// retired storage is now reclaimable even though its charge has not dropped.
-    pub(crate) fn notify_reclaimable(reservations: &[Arc<Self>]) -> bool {
-        let mut reclaim = false;
+    pub(crate) fn notify_reclaimable(reservations: &[Arc<Self>]) {
         let mut budgets: Vec<&Arc<TextureBudget>> = Vec::new();
         for reservation in reservations {
-            if reservation.is_retired() {
-                reclaim = true;
-                if !reservation.has_readers()
-                    && !budgets
-                        .iter()
-                        .any(|budget| Arc::ptr_eq(budget, &reservation.budget))
+            if reservation.is_retired() && !reservation.has_readers() {
+                // Maintenance belongs to the owning cache. It is not redraw demand.
+                reservation
+                    .client
+                    .trim_pending
+                    .store(true, Ordering::Release);
+                if !budgets
+                    .iter()
+                    .any(|budget| Arc::ptr_eq(budget, &reservation.budget))
                 {
                     budgets.push(&reservation.budget);
                 }
@@ -309,7 +317,6 @@ impl TextureReservation {
         for budget in budgets {
             budget.wake_waiters();
         }
-        reclaim
     }
 }
 

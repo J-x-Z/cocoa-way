@@ -15,6 +15,12 @@ macro_rules! core_catalog {
 }
 
 core_catalog! {
+    "Cocoa-Way {version} is available" => ["发现新版本 Cocoa-Way {version}", "有新版本 Cocoa-Way {version}", "Cocoa-Way {version} が利用可能です", "Cocoa-Way {version} 사용 가능", "Cocoa-Way {version} ist verfügbar", "Cocoa-Way {version} est disponible", "Cocoa-Way {version} está disponible", "Cocoa-Way {version} está disponível", "Доступна версия Cocoa-Way {version}"],
+    "View Release on GitHub..." => ["在 GitHub 查看新版…", "在 GitHub 查看新版本…", "GitHub でリリースを表示…", "GitHub에서 릴리스 보기…", "Version auf GitHub ansehen…", "Voir la version sur GitHub…", "Ver la versión en GitHub…", "Ver versão no GitHub…", "Открыть выпуск на GitHub…"],
+    "Hide Until Restart" => ["本次不再提醒", "本次不再提醒", "再起動まで非表示", "다시 시작할 때까지 숨기기", "Bis zum Neustart ausblenden", "Masquer jusqu’au redémarrage", "Ocultar hasta reiniciar", "Ocultar até reiniciar", "Скрыть до перезапуска"],
+    "Skip This Version" => ["跳过此版本", "略過此版本", "このバージョンをスキップ", "이 버전 건너뛰기", "Diese Version überspringen", "Ignorer cette version", "Omitir esta versión", "Pular esta versão", "Пропустить эту версию"],
+    "Turn Off Update Checks" => ["关闭自动检查更新", "關閉自動檢查更新", "自動アップデート確認をオフ", "자동 업데이트 확인 끄기", "Update-Prüfung ausschalten", "Désactiver la recherche de mises à jour", "Desactivar la búsqueda de actualizaciones", "Desativar a busca por atualizações", "Отключить проверку обновлений"],
+    "Check for Cocoa-Way updates at startup" => ["启动时检查 Cocoa-Way 更新", "啟動時檢查 Cocoa-Way 更新", "起動時に Cocoa-Way のアップデートを確認", "시작할 때 Cocoa-Way 업데이트 확인", "Beim Start nach Cocoa-Way-Updates suchen", "Rechercher les mises à jour de Cocoa-Way au démarrage", "Buscar actualizaciones de Cocoa-Way al iniciar", "Buscar atualizações do Cocoa-Way ao iniciar", "Проверять обновления Cocoa-Way при запуске"],
     "Workspace" => ["工作区", "工作區", "ワークスペース", "작업 공간", "Arbeitsbereich", "Espace de travail", "Área de trabajo", "Área de trabalho", "Рабочая область"],
     "Replay Opening" => ["重播启动动画", "重播啟動動畫", "起動アニメーションを再生", "시작 애니메이션 다시 보기", "Startanimation wiederholen", "Rejouer l’animation", "Repetir animación", "Repetir animação", "Повторить анимацию запуска"],
     "Show Sidebar" => ["展开侧栏", "展開側邊欄", "サイドバーを表示", "사이드바 보기", "Seitenleiste einblenden", "Afficher la barre latérale", "Mostrar barra lateral", "Mostrar barra lateral", "Показать боковую панель"],
@@ -145,7 +151,12 @@ chinese_catalog! {
     "Correct container-sessions.toml syntax, profile IDs or file permissions, then rerun diagnostics. The configuration was not modified." => "请修正 container-sessions.toml 的语法、配置 ID 或文件权限，然后重新诊断。配置文件未被修改。",
     "Edit this application's profile and correct the reported setting before launching it." => "请先编辑此应用的配置，修正报告中的设置后再启动。",
     "Check the configured Waypipe path or reinstall waypipe-darwin. A file existing is not enough; --version must run successfully." => "请检查配置中的 Waypipe 路径，或重新安装 waypipe-darwin。仅有文件并不足够，--version 命令必须能够成功执行。",
-    "Cocoa-Way's current security baseline is Apple Container 1.6.0, including pinned-image digest and build-context security fixes. Version alone does not prove runtime readiness." => "Cocoa-Way 当前的安全基线为 Apple Container 1.6.0，包含固定镜像摘要和构建上下文的安全修复。版本号正确也不代表管理服务已就绪。",
+    "Update to Apple Container 1.8.0 or newer for filesystem and forwarded socket permission fixes." => "建议更新至 Apple Container 1.8.0 或更高版本，以修复文件系统与套接字转发权限问题。",
+    "Apple Container meets the recommended version and supports Transport V2." => "Apple Container 已达到推荐版本，支持传输通道 V2。",
+    "Compatible; security update strongly recommended" => "版本兼容，建议尽快安装安全更新",
+    "Installed; management service is not running" => "已安装，管理服务未运行",
+    "Legacy transport fallback required" => "需要使用兼容传输通道",
+    "Compatible with Cocoa-Way" => "与 Cocoa-Way 兼容",
     "The image builder is unavailable or incompatible. Apple Container 1.6.0 moved build and builder into CLI plugins. Install the complete official package and restart its service when existing work can be stopped. Existing images can still be launched." => "镜像构建器不可用或不兼容。Apple Container 1.6.0 已将 build 和 builder 拆分为 CLI 插件。请安装完整的官方安装包，并在能够中断现有任务时重启服务。仍可启动已有镜像。",
     "Start the management service before checking image builder plugins. No build, image download or builder container was started." => "请先启动管理服务，再检查镜像构建插件。此次检查未启动构建、镜像下载或构建容器。",
     "Apple Container is required only for Apple Container profiles. Install the official runtime separately; Docker and remote SSH connections do not require it." => "仅 Apple Container 类型的应用需要另行安装 Apple 官方容器运行时；Docker 和远程 SSH 连接不依赖它。",
