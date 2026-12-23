@@ -1,8 +1,8 @@
 class CocoaWay < Formula
   desc "Native macOS Wayland compositor for running Linux apps"
   homepage "https://github.com/J-x-Z/cocoa-way"
-  url "https://github.com/J-x-Z/cocoa-way/archive/refs/tags/v2.1.5.tar.gz"
-  sha256 "cee551e61173b0d3727cfe60899c16b94fb2f2c8488faa3206d3d02da1f41739"
+  url "https://github.com/J-x-Z/cocoa-way/archive/refs/tags/v2.1.6.tar.gz"
+  sha256 "553e70e71cfa04ab76a901d9baca910d6c340920cf84834a803296a42e940f26"
   license "GPL-3.0-only"
   head "https://github.com/J-x-Z/cocoa-way.git", branch: "main"
 
