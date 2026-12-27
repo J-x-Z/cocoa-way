@@ -1,0 +1,17 @@
+{
+  "swift-crypto": {
+    "version": "4.5.2",
+    "revision": "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
+    "reason": "Within both upstream 3..<5 constraints. Selected debug G0 graph; upstream warnings remain visible, not warnings-as-errors. Original locked graph was not retested with relaxed warnings."
+  },
+  "swift-distributed-tracing": {
+    "version": "1.7.2",
+    "revision": "297b5b9c82a5631e3199ce3ec0993a3cfb0fbb84",
+    "reason": "Official same-major compatibility release including non-deprecated aliases."
+  },
+  "swift-service-context": {
+    "version": "1.5.1",
+    "revision": "853ba3d9ce78851b9cc20108e8bd4f13f7fa546c",
+    "reason": "Official same-major release paired with distributed-tracing 1.7.2."
+  }
+}

@@ -1,0 +1,528 @@
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -7,6 +7,50 @@
+
+ #include "vkr_buffer_gen.h"
+ #include "vkr_physical_device.h"
++
++/* This lab can import owned, coherent host pages, not arbitrary Guest FDs. */
++static bool
++g2_buffer_importable(struct vkr_physical_device *gpu, VkBufferCreateInfo *info,
++                     VkExternalMemoryBufferCreateInfo *host)
++{
++   const VkExternalMemoryHandleTypeFlagBits type =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   const VkPhysicalDeviceExternalBufferInfo query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .flags = info->flags, .usage = info->usage, .handleType = type,
++   };
++   VkExternalBufferProperties props = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
++   gpu->proc_table.GetPhysicalDeviceExternalBufferProperties(
++      gpu->base.handle.physical_device, &query, &props);
++   const VkExternalMemoryProperties *ext = &props.externalMemoryProperties;
++   if (!(ext->compatibleHandleTypes & type) ||
++       !(ext->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
++       (ext->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)) {
++      fprintf(stderr, "G2_VKR_UNSUPPORTED features=%u compatible=%u\n",
++              ext->externalMemoryFeatures, ext->compatibleHandleTypes);
++      return false;
++   }
++   VkExternalMemoryBufferCreateInfo *existing =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (existing) {
++      /* The decoded Venus chain is temporary. Translate the virtual
++       * descriptor, not any fd or pointer supplied by the client. */
++      if (existing->handleTypes != 0 &&
++          existing->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++          existing->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++         fprintf(stderr, "G2_VKR_UNSUPPORTED handle=%u\n", existing->handleTypes);
++         return false;
++      }
++      existing->handleTypes = type;
++      return true;
++   }
++   *host = (VkExternalMemoryBufferCreateInfo){
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .pNext = info->pNext, .handleTypes = type,
++   };
++   info->pNext = host;
++   return true;
++}
+
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+@@ -37,7 +81,18 @@
+     * vkr_physical_device_init_memory_properties as well.
+     */
+
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   VkExternalMemoryBufferCreateInfo host;
++   VkBufferCreateInfo info = *args->pCreateInfo;
++   if (!g2_buffer_importable(dev->physical_device, &info, &host)) {
++      fprintf(stderr, "G2_VKR_UNSUPPORTED buffer usage=%u\n", info.usage);
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return;
++   }
++   const VkBufferCreateInfo *original = args->pCreateInfo;
++   args->pCreateInfo = &info;
+    vkr_buffer_create_and_add(dispatch->data, args);
++   args->pCreateInfo = original;
+ }
+
+ static void
+@@ -145,7 +200,15 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+-   vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
++   VkExternalMemoryBufferCreateInfo host;
++   VkBufferCreateInfo info = *args->pInfo->pCreateInfo;
++   VkDeviceBufferMemoryRequirements query = *args->pInfo;
++   if (!g2_buffer_importable(dev->physical_device, &info, &host)) {
++      args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
++      return;
++   }
++   query.pCreateInfo = &info;
++   vk->GetDeviceBufferMemoryRequirements(args->device, &query,
+                                          args->pMemoryRequirements);
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -128,10 +128,17 @@
+          return;
+    }
+
++   if (!physical_dev->g2_kk_host || !physical_dev->mem_type_spoof ||
++       physical_dev->memory_properties.memoryTypeCount != 2) {
++      args->ret = VK_ERROR_INCOMPATIBLE_DRIVER;
++      return;
++   }
++
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+    ext_count += physical_dev->EXT_external_memory_metal;
++   ext_count += physical_dev->g2_kk_host;
+    ext_count += physical_dev->EXT_metal_objects;
+    ext_count += physical_dev->KHR_portability_subset;
+    ext_count += physical_dev->KHR_external_memory_fd;
+@@ -150,6 +157,8 @@
+
+       if (physical_dev->EXT_external_memory_metal)
+          exts[ext_count++] = "VK_EXT_external_memory_metal";
++      if (physical_dev->g2_kk_host)
++         exts[ext_count++] = "VK_EXT_external_memory_host";
+       if (physical_dev->EXT_metal_objects)
+          exts[ext_count++] = "VK_EXT_metal_objects";
+       if (physical_dev->KHR_portability_subset)
+@@ -182,13 +191,14 @@
+       return;
+    }
+
++   fprintf(stderr, "G2_VKR_PROVIDER driver_id=28 import=host_allocation\n");
+    dev->physical_device = physical_dev;
+
+    vkr_device_init_proc_table(dev, physical_dev->api_version,
+                               args->pCreateInfo->ppEnabledExtensionNames,
+                               args->pCreateInfo->enabledExtensionCount);
+
+-   if (physical_dev->EXT_external_memory_metal)
++   if (physical_dev->EXT_external_memory_metal && !physical_dev->g2_kk_host)
+       dev->mtl_device =
+          vkr_metal_get_device(dev->base.handle.device, vk->GetDeviceProcAddr);
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -266,6 +266,10 @@
+    void *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
++      if (physical_dev->g2_kk_host) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
+       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
+       if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -280,6 +284,10 @@
+
+    /* track if driver has requested export allocation */
+    const bool might_export = export_info && export_info->handleTypes;
++   if (physical_dev->g2_kk_host && might_export) {
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return;
++   }
+
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+     * supports direct export from host visible memory
+@@ -303,6 +311,7 @@
+    struct vkr_mtl_shm *mtl_shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
++   VkImportMemoryHostPointerInfoEXT host_import;
+
+    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+@@ -352,7 +361,49 @@
+                   align(alloc_info->allocationSize, getpagesize());
+             }
+          }
++      } else if (physical_dev->g2_kk_host) {
++         /* KosmicKrisp imports the host pages directly, not an MTLBuffer.
++          * Reuse the SHM owner: its descriptor is the Guest mapping and
++          * remains live until after vkFreeMemory. Never import Guest pointers. */
++         PFN_vkGetMemoryHostPointerPropertiesEXT query =
++            (PFN_vkGetMemoryHostPointerPropertiesEXT)
++               physical_dev->proc_table.GetDeviceProcAddr(
++                  dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++         if (!query ||
++             !(property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         mtl_shm = vkr_mtl_shm_alloc(NULL, alloc_info->allocationSize);
++         if (!mtl_shm) {
++            args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++            return;
++         }
++         VkMemoryHostPointerPropertiesEXT props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         if (query(dev->base.handle.device,
++                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                   mtl_shm->shm_ptr, &props) != VK_SUCCESS ||
++             !(props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++            vkr_mtl_shm_free(mtl_shm);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         host_import = (VkImportMemoryHostPointerInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            .pNext = alloc_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            .pHostPointer = mtl_shm->shm_ptr,
++         };
++         alloc_info->pNext = &host_import;
++         alloc_info->allocationSize = mtl_shm->shm_size;
++         valid_fd_types = 1 << VIRGL_RESOURCE_FD_SHM;
+       } else if (physical_dev->EXT_external_memory_metal) {
++         if (!dev->mtl_device) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+          /* Allocate shm and wrap as a MTLBuffer for import. */
+          mtl_shm = vkr_mtl_shm_alloc(dev->mtl_device, alloc_info->allocationSize);
+          if (!mtl_shm) {
+@@ -436,8 +487,10 @@
+    if (!mem)
+       return;
+
++   /* Imported pages must outlive the Vulkan allocation, including unmap. */
++   vkr_device_memory_destroy_driver_handle(dispatch->data, args);
+    vkr_device_memory_release(mem);
+-   vkr_device_memory_destroy_and_remove(dispatch->data, args);
++   vkr_device_remove_object(dispatch->data, mem->device, &mem->base);
+ }
+
+ static void
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -7,6 +7,52 @@
+
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
++#include "vkr_device_memory.h"
++
++/* Optimal attachments stay on the synthetic device-only type. Never bind an
++ * imported host allocation unless the corresponding image explicitly opted in. */
++static bool
++g2_image_importable(struct vkr_physical_device *gpu, VkImageCreateInfo *info,
++                    VkExternalMemoryImageCreateInfo *host)
++{
++   if (info->tiling != VK_IMAGE_TILING_LINEAR || info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED)
++      return false;
++   const VkPhysicalDeviceExternalImageFormatInfo handle = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++   };
++   const VkPhysicalDeviceImageFormatInfo2 query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &handle,
++      .format = info->format, .type = info->imageType, .tiling = info->tiling,
++      .usage = info->usage, .flags = info->flags,
++   };
++   VkExternalImageFormatProperties ext = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++   };
++   VkImageFormatProperties2 props = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext,
++   };
++   if (gpu->proc_table.GetPhysicalDeviceImageFormatProperties2(
++          gpu->base.handle.physical_device, &query, &props) != VK_SUCCESS)
++      return false;
++   if (!(ext.externalMemoryProperties.compatibleHandleTypes & handle.handleType) ||
++       !(ext.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
++       (ext.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
++      return false;
++   *host = (VkExternalMemoryImageCreateInfo){
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = info->pNext, .handleTypes = handle.handleType,
++   };
++   info->pNext = host;
++   return true;
++}
++
++static bool
++g2_image_bindable(VkImage image, VkDeviceMemory memory)
++{
++   struct vkr_device_memory *mem = vkr_device_memory_from_handle(memory);
++   return !mem || !mem->mtl_shm || vkr_image_from_handle(image)->g2_shared;
++}
+
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -31,7 +77,22 @@
+     * situation because the app does not consider the memory external.
+     */
+
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   VkExternalMemoryImageCreateInfo host;
++   VkImageCreateInfo info = *args->pCreateInfo;
++   if (vkr_find_struct(info.pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) ||
++       (info.tiling == VK_IMAGE_TILING_LINEAR && (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT))) {
++      fprintf(stderr, "G2_VKR_UNSUPPORTED image usage=%u tiling=%d\n", info.usage, info.tiling);
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return;
++   }
++   bool shared = g2_image_importable(dev->physical_device, &info, &host);
++   const VkImageCreateInfo *original = args->pCreateInfo;
++   args->pCreateInfo = &info;
++   struct vkr_image *image = vkr_image_create_and_add(dispatch->data, args);
++   args->pCreateInfo = original;
++   if (image)
++      image->g2_shared = shared;
+ }
+
+ static void
+@@ -49,10 +110,13 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool shared = vkr_image_from_handle(args->image)->g2_shared;
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+    vkr_physical_device_mem_type_spoof(dev->physical_device,
+                                       &args->pMemoryRequirements->memoryTypeBits);
++   if (!shared)
++      args->pMemoryRequirements->memoryTypeBits &= 1;
+ }
+
+ static void
+@@ -63,11 +127,14 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool shared = vkr_image_from_handle(args->pInfo->image)->g2_shared;
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   if (!shared)
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= 1;
+ }
+
+ static void
+@@ -105,6 +172,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   if (!g2_image_bindable(args->image, args->memory)) {
++      fprintf(stderr, "G2_VKR_UNSUPPORTED image bind\n");
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return;
++   }
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+@@ -117,6 +189,13 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   for (uint32_t i = 0; i < args->bindInfoCount; ++i) {
++      if (!g2_image_bindable(args->pBindInfos[i].image, args->pBindInfos[i].memory)) {
++         fprintf(stderr, "G2_VKR_UNSUPPORTED image bind2\n");
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++   }
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -225,11 +304,19 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+-   vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
++   VkExternalMemoryImageCreateInfo host;
++   VkImageCreateInfo info = *args->pInfo->pCreateInfo;
++   VkDeviceImageMemoryRequirements query = *args->pInfo;
++   bool shared = !vkr_find_struct(info.pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) &&
++                 g2_image_importable(dev->physical_device, &info, &host);
++   query.pCreateInfo = &info;
++   vk->GetDeviceImageMemoryRequirements(args->device, &query,
+                                         args->pMemoryRequirements);
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   if (!shared)
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= 1;
+ }
+
+ static void
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,7 @@
+
+ struct vkr_image {
+    struct vkr_object base;
++   bool g2_shared;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,11 +43,9 @@
+       return true;
+
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
++   /* Private G2 driver experiment only. Do not silently load the control ICD. */
++   lib->handle = dlopen("@loader_path/../../macOS/lib/libvulkan.1.4.370.dylib",
++                        RTLD_NOW | RTLD_LOCAL);
+ #else
+    lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+--- a/src/venus/vkr_metal_helpers.m
++++ b/src/venus/vkr_metal_helpers.m
+@@ -39,7 +39,7 @@
+ struct vkr_mtl_shm *
+ vkr_mtl_shm_alloc(void *mtl_device, uint64_t size)
+ {
+-   if (!mtl_device)
++   if (!size || size > SIZE_MAX - (size_t)getpagesize())
+       return NULL;
+
+    const size_t page_size = getpagesize();
+@@ -61,7 +61,7 @@
+                                                     length:aligned_size
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+-   if (!buffer) {
++   if (mtl_device && !buffer) {
+       munmap(shm_ptr, aligned_size);
+       close(shm_fd);
+       return NULL;
+@@ -69,7 +69,8 @@
+
+    struct vkr_mtl_shm *shm = calloc(1, sizeof(*shm));
+    if (!shm) {
+-      CFRelease(buffer);
++      if (buffer)
++         CFRelease(buffer);
+       munmap(shm_ptr, aligned_size);
+       close(shm_fd);
+       return NULL;
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -315,7 +315,22 @@
+          physical_dev->KHR_external_fence_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_metal"))
+          physical_dev->EXT_external_memory_metal = true;
+-      else if (!strcmp(props->extensionName, "VK_EXT_metal_objects"))
++      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
++         VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
++         };
++         VkPhysicalDeviceDriverProperties driver = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &host,
++         };
++         VkPhysicalDeviceProperties2 props2 = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver,
++         };
++         vk->GetPhysicalDeviceProperties2(handle, &props2);
++         if (driver.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP &&
++             host.minImportedHostPointerAlignment &&
++             getpagesize() % host.minImportedHostPointerAlignment == 0)
++            physical_dev->g2_kk_host = true;
++      } else if (!strcmp(props->extensionName, "VK_EXT_metal_objects"))
+          physical_dev->EXT_metal_objects = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
+@@ -669,6 +684,10 @@
+    vn_replace_vkGetPhysicalDeviceFormatProperties_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties(args->physicalDevice, args->format,
+                                          args->pFormatProperties);
++   /* Direct linear sampling may require PREINITIALIZED host memory. That
++    * layout is not valid for externally imported images. Offer staging. */
++   if (physical_dev->g2_kk_host)
++      args->pFormatProperties->linearTilingFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+ }
+
+ static void
+@@ -681,6 +700,12 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties_args_handle(args);
++   if (physical_dev->g2_kk_host && args->tiling == VK_IMAGE_TILING_LINEAR &&
++       (args->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
++      *args->pImageFormatProperties = (VkImageFormatProperties){0};
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties(
+       args->physicalDevice, args->format, args->type, args->tiling, args->usage,
+       args->flags, args->pImageFormatProperties);
+@@ -775,6 +800,14 @@
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++   if (physical_dev->g2_kk_host) {
++      args->pFormatProperties->formatProperties.linearTilingFeatures &=
++         ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++      VkFormatProperties3 *props =
++         vkr_find_struct(args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (props)
++         props->linearTilingFeatures &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
++   }
+ }
+
+ static void
+@@ -787,6 +820,12 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++   if (physical_dev->g2_kk_host && args->pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
++       (args->pImageFormatInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
++      args->pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){0};
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+ }
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -29,6 +29,7 @@
+    bool KHR_external_semaphore_fd;
+
+    bool EXT_external_memory_metal;
++   bool g2_kk_host;
+    bool EXT_metal_objects;
+
+    VkPhysicalDeviceMemoryProperties memory_properties;

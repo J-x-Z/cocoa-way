@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430, set=0, binding=0) buffer Surface { uint pixels[]; };
+// Deliberately diagnostic: read every source word and swap red and blue in
+// place. An unchanged texture (or a stale serial) must fail the Metal check.
+void main() {
+    uint i = gl_GlobalInvocationID.y * 640u + gl_GlobalInvocationID.x;
+    uint p = pixels[i];
+    pixels[i] = (p & 0xff00ff00u) | ((p >> 16u) & 255u) | ((p & 255u) << 16u);
+}

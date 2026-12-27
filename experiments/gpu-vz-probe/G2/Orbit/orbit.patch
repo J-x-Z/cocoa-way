@@ -1,0 +1,458 @@
+--- Guest/venus-graphics.c
++++ orbit.c
+@@ -1,29 +1,23 @@
+ #define _POSIX_C_SOURCE 200809L
++#if defined(__APPLE__) || defined(_WIN32)
++#include "Control.h"
++#else
+ #include <vulkan/vulkan.h>
+-#include <errno.h>
+-#ifdef __linux__
+-#include "venus-present.h"
+-#include <sys/random.h>
+-#endif
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+-#include <sys/socket.h>
+-#include <sys/time.h>
+ #include <time.h>
+-#include <unistd.h>
++#endif
+ 
+-#ifndef G2_BENCH
+-#define G2_BENCH 0
++#if defined(G2_FULL_HD) && G2_FULL_HD
++#error "Orbit is fixed at 1280x720"
+ #endif
+-#ifndef G2_FULL_HD
+-#define G2_FULL_HD 0
+-#endif
+-enum { WIDTH = G2_BENCH ? (G2_FULL_HD ? 1920 : 1280) : 32, HEIGHT = G2_BENCH ? (G2_FULL_HD ? 1080 : 720) : 32,
+-       FRAMES = 8, BYTES = WIDTH * HEIGHT * 4, MAX_SHARED = (G2_BENCH ? (G2_FULL_HD ? 8 : 4) : 1) * 1024 * 1024,
+-       MAX_TILED = G2_BENCH && G2_FULL_HD ? 9 * 1024 * 1024 : MAX_SHARED,
+-       PRESENT_FRAMES = G2_BENCH ? 600 : 1200 };
++enum { WIDTH = 1280, HEIGHT = 720, BYTES = WIDTH * HEIGHT * 4, PRESENT_FRAMES = 600,
++       MAX_SHARED = 4 * 1024 * 1024, MAX_TILED = 4 * 1024 * 1024 };
+ #define COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
++#define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
++#include "orbit.h"
+ 
++#ifndef _WIN32
+ static uint64_t monotonic_ns(void)
+ {
+@@ -32,16 +26,6 @@
+     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+ }
++#endif
+ 
+-static int corners_match(const uint8_t *pixels, unsigned frame)
+-{
+-    for (unsigned i = 0; i < 4; ++i) {
+-        const unsigned x = (i & 1) ? WIDTH - 1 : 0, y = (i & 2) ? HEIGHT - 1 : 0;
+-        const uint8_t *p = pixels + (y * WIDTH + x) * 4;
+-        int red = ((x == 0) != (y == 0)) != (frame & 1u);
+-        if (p[0] != (red ? 255 : 0) || p[1] != (red ? 0 : 255) || p[2] || p[3] != 255) return 0;
+-    }
+-    return 1;
+-}
+-
+ #define CHECK(call) do { \
+     VkResult result_ = (call); \
+@@ -85,36 +69,16 @@
+ }
+ 
+-static int write_verified(const uint8_t *pixels, FILE *output, uint32_t frame)
+-{
+-    for (uint32_t y = 0; y < HEIGHT; ++y) {
+-        for (uint32_t x = 0; x < WIDTH; ++x) {
+-            int red = ((x < WIDTH / 2) != (y < HEIGHT / 2)) != (frame & 1u);
+-            const uint8_t *p = pixels + (y * WIDTH + x) * 4;
+-            if (p[0] != (red ? 255 : 0) || p[1] != (red ? 0 : 255) || p[2] != 0 || p[3] != 255) {
+-                fprintf(stderr, "G2_GRAPHICS_FAIL frame=%u pixel=%u,%u actual=%u,%u,%u,%u\n",
+-                        frame, x, y, (unsigned)p[0], (unsigned)p[1], (unsigned)p[2], (unsigned)p[3]);
+-                return 0;
+-            }
+-        }
+-    }
+-    return fwrite(pixels, 1, BYTES, output) == BYTES;
+-}
+-
+ int main(int argc, char **argv)
+ {
+     if (argc != 4) return 64;
+-    const int latency = G2_BENCH && strcmp(argv[3], "--latency") == 0;
+-#ifdef __APPLE__
+-    const int kk = strcmp(argv[3], "--native-kk") == 0;
+-    if (!G2_BENCH || (!kk && strcmp(argv[3], "--native"))) return 64;
+-    const int present = 0;
+-    const uint32_t required_driver = kk ? VK_DRIVER_ID_MESA_KOSMICKRISP : VK_DRIVER_ID_MOLTENVK;
++    if (strcmp(argv[3], "--offscreen")) return 64;
++    setvbuf(stdout, NULL, _IONBF, 0);
++#if defined(__APPLE__) || defined(_WIN32)
++    if (!identify()) return 64;
++    const uint32_t required_driver = VK_DRIVER_ID_MOLTENVK;
+ #else
+-    const int present = latency || strcmp(argv[3], "--present") == 0;
+-    if (G2_BENCH && !present && strcmp(argv[3], "--offscreen")) return 64;
+     const uint32_t required_driver = VK_DRIVER_ID_MESA_VENUS;
+ #endif
+-    const VkDeviceSize buffer_size = BYTES + (present || G2_BENCH ? sizeof(uint64_t) : 0);
+-    setvbuf(stdout, NULL, _IONBF, 0);
++    const VkDeviceSize buffer_size = BYTES + sizeof(struct orbit_mesh);
+     VkInstance instance = VK_NULL_HANDLE;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -131,13 +95,12 @@
+     VkFence fence = VK_NULL_HANDLE;
+     void *mapping = NULL;
+-    FILE *output = NULL;
+-    int status = 1, pending = 0, channel = -1;
+-#ifdef __linux__
+-    uint64_t marker = 0;
+-#endif
+-    uint32_t clicks = 0, drags = 0, location = 0;
++    VkImage depth = VK_NULL_HANDLE;
++    VkImageView depth_view = VK_NULL_HANDLE;
++    VkDeviceMemory depth_memory = VK_NULL_HANDLE;
++    int status = 1, pending = 0;
++    struct orbit_stats stats = {.digest = UINT32_C(2166136261)};
+     const VkApplicationInfo app = {
+-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "g2-venus-graphics",
+-        .apiVersion = VK_API_VERSION_1_2,
++        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "g2-orbit",
++        .apiVersion = VK_API_VERSION_1_1,
+     };
+     const VkInstanceCreateInfo create = {
+@@ -150,4 +113,15 @@
+     VkPhysicalDevice gpu = VK_NULL_HANDLE;
+     CHECK(vkEnumeratePhysicalDevices(instance, &count, &gpu));
++    VkPhysicalDeviceProperties basic;
++    vkGetPhysicalDeviceProperties(gpu, &basic);
++    if (basic.apiVersion < VK_API_VERSION_1_1) goto done;
++    if (basic.apiVersion < VK_API_VERSION_1_2) {
++        VkExtensionProperties names[512];
++        count = 512;
++        CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, names));
++        uint32_t i = 0;
++        while (i < count && strcmp(names[i].extensionName, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) ++i;
++        if (i == count) goto done;
++    }
+     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+     VkPhysicalDeviceProperties2 properties = {
+@@ -161,4 +135,11 @@
+             properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) goto done;
+ 
++#if defined(__APPLE__) || defined(_WIN32)
++    int subset = portability(gpu);
++    printf("CONTROL driver=%u device=%u subset=%d\n",
++           properties.properties.driverVersion, properties.properties.deviceID, subset);
++    if (subset < 0 || properties.properties.driverVersion != 10402 ||
++        strcmp(properties.properties.deviceName, G2_EXPECTED_GPU)) goto done;
++#endif
+     VkQueueFamilyProperties families[32];
+     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, NULL);
+@@ -177,6 +158,6 @@
+     const VkDeviceCreateInfo device_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
+-#ifdef __APPLE__
+-        .enabledExtensionCount = kk ? 0 : 1,
++#if defined(__APPLE__) || defined(_WIN32)
++        .enabledExtensionCount = (uint32_t)subset,
+         .ppEnabledExtensionNames = (const char *[]){"VK_KHR_portability_subset"},
+ #endif
+@@ -210,7 +191,28 @@
+     };
+     CHECK(vkCreateImageView(device, &view_info, NULL, &view));
++    const VkDeviceSize color_bytes = requirements.size;
++    VkImageCreateInfo depth_info = image_info;
++    depth_info.format = DEPTH_FORMAT;
++    depth_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    CHECK(vkGetPhysicalDeviceImageFormatProperties(gpu, depth_info.format, depth_info.imageType,
++        depth_info.tiling, depth_info.usage, 0, &format_properties));
++    if (format_properties.maxExtent.width < WIDTH || format_properties.maxExtent.height < HEIGHT) goto done;
++    CHECK(vkCreateImage(device, &depth_info, NULL, &depth));
++    vkGetImageMemoryRequirements(device, depth, &requirements);
++    const VkDeviceSize depth_bytes = requirements.size;
++    allocation.allocationSize = depth_bytes;
++    allocation.memoryTypeIndex = memory_type(gpu, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, MAX_TILED);
++    if (allocation.memoryTypeIndex == UINT32_MAX) goto done;
++    CHECK(vkAllocateMemory(device, &allocation, NULL, &depth_memory));
++    CHECK(vkBindImageMemory(device, depth, depth_memory, 0));
++    VkImageViewCreateInfo depth_view_info = view_info;
++    depth_view_info.image = depth;
++    depth_view_info.format = DEPTH_FORMAT;
++    depth_view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
++    CHECK(vkCreateImageView(device, &depth_view_info, NULL, &depth_view));
+     const VkBufferCreateInfo buffer_info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buffer_size,
+-        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+     };
+     CHECK(vkCreateBuffer(device, &buffer_info, NULL, &buffer));
+@@ -222,5 +224,7 @@
+     CHECK(vkAllocateMemory(device, &allocation, NULL, &host_memory));
+     CHECK(vkBindBufferMemory(device, buffer, host_memory, 0));
+-    printf("G2_GRAPHICS_RESOURCES image_and_readback_buffer=true\n");
++    printf("G2_ORBIT_RESOURCES color=%llu depth=%llu shared=%llu readback=%u\n",
++           (unsigned long long)color_bytes, (unsigned long long)depth_bytes,
++           (unsigned long long)requirements.size, BYTES);
+ 
+     const VkAttachmentDescription attachment = {
+@@ -230,8 +234,13 @@
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+     };
++    VkAttachmentDescription attachments[] = {attachment, attachment};
++    attachments[1].format = DEPTH_FORMAT;
++    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+     const VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
++    const VkAttachmentReference depth_ref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+     const VkSubpassDescription subpass = {
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+-        .colorAttachmentCount = 1, .pColorAttachments = &ref,
++        .colorAttachmentCount = 1, .pColorAttachments = &ref, .pDepthStencilAttachment = &depth_ref,
+     };
+     const VkSubpassDependency transfer = {
+@@ -241,11 +250,11 @@
+     };
+     const VkRenderPassCreateInfo pass_info = {
+-        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &attachment,
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = attachments,
+         .subpassCount = 1, .pSubpasses = &subpass, .dependencyCount = 1, .pDependencies = &transfer,
+     };
+     CHECK(vkCreateRenderPass(device, &pass_info, NULL, &pass));
+     const VkFramebufferCreateInfo fb_info = {
+-        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1,
+-        .pAttachments = &view, .width = WIDTH, .height = HEIGHT, .layers = 1,
++        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 2,
++        .pAttachments = (VkImageView[]){view, depth_view}, .width = WIDTH, .height = HEIGHT, .layers = 1,
+     };
+     CHECK(vkCreateFramebuffer(device, &fb_info, NULL, &framebuffer));
+@@ -257,5 +266,5 @@
+         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment, .pName = "main"},
+     };
+-    const VkPushConstantRange pattern = {.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .size = sizeof(uint32_t)};
++    const VkPushConstantRange pattern = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .size = sizeof(uint32_t)};
+     const VkPipelineLayoutCreateInfo layout_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
+@@ -263,5 +272,9 @@
+     };
+     CHECK(vkCreatePipelineLayout(device, &layout_info, NULL, &layout));
+-    const VkPipelineVertexInputStateCreateInfo vertices = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    const VkPipelineVertexInputStateCreateInfo vertices = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
++        .vertexBindingDescriptionCount = 2, .pVertexBindingDescriptions = orbit_bindings,
++        .vertexAttributeDescriptionCount = 2, .pVertexAttributeDescriptions = orbit_attributes,
++    };
+     const VkPipelineInputAssemblyStateCreateInfo assembly = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+@@ -285,5 +298,10 @@
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &components,
+     };
++    const VkPipelineDepthStencilStateCreateInfo depth_state = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
++        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS,
++    };
+     const VkGraphicsPipelineCreateInfo pipeline_info = {
++        .pDepthStencilState = &depth_state,
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = stages,
+         .pVertexInputState = &vertices, .pInputAssemblyState = &assembly, .pViewportState = &viewport_info,
+@@ -296,21 +314,17 @@
+     const VkCommandPoolCreateInfo pool_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
+-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+     };
+     CHECK(vkCreateCommandPool(device, &pool_info, NULL, &pool));
+-    VkCommandBuffer commands[8] = {VK_NULL_HANDLE};
++    VkCommandBuffer cmd = VK_NULL_HANDLE;
+     const VkCommandBufferAllocateInfo cmd_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = latency ? 8 : G2_BENCH ? 2 : 1,
++        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+     };
+-    CHECK(vkAllocateCommandBuffers(device, &cmd_info, commands));
+-    const VkCommandBufferBeginInfo begin = {
+-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+-        .flags = present || G2_BENCH ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+-    };
+-    const VkClearValue clear = {.color = {{0, 0, 0, 1}}};
++    CHECK(vkAllocateCommandBuffers(device, &cmd_info, &cmd));
++    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    const VkClearValue clear[] = {{.color = {{0, 0, 0, 1}}}, {.depthStencil = {1, 0}}};
+     const VkRenderPassBeginInfo render = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = framebuffer,
+-        .renderArea = area, .clearValueCount = 1, .pClearValues = &clear,
++        .renderArea = area, .clearValueCount = 2, .pClearValues = clear,
+     };
+     const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {WIDTH, HEIGHT, 1}};
+@@ -322,117 +336,50 @@
+     const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+     CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
+-    if (present || G2_BENCH) {
+-        CHECK(vkMapMemory(device, host_memory, 0, buffer_size, 0, &mapping));
+-#ifdef __linux__
+-        if (present) {
+-            channel = presentation_socket();
+-            if (channel < 0) { perror("G2_PRESENT_FAIL vsock"); goto done; }
+-            if (getrandom(&marker, sizeof(marker), 0) != sizeof(marker) || marker == 0) goto done;
+-            memcpy((uint8_t *)mapping + BYTES, &marker, sizeof(marker));
+-        }
+-#endif
+-    } else {
+-        output = fopen(argv[3], "wbx");
+-        if (!output) goto done;
+-    }
+-    uint32_t recorded[8];
+-    memset(recorded, 0xff, sizeof(recorded));
++    CHECK(vkMapMemory(device, host_memory, 0, buffer_size, 0, &mapping));
++    orbit_upload(mapping);
++    CHECK(vkBeginCommandBuffer(cmd, &begin));
++    vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
++    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++    orbit_draw(cmd, layout, buffer);
++    vkCmdEndRenderPass(cmd);
++    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &readback, 0, NULL);
++    CHECK(vkEndCommandBuffer(cmd));
++    const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+     struct timing { uint64_t submit, wait, exchange, period; };
+-    struct timing timings[G2_BENCH ? PRESENT_FRAMES : 1];
+-    uint64_t previous = G2_BENCH ? monotonic_ns() : 0;
+-    for (uint32_t frame = 0; frame < (present || G2_BENCH ? PRESENT_FRAMES : FRAMES); ++frame) {
+-        // ABBA: the deliberate 30 ms delay belongs only to the historical control.
+-        if (G2_BENCH && present && !latency && (frame < PRESENT_FRAMES / 4 || frame >= 3 * PRESENT_FRAMES / 4)) {
+-            struct timespec pace = {.tv_nsec = 30000000L};
+-            while (nanosleep(&pace, &pace) != 0) if (errno != EINTR) goto done;
+-        }
++    struct timing timings[PRESENT_FRAMES];
++    uint64_t previous = monotonic_ns();
++    for (uint32_t frame = 0; frame < PRESENT_FRAMES; ++frame) {
+         if (frame != 0) CHECK(vkResetFences(device, 1, &fence));
+-        // A two-bit Host challenge selects the next frame's center patch.
+-        // Keep parity independent so the four corners still reject stale frames.
+-        if (latency && location >= 4) goto done;
+-        const unsigned slot = G2_BENCH ? (frame & 1u) | (latency ? location << 1 : 0) : 0;
+-        VkCommandBuffer cmd = commands[slot];
+-        const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-            .commandBufferCount = 1, .pCommandBuffers = &cmd};
+-        const uint32_t pattern = G2_BENCH ? slot : present ? ((frame / 12) & 1u) | (location << 1) |
+-            ((clicks || drags) ? UINT32_C(0x80000000) : 0) : frame;
+-        if (pattern != recorded[slot]) {
+-            // Avoid spending an entire Mesa command-stream slice per refresh.
+-            if (recorded[slot] != UINT32_MAX) CHECK(vkResetCommandBuffer(cmd, 0));
+-            CHECK(vkBeginCommandBuffer(cmd, &begin));
+-            vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pattern), &pattern);
+-            vkCmdDraw(cmd, 3, 1, 0, 0);
+-            vkCmdEndRenderPass(cmd);
+-            vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &readback, 0, NULL);
+-            CHECK(vkEndCommandBuffer(cmd));
+-            recorded[slot] = pattern;
+-        }
+-        const uint64_t start = G2_BENCH ? monotonic_ns() : 0;
++        // The preceding fence retires all reads. Submit publishes this coherent write.
++        memcpy((uint8_t *)mapping + BYTES + offsetof(struct orbit_mesh, frame), &frame, sizeof(frame));
++        const uint64_t start = monotonic_ns();
+         CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+         pending = 1;
+-        const uint64_t submitted = G2_BENCH ? monotonic_ns() : 0;
++        const uint64_t submitted = monotonic_ns();
+         CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(8000000000)));
+         pending = 0;
+-        const uint64_t fenced = G2_BENCH ? monotonic_ns() : 0;
+-        if (G2_BENCH && !corners_match(mapping, frame)) {
+-            fprintf(stderr, "G2_GRAPHICS_FAIL stale corners at frame=%u\n", frame + 1);
++        const uint64_t fenced = monotonic_ns();
++        if (!orbit_probe(&stats, mapping, frame)) {
++            fprintf(stderr, "G2_ORBIT_FAIL probe frame=%u\n", frame + 1);
+             goto done;
+         }
+-#ifdef __linux__
+-        if (present) {
+-            uint32_t ack[5];
+-            if (!publish_frame(channel, frame + 1, marker) || !receive_ack(channel, frame + 1, ack) ||
+-                ack[2] < clicks || ack[3] < drags) {
+-                fprintf(stderr, "G2_PRESENT_FAIL frame=%u acknowledgement\n", frame + 1);
+-                goto done;
+-            }
+-            if (clicks != ack[2] || drags != ack[3]) {
+-                printf("G2_PRESENT_INPUT frame=%u clicks=%u drags=%u location=%u\n", frame + 1, ack[2], ack[3], ack[4]);
+-            }
+-            if ((frame + 1) % 120 == 0) printf("G2_PRESENT_PROGRESS frame=%u\n", frame + 1);
+-            clicks = ack[2]; drags = ack[3]; location = ack[4];
+-            if (!G2_BENCH) continue;
+-        }
+-#endif
+-        if (G2_BENCH) {
+-            uint64_t end = monotonic_ns();
+-            if (!previous || previous > start || start > submitted || submitted > fenced || fenced > end) goto done;
+-            timings[frame] = (struct timing){submitted - start, fenced - submitted, end - fenced, end - previous};
+-            previous = end;
+-            continue;
+-        }
+-        CHECK(vkMapMemory(device, host_memory, 0, BYTES, 0, &mapping));
+-        if (!write_verified(mapping, output, frame)) goto done;
+-        vkUnmapMemory(device, host_memory);
+-        mapping = NULL;
+-        printf("G2_GRAPHICS_FRAME frame=%u fence=complete pixels=%d\n", frame, WIDTH * HEIGHT);
++        uint64_t end = monotonic_ns();
++        if (!previous || previous > start || start > submitted || submitted > fenced || start == fenced || fenced > end) goto done;
++        timings[frame] = (struct timing){submitted - start, fenced - submitted, end - fenced, end - previous};
++        previous = end;
+     }
+-    if (G2_BENCH) {
+-        for (unsigned i = 0; i < PRESENT_FRAMES; ++i) {
+-            const struct timing *t = &timings[i];
+-            printf("G2_TIMING %u %llu %llu %llu %llu\n", i + 1,
+-                (unsigned long long)t->submit, (unsigned long long)t->wait,
+-                (unsigned long long)t->exchange, (unsigned long long)t->period);
+-        }
+-        printf("G2_TIMING_PASS width=%u height=%u frames=%u corners=%u\n",
+-               WIDTH, HEIGHT, PRESENT_FRAMES, PRESENT_FRAMES * 4);
+-        if (latency) puts("G2_LATENCY_PASS challenge_bits=2");
+-#ifdef __linux__
+-        if (!present) puts("G2_OFFSCREEN_PASS");
+-#endif
++    if (stats.changes < PRESENT_FRAMES / 4) goto done;
++    for (unsigned i = 0; i < PRESENT_FRAMES; ++i) {
++        const struct timing *t = &timings[i];
++        printf("G2_TIMING %u %llu %llu %llu %llu\n", i + 1,
++            (unsigned long long)t->submit, (unsigned long long)t->wait,
++            (unsigned long long)t->exchange, (unsigned long long)t->period);
+     }
+-    if (output) {
+-        status = fclose(output) != 0;
+-        output = NULL;
+-    } else status = 0;
++    status = 0;
+ 
+ done:
+     // On timeout, do not destroy allocations still in flight. The bounded VM
+     // supervisor will report failure and exercise the renderer's teardown.
+-    if (channel >= 0) close(channel);
+-    if (output) fclose(output);
+     if (pending) return 1;
+     if (mapping) vkUnmapMemory(device, host_memory);
+@@ -445,4 +392,7 @@
+     if (framebuffer) vkDestroyFramebuffer(device, framebuffer, NULL);
+     if (pass) vkDestroyRenderPass(device, pass, NULL);
++    if (depth_view) vkDestroyImageView(device, depth_view, NULL);
++    if (depth) vkDestroyImage(device, depth, NULL);
++    if (depth_memory) vkFreeMemory(device, depth_memory, NULL);
+     if (view) vkDestroyImageView(device, view, NULL);
+     if (buffer) vkDestroyBuffer(device, buffer, NULL);
+@@ -452,7 +402,8 @@
+     if (device) vkDestroyDevice(device, NULL);
+     if (instance) vkDestroyInstance(instance, NULL);
+-    if (status) puts("G2_GRAPHICS_FAIL workload");
+-    else if (present) printf("G2_PRESENT_GUEST_PASS frames=%d clicks=%u drags=%u\n", PRESENT_FRAMES, clicks, drags);
+-    else if (!G2_BENCH) printf("G2_GRAPHICS_PIXEL_PASS frames=%d pixels=%d reused=true\n", FRAMES, FRAMES * WIDTH * HEIGHT);
++    if (status) puts("G2_ORBIT_FAIL workload");
++    else printf("G2_ORBIT_PASS width=%u height=%u frames=%u draws=%u indices=%u cycle=%u covered=%u changes=%u digest=%u\n",
++                WIDTH, HEIGHT, PRESENT_FRAMES, ORBIT_DRAWS, ORBIT_INDICES, ORBIT_CYCLE,
++                stats.covered, stats.changes, stats.digest);
+     return status;
+ }

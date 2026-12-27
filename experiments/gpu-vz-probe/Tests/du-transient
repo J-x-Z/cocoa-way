@@ -1,0 +1,3 @@
+#!/bin/sh
+/usr/bin/du "$@"
+exit 1

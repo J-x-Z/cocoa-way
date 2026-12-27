@@ -1,0 +1,39 @@
+{
+  "ppa": {
+    "base": "https://ppa.launchpadcontent.net/fex-emu/fex/ubuntu",
+    "suite": "noble",
+    "arch": "arm64",
+    "signer": "EDB98BFE8A2310DC9C4A376E76DBFEBEA206F5AC",
+    "key_source": "https://api.launchpad.net/1.0/~fex-emu/+archive/ubuntu/fex",
+    "tag": "https://github.com/FEX-Emu/FEX/tree/89de358992ff7d14a789010f320d067866d9697d",
+    "index": "Packages.gz",
+    "packages": {
+      "fex": ["pool/main/f/fex-emu-armv8.0/fex-emu-armv8.0_2612.1-1~n_arm64.deb", 3388554, "30c2d1e2a3e22937b7003a002761c8c786a4b0d1069f12f4b3d7af9d2292b487"]
+    }
+  },
+  "arm64": {
+    "base": "https://ports.ubuntu.com/ubuntu-ports",
+    "suite": "noble",
+    "arch": "arm64",
+    "signer": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+    "key_source": "https://wiki.ubuntu.com/SecurityTeam/FAQ#GPG_Keys_used_by_Ubuntu",
+    "index": "Packages.xz",
+    "packages": {
+      "gcc": ["pool/main/g/gcc-14/libgcc-s1_14-20240412-0ubuntu1_arm64.deb", 61720, "bb1c262f2ac9aeb357d3344a06f22f1057306694f6200896775a03ecced08b13"],
+      "stdcpp": ["pool/main/g/gcc-14/libstdc++6_14-20240412-0ubuntu1_arm64.deb", 747982, "cd9ad360c8eee25e1fd9869303f4782eeaa47723594e85631c3def7ec42c3b08"],
+      "gcc-notice": ["pool/main/g/gcc-14/gcc-14-base_14-20240412-0ubuntu1_arm64.deb", 47626, "a473987e9704cbfa2c795b7c94b57f38ed2b27f7068c8338e1deed9bbf279877"]
+    }
+  },
+  "amd64": {
+    "base": "https://archive.ubuntu.com/ubuntu",
+    "suite": "resolute",
+    "arch": "amd64",
+    "signer": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+    "key_source": "https://wiki.ubuntu.com/SecurityTeam/FAQ#GPG_Keys_used_by_Ubuntu",
+    "index": "Packages.xz",
+    "packages": {
+      "glibc": ["pool/main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb", 2103270, "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434"],
+      "glibc-dev": ["pool/main/g/glibc/libc6-dev_2.43-2ubuntu2_amd64.deb", 2295266, "6c8def1cafec89468fef8bd0d7a4eb66192a7850bf17c9decf7bca8fcf3dd5fa"]
+    }
+  }
+}

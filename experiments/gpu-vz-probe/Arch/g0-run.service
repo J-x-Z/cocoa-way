@@ -1,0 +1,15 @@
+[Unit]
+Description=Isolated Arch Linux ARM experiment phase
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/host
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash -c 'install -m 700 /host/Arch/guest-run.sh /run/gpu-vz-guest-run.sh && exec /usr/bin/bash /run/gpu-vz-guest-run.sh'
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=135
+
+[Install]
+WantedBy=multi-user.target

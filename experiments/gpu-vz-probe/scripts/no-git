@@ -1,0 +1,3 @@
+#!/bin/sh
+printf 'BLOCKED_GIT_EXECUTION %s\n' "$*" >> "$G0_NO_GIT_LOG"
+exit 97
