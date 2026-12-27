@@ -176,6 +176,7 @@ version = "2.1.6"
 dependencies = [
  "block2",
  "cc",
+ "cocoa-way-core",
  "libc",
  "log",
  "objc2",
@@ -193,9 +194,12 @@ dependencies = [
  "toml",
  "toml_edit 0.22.27",
  "tracing-subscriber",
- "wayland-client",
  "winit",
 ]
+
+[[package]]
+name = "cocoa-way-core"
+version = "0.1.0"
 
 [[package]]
 name = "combine"

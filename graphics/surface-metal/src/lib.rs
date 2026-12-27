@@ -1,0 +1,383 @@
+//! One ordered, untransformed surface per receiver on Apple silicon. Upload
+//! alone is never a presentation, release fence or scanout signal. The optional
+//! `present` feature renders a root and up to eight same-queue overlays
+//! into an application-supplied Metal drawable.
+//! Accepts packed XRGB/ARGB8888 up to 8 MiB and 4096 pixels per edge.
+
+use cocoa_way_core::{Buffer, Damage, Format, Key, MAX_DAMAGE, Rect, Size, Storage, raster::Image};
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+};
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use std::{mem::size_of_val, ptr::NonNull};
+
+pub use std::io::{Error, ErrorKind, Result};
+
+#[cfg(feature = "present")]
+mod present;
+#[cfg(feature = "present")]
+pub use present::{Overlay, Presentation, viewport as fitted_viewport};
+
+// Three outstanding uploads at most, each up to 1080p plus a little headroom.
+// A resize can also keep an old texture alive per outstanding command.
+const MAX_BYTES: usize = 8 << 20;
+const MAX_EDGE: u32 = 4096;
+const IN_FLIGHT: usize = 3;
+type Metal<T> = Retained<ProtocolObject<T>>;
+
+const KERNEL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Patch { uint x, y, width, first, opaque; };
+kernel void upload(device const uchar4 *src [[buffer(0)]],
+                   constant Patch &p [[buffer(1)]],
+                   texture2d<float, access::write> dst [[texture(0)]],
+                   uint2 i [[thread_position_in_grid]]) {
+    uchar4 bgra = src[p.first + i.y * p.width + i.x];
+    if (p.opaque) bgra.a = 255;
+    dst.write(float4(bgra.bgra) / 255.0f, uint2(p.x, p.y) + i);
+}
+"#;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Submission {
+    pub serial: u64,
+    /// Pixel bytes copied into Metal staging, not command metadata or readback.
+    pub uploaded_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct Readback {
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Top to bottom, tightly packed, premultiplied BGRA8.
+    pub bgra: Vec<u8>,
+    /// GPU command duration, excluding CPU readback. None for no work or no timing.
+    pub gpu_ns: Option<u64>,
+}
+
+#[derive(Default)]
+struct Slot {
+    upload: Option<Metal<dyn MTLBuffer>>,
+    command: Option<Metal<dyn MTLCommandBuffer>>,
+}
+
+struct Frame {
+    key: Key,
+    desc: Buffer,
+    texture: Metal<dyn MTLTexture>,
+    slot: Option<usize>,
+}
+
+pub struct MetalReceiver {
+    device: Metal<dyn MTLDevice>,
+    queue: Metal<dyn MTLCommandQueue>,
+    pipeline: Metal<dyn MTLComputePipelineState>,
+    slots: [Slot; IN_FLIGHT],
+    frame: Option<Frame>,
+    serial: u64,
+    #[cfg(feature = "present")]
+    presenter: Option<present::Presenter>,
+}
+
+/// Pixels borrowed only for synchronous staging. A Wayland SHM snapshot
+/// must not need a second, owned copy just to enter the same upload path.
+#[derive(Clone, Copy)]
+pub struct Raster<'a> {
+    pub key: Key,
+    pub serial: u64,
+    pub desc: Buffer,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> From<&'a Image> for Raster<'a> {
+    fn from(image: &'a Image) -> Self {
+        Self {
+            key: image.key,
+            serial: image.serial,
+            desc: image.desc,
+            bytes: image.bytes(),
+        }
+    }
+}
+
+fn validate(image: &Raster<'_>, damage: &Damage) -> Result<()> {
+    let d = image.desc;
+    let size = d.pixels;
+    if image.key.id == 0
+        || image.key.generation == 0
+        || !matches!(d.format, Format::Xrgb8888 | Format::Argb8888)
+        || d.storage != Storage::Copy
+        || size.w.max(size.h) > MAX_EDGE
+        || d.stride != size.w * 4
+        || d.byte_len() != Ok(image.bytes.len())
+        || image.bytes.len() > MAX_BYTES
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid raster image"));
+    }
+    if let Damage::Pixels(rects) = damage
+        && (rects.len() > MAX_DAMAGE || rects.iter().any(|&r| r.clip(size) != Some(r)))
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid damage"));
+    }
+    Ok(())
+}
+
+fn grid(w: u32, h: u32) -> MTLSize {
+    MTLSize {
+        width: w as usize,
+        height: h as usize,
+        depth: 1,
+    }
+}
+
+impl MetalReceiver {
+    pub fn new() -> Result<Self> {
+        autoreleasepool(|_| {
+            // The Create function transfers a retained device, or null.
+            let device = unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
+                .filter(|d| d.hasUnifiedMemory())
+                .ok_or_else(|| Error::new(ErrorKind::Unsupported, "need unified-memory Metal"))?;
+            let queue = device
+                .newCommandQueue()
+                .ok_or(Error::other("Metal queue"))?;
+            let lib = device
+                .newLibraryWithSource_options_error(&NSString::from_str(KERNEL), None)
+                .map_err(|e| Error::other(e.localizedDescription().to_string()))?;
+            let function = lib
+                .newFunctionWithName(&NSString::from_str("upload"))
+                .ok_or(Error::other("Metal upload kernel"))?;
+            let pipeline = device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| Error::other(e.localizedDescription().to_string()))?;
+            Ok(Self {
+                device,
+                queue,
+                pipeline,
+                slots: Default::default(),
+                frame: None,
+                serial: 0,
+                #[cfg(feature = "present")]
+                presenter: None,
+            })
+        })
+    }
+
+    fn texture(&self, size: Size) -> Result<Metal<dyn MTLTexture>> {
+        let desc = unsafe { MTLTextureDescriptor::new() };
+        desc.setTextureType(MTLTextureType::MTLTextureType2D);
+        desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        let usage = MTLTextureUsage::ShaderWrite;
+        #[cfg(feature = "present")]
+        let usage = usage | MTLTextureUsage::ShaderRead;
+        desc.setUsage(usage);
+        // The validated dimensions are nonzero and capped before allocation.
+        unsafe {
+            desc.setWidth(size.w as usize);
+            desc.setHeight(size.h as usize);
+        }
+        self.device
+            .newTextureWithDescriptor(&desc)
+            .ok_or_else(|| Error::other("Metal output texture"))
+    }
+
+    // Check all commands, not just the latest: a failed earlier patch would
+    // invalidate the base used by every later partial submission.
+    fn available(&mut self) -> Result<Option<usize>> {
+        let mut free = None;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            match slot.command.as_ref().map(|c| c.status()) {
+                Some(MTLCommandBufferStatus::Error) => {
+                    slot.command = None;
+                    return Err(Error::other("Metal upload command failed"));
+                }
+                None | Some(MTLCommandBufferStatus::Completed) if free.is_none() => free = Some(i),
+                _ => {}
+            }
+        }
+        Ok(free)
+    }
+
+    /// Submit each new retained image in order; pass Full after skipping damage.
+    /// No CPU wait for completion. On WouldBlock retry with the latest image.
+    /// Any error invalidates readback and forces a full refresh on recovery.
+    pub fn submit(&mut self, image: &Image, damage: &Damage) -> Result<Submission> {
+        self.submit_raster(image.into(), damage)
+    }
+
+    /// Same serial, format, size and damage contract as `submit`.
+    pub fn submit_raster(&mut self, image: Raster<'_>, damage: &Damage) -> Result<Submission> {
+        autoreleasepool(|_| {
+            let previous = self.frame.take();
+            validate(&image, damage)?;
+            if image.serial <= self.serial {
+                return Err(Error::new(ErrorKind::InvalidInput, "stale image serial"));
+            }
+            let free = self.available()?;
+            let size = image.desc.pixels;
+            let full = [size.rect()];
+            let rects = match (damage, &previous) {
+                (Damage::Pixels(rs), Some(old))
+                    if old.key == image.key && old.desc == image.desc =>
+                {
+                    rs.as_slice()
+                }
+                _ => &full,
+            };
+            let total: usize = rects.iter().map(|r| (r.w * r.h * 4) as usize).sum();
+            // Coalesced damage can overlap. Never stage more than one full image.
+            let (rects, uploaded_bytes) = if total > image.bytes.len() {
+                (full.as_slice(), image.bytes.len())
+            } else {
+                (rects, total)
+            };
+            let slot = if rects.is_empty() {
+                None
+            } else {
+                Some(free.ok_or(ErrorKind::WouldBlock)?)
+            };
+            let texture = match previous {
+                Some(old) if old.desc.pixels == size => old.texture,
+                _ => self.texture(size)?,
+            };
+            if let Some(i) = slot {
+                self.encode(i, &image, rects, uploaded_bytes, &texture)?;
+            }
+            self.frame = Some(Frame {
+                key: image.key,
+                desc: image.desc,
+                texture,
+                slot,
+            });
+            self.serial = image.serial;
+            Ok(Submission {
+                serial: self.serial,
+                uploaded_bytes,
+            })
+        })
+    }
+
+    fn encode(
+        &mut self,
+        index: usize,
+        image: &Raster<'_>,
+        rects: &[Rect],
+        bytes: usize,
+        texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<()> {
+        let slot = &mut self.slots[index];
+        if slot.upload.as_ref().is_none_or(|b| b.length() < bytes) {
+            slot.upload = self.device.newBufferWithLength_options(
+                bytes,
+                MTLResourceOptions::MTLResourceStorageModeShared,
+            );
+        }
+        let upload = slot
+            .upload
+            .as_ref()
+            .ok_or_else(|| Error::other("Metal staging buffer"))?;
+        // Exclusive until commit: this slot is new or its command has completed.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(upload.contents().cast::<u8>().as_ptr(), bytes)
+        };
+        let stride = image.desc.stride as usize;
+        let mut next = 0;
+        for r in rects {
+            let start = r.y as usize * stride + r.x as usize * 4;
+            let row = r.w as usize * 4;
+            let end = next + row * r.h as usize;
+            if row == stride {
+                dst[next..end].copy_from_slice(&image.bytes[start..start + end - next]);
+            } else {
+                for (to, from) in dst[next..end]
+                    .chunks_exact_mut(row)
+                    .zip(image.bytes[start..].chunks(stride))
+                {
+                    to.copy_from_slice(&from[..row]);
+                }
+            }
+            next = end;
+        }
+
+        let command = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| Error::other("Metal command"))?;
+        let encoder = command
+            .computeCommandEncoder()
+            .ok_or_else(|| Error::other("Metal encoder"))?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // The retained command keeps both resources alive. Only this serial
+        // queue writes the tracked texture; the CPU never updates it in place.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(upload), 0, 0);
+            encoder.setTexture_atIndex(Some(texture), 0);
+        }
+        let opaque = u32::from(image.desc.format == Format::Xrgb8888);
+        let mut first = 0;
+        for r in rects {
+            let patch = [r.x as u32, r.y as u32, r.w, first, opaque];
+            // setBytes copies the five uint fields of Patch before returning.
+            unsafe {
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(&patch).cast(),
+                    size_of_val(&patch),
+                    1,
+                );
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(grid(r.w, r.h), grid(16, 8));
+            first += r.w * r.h;
+        }
+        encoder.endEncoding();
+        command.commit();
+        slot.command = Some(command);
+        Ok(())
+    }
+
+    /// Test only. Wait for every outstanding writer and read the latest
+    /// offscreen texture, not the retained raster bytes.
+    pub fn readback_blocking(&mut self) -> Result<Readback> {
+        autoreleasepool(|_| {
+            let frame = self.frame.take().ok_or(ErrorKind::NotFound)?;
+            for cmd in self.slots.iter().filter_map(|s| s.command.as_ref()) {
+                // Only committed commands are stored in slots.
+                unsafe { cmd.waitUntilCompleted() };
+            }
+            self.available()?;
+            let gpu_ns = frame.slot.and_then(|i| {
+                let command = self.slots[i].command.as_ref()?;
+                let (start, end) = unsafe { (command.GPUStartTime(), command.GPUEndTime()) };
+                (start > 0.0 && end > start && end.is_finite())
+                    .then(|| ((end - start) * 1e9).round() as u64)
+            });
+            let Size { w, h } = frame.desc.pixels;
+            let stride = frame.desc.stride as usize;
+            let mut bgra = vec![0; stride * h as usize];
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: grid(w, h),
+            };
+            // Shared storage, no pending writers, exactly one BGRA8 mip.
+            unsafe {
+                frame.texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(bgra.as_mut_slice()).cast(),
+                    stride,
+                    region,
+                    0,
+                );
+            }
+            self.frame = Some(frame);
+            Ok(Readback {
+                serial: self.serial,
+                width: w,
+                height: h,
+                bgra,
+                gpu_ns,
+            })
+        })
+    }
+}

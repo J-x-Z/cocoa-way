@@ -1,0 +1,502 @@
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/frame_notify.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/frame_notify.rs
+new file mode 100644
+index 00000000..86e9a965
+--- /dev/null
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/frame_notify.rs
+@@ -0,0 +1,135 @@
++//! Optional edge hint, not a frame count. Drain before sampling BVFB's seqlock.
++//! Only the ramfb exporter owns this endpoint; never read or wait on it.
++
++use std::os::fd::{AsRawFd, FromRawFd, RawFd};
++use std::os::unix::net::UnixStream;
++
++pub(crate) struct FrameNotify(UnixStream);
++
++fn identity(fd: RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
++    // SAFETY: fstat initializes the structure on success.
++    let mut stat = std::mem::MaybeUninit::uninit();
++    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
++        return None;
++    }
++    let stat = unsafe { stat.assume_init() };
++    Some((stat.st_dev, stat.st_ino))
++}
++
++fn same_owner(fd: RawFd) -> bool {
++    let (mut uid, mut gid) = (0, 0);
++    // SAFETY: getpeereid writes the two scalar credentials on success.
++    unsafe {
++        libc::getpeereid(fd, &mut uid, &mut gid) == 0
++            && uid == libc::geteuid()
++            && gid == libc::getegid()
++    }
++}
++
++fn set_one(fd: RawFd, option: i32) -> bool {
++    let one = 1i32;
++    // SAFETY: both socket options take one int.
++    unsafe {
++        libc::setsockopt(
++            fd,
++            libc::SOL_SOCKET,
++            option,
++            std::ptr::addr_of!(one).cast(),
++            size_of_val(&one) as libc::socklen_t,
++        ) == 0
++    }
++}
++
++/// Called once at entry, after claiming HID and before opening media.
++pub(crate) fn inherited(input: Option<&UnixStream>) -> Result<Option<FrameNotify>, &'static str> {
++    let Some(value) = std::env::var_os("CW_FRAME_NOTIFY_FD") else {
++        return Ok(None);
++    };
++    let fd = value
++        .to_str()
++        .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
++        .and_then(|s| s.parse::<RawFd>().ok())
++        .filter(|&n| n > libc::STDERR_FILENO)
++        .ok_or("expected a canonical inherited descriptor >= 3")?;
++    if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0
++        || !crate::live_input::parent_pair(fd, unsafe { libc::getppid() })
++        || !same_owner(fd)
++    {
++        return Err("expected the same user's direct-parent anonymous AF_UNIX stream pair");
++    }
++    if let Some(hid) = input {
++        // Reject dup() aliases as well as the same fd number.
++        let id = identity(fd).ok_or("missing socket identity")?;
++        if identity(hid.as_raw_fd()).is_none_or(|other| other == id) {
++            return Err("frame notification must be separate from input");
++        }
++    }
++    // SAFETY: the launcher transferred a distinct, owned socket at exec.
++    let stream = unsafe { UnixStream::from_raw_fd(fd) };
++    configure(stream).map(Some)
++}
++
++fn configure(stream: UnixStream) -> Result<FrameNotify, &'static str> {
++    let fd = stream.as_raw_fd();
++    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
++        || stream.set_nonblocking(true).is_err()
++        || !set_one(fd, libc::SO_NOSIGPIPE)
++        || !set_one(fd, libc::SO_SNDBUF)
++    {
++        return Err("cannot configure bounded nonblocking frame notification");
++    }
++    Ok(FrameNotify(stream))
++}
++
++#[cfg(test)]
++pub(crate) fn test_pair() -> (FrameNotify, UnixStream) {
++    let (sender, reader) = UnixStream::pair().unwrap();
++    reader.set_nonblocking(true).unwrap();
++    (configure(sender).unwrap(), reader)
++}
++
++/// Exactly one nonblocking attempt. A full buffer already carries a wake;
++/// never wait for credit, retry, queue a frame or signal a vCPU.
++pub(crate) fn published(notify: &mut Option<FrameNotify>) {
++    let Some(FrameNotify(stream)) = notify else {
++        return;
++    };
++    let byte = 1u8;
++    // SAFETY: the exporter owns the configured stream and byte through send.
++    let n = unsafe {
++        libc::send(
++            stream.as_raw_fd(),
++            std::ptr::addr_of!(byte).cast(),
++            1,
++            libc::MSG_DONTWAIT,
++        )
++    };
++    if n == 1
++        || (n < 0
++            && matches!(
++                std::io::Error::last_os_error().raw_os_error(),
++                Some(libc::EAGAIN | libc::EINTR | libc::ENOBUFS)
++            ))
++    {
++        return;
++    }
++    *notify = None;
++}
++
++#[test]
++fn slow_or_closed_reader_never_requires_a_retry() {
++    use std::io::Read;
++    let (sender, mut reader) = test_pair();
++    let mut notify = Some(sender);
++    for _ in 0..4096 {
++        published(&mut notify);
++    }
++    let mut buf = [0; 16];
++    assert_eq!(reader.read(&mut buf).unwrap(), 1);
++    published(&mut notify);
++    assert_eq!(reader.read(&mut buf).unwrap(), 1);
++    drop(reader);
++    published(&mut notify);
++    assert!(notify.is_none());
++    published(&mut notify);
++}
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs
+index e0fbd489..0f4c8a34 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs
+@@ -71,7 +71,7 @@ fn unnamed(addr: &libc::sockaddr_un) -> bool {
+     i32::from(addr.sun_family) == libc::AF_UNIX && addr.sun_path.iter().all(|&b| b == 0)
+ }
+ 
+-fn parent_pair(fd: RawFd, parent: libc::pid_t) -> bool {
++pub(crate) fn parent_pair(fd: RawFd, parent: libc::pid_t) -> bool {
+     if option(fd, libc::SOL_SOCKET, libc::SO_TYPE) != Some(libc::SOCK_STREAM) {
+         return false;
+     }
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
+index 8b13b56f..9ce7d3ca 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
+@@ -20,7 +20,7 @@ mod backpressure_tests;
+ mod control_reader;
+ #[path = "live_input/input_socket.rs"]
+ mod input_socket;
+-pub(crate) use input_socket::inherited_socket;
++pub(crate) use input_socket::{inherited_socket, parent_pair};
+ #[path = "live_input/tick_adapter.rs"]
+ mod tick_adapter;
+ #[path = "live_input/device_apply.rs"]
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+index 1a762420..b31cfb97 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+@@ -73,6 +73,13 @@ pub(crate) fn run() -> ExitCode {
+             return ExitCode::FAILURE;
+         }
+     };
++    let frame_notify = match crate::frame_notify::inherited(input_socket.as_ref()) {
++        Ok(socket) => socket,
++        Err(reason) => {
++            eprintln!("CW_FRAME_NOTIFY_FD refused: {reason}");
++            return ExitCode::FAILURE;
++        }
++    };
+     // Before any media is leased: from here TERM ends the run through persistence.
+     install_host_term_handler();
+     // run.log keeps room for the disk-full pause's lines (pause_gate.rs).
+@@ -84,7 +91,7 @@ pub(crate) fn run() -> ExitCode {
+     let media_lease = Arc::new(Mutex::new(media_lease));
+     // SAFETY: this thread becomes vCPU0; run_vm owns the VM, vCPU0 and the
+     // guest RAM they use until it returns. The lease outlives all of them.
+-    unsafe { run_vm(config, &media_lease, tpm_backend, input_socket) }.exit_code()
++    unsafe { run_vm(config, &media_lease, tpm_backend, input_socket, frame_notify) }.exit_code()
+ }
+ 
+ /// Creates the VM, its GIC and platform, guest RAM and vCPU0 (this thread),
+@@ -96,6 +103,7 @@ unsafe fn run_vm(
+     media_lease: &Arc<Mutex<RuntimeLease>>,
+     tpm_backend: Tpm,
+     input_socket: Option<UnixStream>,
++    frame_notify: Option<crate::frame_notify::FrameNotify>,
+ ) -> StopKind {
+     let ram_size = config.ram_size;
+     #[cfg(feature = "venus")]
+@@ -157,6 +165,7 @@ unsafe fn run_vm(
+     platform.set_virtio_gpu_unlocked_copy(true);
+     let vm = Vm {
+         input_socket,
++        frame_notify,
+         vcpu,
+         exit,
+         ram,
+@@ -183,6 +192,7 @@ fn reset_primary(vcpu: HvVcpuT) {
+ /// boot loop (`run_vm` keeps the HVF guards and the RAM backing).
+ struct Vm {
+     input_socket: Option<UnixStream>,
++    frame_notify: Option<crate::frame_notify::FrameNotify>,
+     vcpu: HvVcpuT,
+     exit: *mut HvVcpuExit,
+     ram: *mut u8,
+@@ -408,6 +418,7 @@ unsafe fn run_boots(
+ ) -> StopKind {
+     let Vm {
+         input_socket,
++        frame_notify,
+         vcpu,
+         exit,
+         ram,
+@@ -419,7 +430,7 @@ unsafe fn run_boots(
+     let ram_size = config.ram_size;
+     let mut services = ProbeServices::start(config, &platform, vcpu, input_socket);
+     // Off vCPU0; joined on drop, before the guest RAM backing is unmapped.
+-    let ramfb_display = RamfbDisplayThread::start(&platform, ram, ram_size);
++    let ramfb_display = RamfbDisplayThread::start(&platform, ram, ram_size, frame_notify);
+     // Runs a 3D device's control queue off the kicking vCPU; same lifetime.
+     let gpu_queue = GpuQueueThread::start(&platform, ram, ram_size);
+     let _membership = crate::frame_workgroup::join();
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export.rs
+index 87740f38..4f6e0049 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export.rs
+@@ -86,6 +86,7 @@ fn bounded_ms(value: Option<&str>, min_ms: u64) -> Option<Duration> {
+ /// frame, never shrinking it, as the virtio-gpu sink does.
+ struct FramePublisher {
+     target: DisplayFramebuffer,
++    frame_notify: Option<crate::frame_notify::FrameNotify>,
+     published: Option<(RamfbConfig, Vec<u8>)>,
+     scratch: Vec<u8>,
+     failure_logged: bool,
+@@ -99,6 +100,7 @@ impl FramePublisher {
+     fn new(target: DisplayFramebuffer) -> Self {
+         Self {
+             target,
++            frame_notify: None,
+             published: None,
+             scratch: Vec::new(),
+             failure_logged: false,
+@@ -186,6 +188,9 @@ impl FramePublisher {
+             .publish_yielding(hold, width, height, stride, config.fourcc, &self.scratch)
+         {
+             Ok(true) => {
++                // The full-frame write released the even BVFB sequence and
++                // dropped the writer lock. Skipped/held/failed frames never wake.
++                crate::frame_notify::published(&mut self.frame_notify);
+                 if self.published.is_none() {
+                     println!("ramfb display export: first frame {width}x{height} published");
+                 }
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export_tests.rs
+index 8c9a1408..2b275c90 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_export_tests.rs
+@@ -117,6 +117,38 @@ fn publishes_an_xrgb8888_ramfb_frame_with_the_bvfb_header_and_pixels() {
+     cleanup(&path);
+ }
+ 
++#[test]
++fn frame_hint_only_for_completed_ramfb_pixels() {
++    use std::io::{ErrorKind, Read};
++    let path = scratch_path();
++    let (mut publisher, mut device) = with_device(&path);
++    let (sender, mut reader) = crate::frame_notify::test_pair();
++    publisher.frame_notify = Some(sender);
++    let mut buf = [0; 8];
++    let mut ram = ram_with(&frame(1));
++    assert!(!publisher.publish_changed(None, &ram));
++    assert_eq!(reader.read(&mut buf).unwrap_err().kind(), ErrorKind::WouldBlock);
++    assert!(publisher.publish_changed(Some(config()), &ram));
++    assert_eq!(reader.read(&mut buf).unwrap(), 1);
++    assert_eq!(buf[0], 1);
++    let bytes = std::fs::read(&path).unwrap();
++    assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 2);
++    assert_ne!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 0);
++    assert_eq!(&bytes[64..], frame(1));
++    assert!(!publisher.publish_changed(Some(config()), &ram));
++    publisher.note_virtio_scanout(true);
++    assert!(!publisher.publish_changed(Some(config()), &ram_with(&[0; 32])));
++    virtio_frame(&mut device, 0x11);
++    assert!(ram.write_bytes(FB_ADDR, &[0xee]));
++    assert!(!publisher.publish_changed(Some(config()), &ram));
++    assert_eq!(reader.read(&mut buf).unwrap_err().kind(), ErrorKind::WouldBlock);
++    publisher.note_virtio_scanout(false);
++    assert!(publisher.publish_changed(Some(config()), &ram));
++    assert_eq!(reader.read(&mut buf).unwrap(), 1);
++    assert_eq!(read_fb(&path).1, 6);
++    cleanup(&path);
++}
++
+ /// The ramfb publisher and a writer standing in for the virtio-gpu device's,
+ /// sharing one file as `VirtPlatform::display_framebuffer` arranges.
+ fn with_device(path: &Path) -> (FramePublisher, DisplayFramebuffer) {
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_request_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_request_tests.rs
+index a41a5b91..c09333f6 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_request_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_request_tests.rs
+@@ -44,7 +44,7 @@ fn redrawn_exporter(path: &Path, interval: Duration) -> (RamfbDisplayThread, Arc
+     );
+     let target = DisplayFramebuffer::at_path(path);
+     (
+-        RamfbDisplayThread::spawn(target, interval, source, move || ram),
++        RamfbDisplayThread::spawn(target, None, interval, source, move || ram),
+         ticks,
+     )
+ }
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread.rs
+index a9e7b735..f8d5a16b 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread.rs
+@@ -11,6 +11,7 @@
+ //! It exports when the app's display tick asks for a frame, and on its own
+ //! deadline only when nobody asks (ramfb_display_loop.rs).
+ 
++use crate::frame_notify::FrameNotify;
+ use std::sync::{Arc, Mutex, TryLockError};
+ use std::thread::JoinHandle;
+ use std::time::Duration;
+@@ -84,7 +85,12 @@ pub struct RamfbDisplayThread {
+ 
+ impl RamfbDisplayThread {
+     /// `ram`/`len` are the live guest-RAM mapping at `machine::RAM_BASE`.
+-    pub fn start(platform: &Arc<Mutex<VirtPlatform>>, ram: *mut u8, len: usize) -> Self {
++    pub fn start(
++        platform: &Arc<Mutex<VirtPlatform>>,
++        ram: *mut u8,
++        len: usize,
++        frame_notify: Option<FrameNotify>,
++    ) -> Self {
+         let ram = ram as usize;
+         // With a virtio-gpu device, publish through the device's own writer:
+         // one lock and one sequence for both producers of the file.
+@@ -93,18 +99,23 @@ impl RamfbDisplayThread {
+                 .display_framebuffer()
+                 .or_else(DisplayFramebuffer::from_env)
+         });
+-        Self::start_with(platform, target, ramfb_export_interval(), move || {
+-            MappedRam {
++        Self::start_with(
++            platform,
++            target,
++            frame_notify,
++            ramfb_export_interval(),
++            move || MappedRam {
+                 base: machine::RAM_BASE,
+                 ptr: ram as *mut u8,
+                 len,
+-            }
+-        })
++            },
++        )
+     }
+ 
+     fn start_with<M: GuestMemoryMut + 'static>(
+         platform: &Arc<Mutex<VirtPlatform>>,
+         target: Option<DisplayFramebuffer>,
++        frame_notify: Option<FrameNotify>,
+         interval: Duration,
+         memory: impl FnOnce() -> M + Send + 'static,
+     ) -> Self {
+@@ -120,7 +131,7 @@ impl RamfbDisplayThread {
+             last: None,
+             virtio_bound: false,
+         };
+-        let thread = Self::spawn(target, interval, source, memory);
++        let thread = Self::spawn(target, frame_notify, interval, source, memory);
+         if thread.running.is_some() {
+             timing::install(platform, &thread.timing);
+         }
+@@ -129,6 +140,7 @@ impl RamfbDisplayThread {
+ 
+     fn spawn<M: GuestMemoryMut + 'static>(
+         target: DisplayFramebuffer,
++        frame_notify: Option<FrameNotify>,
+         interval: Duration,
+         source: impl ConfigSource,
+         memory: impl FnOnce() -> M + Send + 'static,
+@@ -148,7 +160,8 @@ impl RamfbDisplayThread {
+                 let (ms, path) = (interval.as_millis(), target.path().display());
+                 println!("ramfb display export: thread started interval_ms={ms} path={path}");
+                 let watch = &crate::ramfb_dirty_watch::FB_WATCH;
+-                let publisher = FramePublisher::new(target).with_watch(watch);
++                let mut publisher = FramePublisher::new(target).with_watch(watch);
++                publisher.frame_notify = frame_notify;
+                 export_loop(publisher, source, &memory(), interval, &signal, &counts);
+                 watch.release();
+             });
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread_tests.rs
+index 96371c5d..6ea56bac 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_thread_tests.rs
+@@ -127,7 +127,7 @@ fn exporter_with(
+ ) -> (RamfbDisplayThread, SharedConfig) {
+     let (source, ram) = (SharedConfig(Arc::new(Mutex::new((config, 0)))), ram.clone());
+     let target = DisplayFramebuffer::at_path(path);
+-    let thread = RamfbDisplayThread::spawn(target, interval, source.clone(), || HeldRam(ram));
++    let thread = RamfbDisplayThread::spawn(target, None, interval, source.clone(), || HeldRam(ram));
+     (thread, source)
+ }
+ 
+@@ -242,7 +242,7 @@ fn a_stop_wakes_the_thread_without_waiting_out_its_period() {
+ fn inert_without_a_display_path() {
+     let platform = Arc::new(Mutex::new(VirtPlatform::new(VirtFdtConfig::default())));
+     let ran = Arc::new(AtomicBool::new(false));
+-    let thread = RamfbDisplayThread::start_with(&platform, None, TICK, watched_memory(&ran));
++    let thread = RamfbDisplayThread::start_with(&platform, None, None, TICK, watched_memory(&ran));
+     assert!(thread.running.is_none());
+     std::thread::sleep(TICK * 4);
+     assert!(!ran.load(Ordering::SeqCst));
+@@ -261,7 +261,7 @@ fn a_machine_with_a_virtio_gpu_device_still_exports_ramfb_frames() {
+     let path = scratch_path();
+     let ran = Arc::new(AtomicBool::new(false));
+     let target = Some(DisplayFramebuffer::at_path(&path));
+-    let thread = RamfbDisplayThread::start_with(&gpu, target, TICK, watched_memory(&ran));
++    let thread = RamfbDisplayThread::start_with(&gpu, target, None, TICK, watched_memory(&ran));
+     assert!(thread.running.is_some());
+     wait_for("the writer", || ran.load(Ordering::SeqCst));
+     drop(thread);
+@@ -270,7 +270,7 @@ fn a_machine_with_a_virtio_gpu_device_still_exports_ramfb_frames() {
+     let mut device = DisplayFramebuffer::at_path(&path);
+     let source = SharedConfig(Arc::new(Mutex::new((Some(config()), 0))));
+     let held = ram.clone();
+-    let thread = RamfbDisplayThread::spawn(device.share(), TICK, source, || HeldRam(held));
++    let thread = RamfbDisplayThread::spawn(device.share(), None, TICK, source, || HeldRam(held));
+     wait_for("the ramfb frame", || published(&path) == Some((2, frame(1))));
+     device.publish(4, 2, 16, config().fourcc, &frame(40)).unwrap();
+     assert_eq!(published(&path), Some((4, frame(40))));
+@@ -304,7 +304,7 @@ fn a_platform_poll_never_waits_for_a_lock_holder_and_fails_closed() {
+     let path = scratch_path();
+     let ran = Arc::new(AtomicBool::new(false));
+     let target = Some(DisplayFramebuffer::at_path(&path));
+-    let thread = RamfbDisplayThread::start_with(&platform, target, TICK, watched_memory(&ran));
++    let thread = RamfbDisplayThread::start_with(&platform, target, None, TICK, watched_memory(&ran));
+     assert!(thread.running.is_none(), "ownership unknown: no writer");
+ }
+ 
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_timing_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_timing_tests.rs
+index 0ce2bd0f..a59015ab 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_timing_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/ramfb_display_timing_tests.rs
+@@ -125,7 +125,7 @@ fn the_export_loop_counts_its_ticks_and_published_frames() {
+     let path = scratch_path();
+     let target = DisplayFramebuffer::at_path(&path);
+     let source = Programmed(Some(config()));
+-    let thread = RamfbDisplayThread::spawn(target, TICK, source, || ram_with(&frame(7)));
++    let thread = RamfbDisplayThread::spawn(target, None, TICK, source, || ram_with(&frame(7)));
+     let timing = Arc::clone(&thread.timing);
+     wait_for_ticks(3, || vec![lock(&timing).record()]);
+     drop(thread);
+@@ -151,7 +151,7 @@ fn a_running_exporter_leaves_its_record_with_the_platform_and_an_inert_one_none(
+     let plain = Arc::new(Mutex::new(VirtPlatform::new(VirtFdtConfig::default())));
+     let records = || plain.lock().unwrap().teardown_host_records();
+     assert!(records().is_empty());
+-    let thread = RamfbDisplayThread::start_with(&plain, target(), TICK, memory());
++    let thread = RamfbDisplayThread::start_with(&plain, target(), None, TICK, memory());
+     wait_for_ticks(2, records);
+     drop(thread);
+     let joined = records();
+@@ -170,7 +170,7 @@ fn a_running_exporter_leaves_its_record_with_the_platform_and_an_inert_one_none(
+ 
+     let gpu = Arc::new(Mutex::new(gpu_platform()));
+     let gpu_records = || gpu.lock().unwrap().teardown_host_records();
+-    let thread = RamfbDisplayThread::start_with(&gpu, target(), TICK, memory());
++    let thread = RamfbDisplayThread::start_with(&gpu, target(), None, TICK, memory());
+     wait_for_ticks(2, gpu_records);
+     drop(thread);
+     assert_eq!(gpu_records().len(), 1, "a virtio-gpu machine exports ramfb too");
+@@ -178,6 +178,7 @@ fn a_running_exporter_leaves_its_record_with_the_platform_and_an_inert_one_none(
+     drop(RamfbDisplayThread::start_with(
+         &headless,
+         None,
++        None,
+         TICK,
+         memory(),
+     ));
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
+index 226462d8..a303bea9 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
+@@ -80,6 +80,7 @@ probe_modules!(
+     "hvf_gic_boot_probe/ramfb_dump.rs" => ramfb_dump,
+     "hvf_gic_boot_probe/ramfb_sample_loop.rs" => ramfb_sample_loop,
+     "hvf_gic_boot_probe/live_display_export.rs" => live_display_export,
++    "hvf_gic_boot_probe/frame_notify.rs" => frame_notify,
+     "hvf_gic_boot_probe/live_input.rs" => live_input,
+     "hvf_gic_boot_probe/vblank_wake.rs" => vblank_wake,
+     "hvf_gic_boot_probe/kd_serial_bridge.rs" => kd_serial_bridge,

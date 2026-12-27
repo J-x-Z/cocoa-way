@@ -1,0 +1,62 @@
+{
+  "graphics": {
+    "abi": 1,
+    "arch": "arm64",
+    "default": "9b1ec0e",
+    "manifests": {
+      "8bd3d59": "204ec6b9df1abb3ae3bd6a20c9055ed68bc2a2f4f2b2dbd6b5c550084c30ca1b",
+      "0ab8dfe": "3425d401ca36ca951603ba5f11192eb24d5a8e4b1fdddcf626b689cdd0681ecc",
+      "9b1ec0e": "f705e5b20bacbfb9f0949f934fc925144fedf2615417afcb3a06239d55ca487e"
+    }
+  },
+  "systems": {
+    "abi": 1,
+    "arch": "aarch64",
+    "default": "a374320",
+    "rev": "a37432087f4d2dc1d61b6f774ffd7764b61a078f",
+    "manifests": {
+      "a374320": "03ea219a595d7320599267ba3da06567d5f9aa4aba06dc82870ba15f6af38d64",
+      "c761965": "de226b51984c9bb20588ec7ad07758e742a6909ded0baac0ac18d3416ea09b3c"
+    }
+  },
+  "surface": {
+    "abi": 1,
+    "platform": "macos-arm64",
+    "default": "63296d6",
+    "wayland-motion": "37895bd",
+    "motion-comparisons": ["68ab244"],
+    "manifests": {
+      "63296d6": "f7e04180e719b0756497008f3a031d49615e1c8003f456e26d7565c8d119c748",
+      "e1c54d6": "12150258dd8ca09735fbd8db30a18e2ed8ae11f288e1be49718122e9190de85d",
+      "37895bd": "2008859c0030738c1867932c97775fc79eb143a5ec69e8ad540df33760cc5163",
+      "68ab244": "847a09a1ebcec527c28cc9e42515f48212045757493108ece31b53a104f56f72"
+    }
+  },
+  "host-bundles": {
+    "38887b5": {
+      "manifest": "be00cad5045d3db712b1d9e7943d02f8d0a861e9d2bf130e7a7a8207cc1b248e",
+      "graphics": "5dfc7c5259c257a00b9b0f87f7ddda703568f988eeff77fe070d59c33df19d85",
+      "systems": "afa1aaa94bb14897002ddca7746fa0bb32d6080babca6d707fc9d8a3c8a37b74",
+      "surface": "73a3e67daab19f25c2dcc7f3df4fc0999c2e032dd29e3e5911cf869f429c36c0",
+      "composite": "a3a1f6780eec6140e0255ea4b183d9e32dd8cc1ab9d61b0efb8f26d1df529c01"
+    },
+    "83fd9e4": {
+      "candidate": "0.4.1 consolidation D9",
+      "version": "0.4.0-dev",
+      "rev": "83fd9e4484ed20dc1050f667dc2f9a919e13afba",
+      "manifest": "58dfb22843c0ef387642dfc0239c9864b039dfc460c2b11b0f691bfc18f8b83e",
+      "graphics": "e0ebf34dfa60d8e2aadcf4a3b78925df3edae50b4c7f8f78603f536ff4b76a13",
+      "systems": "7d74a2bfae017724f726cae7a2ea5a24d9b4a5c51c7bbc534561d2e04434540e",
+      "surface": "3dde7251db2b8b9160c61f0d7499be774ace579c3991760b987e4080155355be",
+      "composite": "aa0f2c2125551f1e944b6a1549bb3890dcd1abf1b4199a26673f25fa614e7b3b"
+    }
+  },
+  "queue": {
+    "abi": 1,
+    "rev": "3a28f79b3446aa5bd124f33ed4f8d9dc78b4ab09",
+    "files": {
+      "include/asys_queue.h": "644cd4ce970bca215ee588d161a1be430b1d47d42a1964223a07e55e1c1103cb",
+      "lib/libaether_queue.a": "dde6eceb8e7dbad7be3ad924cdfe9854e22c56077bc0c96953d8543ee009213c"
+    }
+  }
+}

@@ -146,6 +146,14 @@ class AuditTests(unittest.TestCase):
 
 
 class SourceAndProvenanceTests(unittest.TestCase):
+    def test_graphics_core_does_not_pull_in_platform_libraries(self):
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+        core = next(p for p in lock["package"] if p["name"] == "cocoa-way-core")
+        checks.check_lock(lock)
+        core["dependencies"] = ["smithay"]
+        with self.assertRaisesRegex(ValueError, "platform-free core"):
+            checks.check_lock(lock)
+
     def test_local_backend_lock_is_explicit_and_version_changes_need_review(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         checks.check_lock(lock)

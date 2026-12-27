@@ -17,7 +17,8 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-EXECUTABLES = ("cocoa-way", "cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp")
+VM_HELPER = "cocoa-way-vm"
+EXECUTABLES = ("cocoa-way", "cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp", VM_HELPER)
 
 
 def require(condition, message):
@@ -92,6 +93,7 @@ def check_bundle(app, version, arch):
         inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
     binaries = [app / "Contents/MacOS" / name for name in EXECUTABLES]
+    vm_helper = app / "Contents/MacOS" / VM_HELPER
     framework_dir = app / "Contents/Frameworks"
     require(framework_dir.is_dir() and not framework_dir.is_symlink(), "Missing/invalid Frameworks directory")
     for path in framework_dir.rglob("*"):
@@ -104,12 +106,19 @@ def check_bundle(app, version, arch):
         commands = run("otool", "-l", str(binary))
         minimums = minimum_versions(commands)
         require(minimums, f"No macOS deployment target in {binary}")
-        require(all(version_tuple(value) <= declared_minimum for value in minimums),
+        # Only the optional VM process requires macOS 13. The parent checks
+        # availability before launching it, including in Homebrew installs.
+        allowed = version_tuple("13.0") if binary == vm_helper else declared_minimum
+        require(all(version_tuple(value) <= allowed for value in minimums),
                 f"Bundle understates minimum macOS for {binary}")
         for entry in rpaths(commands):
             path = expand_path(entry, binary, binaries[0])
             require(path.resolve().is_relative_to(app), f"External LC_RPATH in {binary}: {entry}")
         run("codesign", "--verify", "--strict", str(binary))
+        raw = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", str(binary)],
+                                      stderr=subprocess.DEVNULL)
+        expected = {"com.apple.security.virtualization": True} if binary == vm_helper else {}
+        require((plistlib.loads(raw) if raw else {}) == expected, f"Unexpected entitlements: {binary}")
     visited = set()
     for executable in binaries:
         require(os.access(executable, os.X_OK), f"Non-executable helper: {executable}")
@@ -150,7 +159,10 @@ def create_bundle(app, version):
     binaries.mkdir(parents=True)
     resources.mkdir()
     for name in EXECUTABLES:
-        shutil.copy2(ROOT / "target/release" / name, binaries / name)
+        if name == VM_HELPER:
+            run("bash", "scripts/build-vm-helper.sh", str(binaries / name))
+        else:
+            shutil.copy2(ROOT / "target/release" / name, binaries / name)
     shutil.copy2(ROOT / "assets/AppIcon.icns", resources / "AppIcon.icns")
     credits = resources / "AetherGlass"
     credits.mkdir()

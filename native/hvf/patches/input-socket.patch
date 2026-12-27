@@ -1,0 +1,965 @@
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake.rs
+index e0b7ba4..9e84cb4 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake.rs
+@@ -12,7 +12,7 @@ use crate::live_input::POLL_INTERVAL;
+ use bridgevm_hvf::fwcfg::GuestMemoryMut;
+ use bridgevm_hvf::platform_virt::VirtPlatform;
+ 
+-use crate::live_input::InputControlFile;
++use crate::live_input::{InputControlFile, LiveInputController};
+ use crate::probe_env::XHCI_POINTER_REPORT_INTERVAL;
+ use crate::xhci_hid_input::SetupInputHostWake;
+ use crate::{hv_vcpus_exit, watchdog_generation_matches, HvVcpuT, EXIT_CANCELED};
+@@ -41,15 +41,19 @@ impl InputControlWake {
+         }
+     }
+ 
+-    pub fn ensure_started(&mut self, vcpu: HvVcpuT) {
++    pub fn ensure_started(&mut self, vcpu: HvVcpuT, input: &mut LiveInputController) {
+         if self.followup.is_some() {
+             return;
+         }
+-        if let Some(file) = InputControlFile::from_env() {
++        self.start_followups(move || exit_vcpu(vcpu));
++        if input.uses_socket() {
++            if let Some(timer) = &self.followup {
++                input.watch_socket(Arc::clone(timer));
++            }
++        } else if let Some(file) = InputControlFile::from_env() {
+             let fired = Arc::clone(&self.fired);
+             std::thread::spawn(move || vnode::watch(file, vcpu, fired));
+         }
+-        self.start_followups(move || exit_vcpu(vcpu));
+     }
+ 
+     fn start_followups(&mut self, exit: impl Fn() + Send + 'static) {
+@@ -70,7 +74,14 @@ impl InputControlWake {
+         std::thread::spawn(move || {
+             followup_timer::run_on_time();
+             loop {
+-                timer.wait();
++                if timer.wait() {
++                    // Socket readiness follows the vnode wake path, including a paused vCPU.
++                    crate::pause_gate::GATE.notify_input();
++                    if !fired.swap(true, Ordering::SeqCst) {
++                        exit();
++                    }
++                    continue;
++                }
+                 // Ask even if another wake is already flagged: this may be the
+                 // last one, and a surplus exit costs nothing.
+                 fired.store(true, Ordering::SeqCst);
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake/followup_timer.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake/followup_timer.rs
+index 05fd567..2371758 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake/followup_timer.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/input_control_wake/followup_timer.rs
+@@ -7,7 +7,7 @@
+ //! repeat a key whose release was waiting. NOTE_CRITICAL opts this one out.
+ 
+ use std::io::{Error, ErrorKind, Result};
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+ use std::ptr::{null, null_mut};
+ use std::sync::Mutex;
+ use std::time::{Duration, Instant};
+@@ -60,18 +60,40 @@ impl FollowupTimer {
+         }
+     }
+ 
+-    /// Returns once the deadline has passed, and clears it.
+-    pub(crate) fn wait(&self) {
++    /// One wake per drain, not one per byte or an endless stream on EOF.
++    pub(crate) fn watch_input(&self, socket: BorrowedFd<'_>) -> bool {
++        let change = libc::kevent {
++            ident: socket.as_raw_fd() as usize,
++            filter: libc::EVFILT_READ,
++            flags: libc::EV_ADD | libc::EV_ONESHOT,
++            fflags: 0,
++            data: 0,
++            udata: null_mut(),
++        };
++        // SAFETY: both descriptors and the change are live; no events are requested.
++        unsafe { libc::kevent(self.queue.as_raw_fd(), &change, 1, null_mut(), 0, null()) == 0 }
++    }
++
++    /// True for socket readiness. Only the timer itself consumes the deadline.
++    pub(crate) fn wait(&self) -> bool {
+         let mut event = std::mem::MaybeUninit::uninit();
+-        // SAFETY: `event` has room for the one event asked for; it is not read.
+-        while unsafe {
+-            libc::kevent(self.queue.as_raw_fd(), null(), 0, event.as_mut_ptr(), 1, null())
+-        } < 0
+-        {
+-            let error = Error::last_os_error();
+-            assert_eq!(error.kind(), ErrorKind::Interrupted, "follow-up timer: {error}");
++        loop {
++            // SAFETY: the kernel initializes one event only on a return of one.
++            let n = unsafe {
++                libc::kevent(self.queue.as_raw_fd(), null(), 0, event.as_mut_ptr(), 1, null())
++            };
++            if n == 1 {
++                if unsafe { event.assume_init() }.filter == libc::EVFILT_READ {
++                    return true;
++                }
++                *self.due.lock().expect("follow-up deadline") = None;
++                return false;
++            }
++            if n < 0 {
++                let error = Error::last_os_error();
++                assert_eq!(error.kind(), ErrorKind::Interrupted, "follow-up timer: {error}");
++            }
+         }
+-        *self.due.lock().expect("follow-up deadline") = None;
+     }
+ }
+ 
+@@ -103,7 +125,7 @@ pub(crate) fn run_on_time() {
+ #[cfg(test)]
+ impl FollowupTimer {
+     /// The wake asked for, as if it had just come.
+-    pub(super) fn take_due(&self) -> Option<Instant> {
++    pub(crate) fn take_due(&self) -> Option<Instant> {
+         self.due.lock().unwrap().take()
+     }
+ }
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
+index 441e3e3..8b13b56 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input.rs
+@@ -18,6 +18,9 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
+ mod backpressure_tests;
+ #[path = "live_input/control_reader.rs"]
+ mod control_reader;
++#[path = "live_input/input_socket.rs"]
++mod input_socket;
++pub(crate) use input_socket::inherited_socket;
+ #[path = "live_input/tick_adapter.rs"]
+ mod tick_adapter;
+ #[path = "live_input/device_apply.rs"]
+@@ -142,12 +145,18 @@ impl LiveInputCommand {
+             .any(|verb| line.starts_with(verb))
+     }
+ 
++    fn parse_input(line: &str) -> Option<Self> {
++        match line.split_once(' ')? {
++            ("KEY", value) => Some(Self::Key(value.to_owned())),
++            ("POINTER", value) => Some(Self::Pointer(value.to_owned())),
++            _ => None,
++        }
++    }
++
+     /// `None` for a line that is not a command, after saying so.
+     fn parse(line: &str) -> Option<Self> {
+-        Some(if let Some(value) = line.strip_prefix("KEY ") {
+-            Self::Key(value.to_string())
+-        } else if let Some(value) = line.strip_prefix("POINTER ") {
+-            Self::Pointer(value.to_string())
++        Some(if let Some(input) = Self::parse_input(line) {
++            input
+         } else if let Some(value) = line.strip_prefix("RESIZE ") {
+             let Some((width, height, scale)) = parse_resize(value) else {
+                 eprintln!("live input rejected: kind=resize parse_error");
+@@ -211,6 +220,7 @@ fn parse_resize(value: &str) -> Option<(u32, u32, Option<u32>)> {
+ 
+ pub struct LiveInputController {
+     source: Option<InputControlFile>,
++    socket: Option<input_socket::InputSocket>,
+     offset: u64,
+     lines: line_frames::InputLines,
+     pending: VecDeque<LiveInputCommand>,
+@@ -239,6 +249,7 @@ impl LiveInputController {
+         Self {
+             offset: restart_resume::initial_offset(source.as_mut()),
+             source,
++            socket: None,
+             lines: Default::default(),
+             host_scanned_to: 0,
+             order: Default::default(),
+@@ -265,12 +276,13 @@ impl LiveInputController {
+         // A writer can still own the flock when its write wakes us. The
+         // unlock won't generate another vnode event.
+         let busy = self.source.as_ref().is_some_and(|file| file.writer_busy);
+-        (busy || !self.pending.is_empty() || reports != 0)
++        (busy || self.socket_retry() || !self.pending.is_empty() || reports != 0)
+             .then_some((self.offset, self.pending.len(), reports))
+     }
+ 
+     pub fn poll_due(&self, now: Instant) -> bool {
+-        self.source.is_some() && now >= self.next_poll
++        let socket_work = self.uses_socket() && (self.socket_retry() || !self.pending.is_empty());
++        (self.source.is_some() || socket_work) && now >= self.next_poll
+     }
+ 
+     /// Read and queue host input without a platform or guest-memory borrow.
+@@ -286,6 +298,10 @@ impl LiveInputController {
+ 
+     /// With a full queue this still reads ahead for lines that are not input.
+     fn read_new_commands(&mut self) {
++        if self.uses_socket() {
++            self.read_socket();
++            return;
++        }
+         let Some(mut source) = self.source.take() else {
+             return;
+         };
+@@ -304,15 +320,17 @@ impl LiveInputController {
+         if line.is_empty() || line.len() > MAX_COMMAND_BYTES {
+             return;
+         }
+-        let Some(command) = LiveInputCommand::parse(line) else {
+-            return;
++        if let Some(command) = LiveInputCommand::parse(line) {
++            self.push_command(command);
++        }
++    }
++
++    fn push_command(&mut self, command: LiveInputCommand) {
++        // A compound socket line can carry a button after an initial move.
++        let is_move = |cmd: &LiveInputCommand| {
++            cmd.is_pointer_move() && (!self.uses_socket() || cmd.is_plain_move())
+         };
+-        if command.is_pointer_move()
+-            && self
+-                .pending
+-                .back()
+-                .is_some_and(LiveInputCommand::is_pointer_move)
+-        {
++        if is_move(&command) && self.pending.back().is_some_and(is_move) {
+             self.pending.pop_back();
+             self.pending.push_back(command);
+             return;
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/device_apply.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/device_apply.rs
+index 148e456..cb699f7 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/device_apply.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/device_apply.rs
+@@ -65,6 +65,7 @@ impl LiveInputController {
+             platform.press_wake_button();
+             self.power_button_from = Some(now + std::time::Duration::from_secs(5));
+         }
++        let quiet = self.uses_socket();
+         self.pending.retain(|command| {
+             pressed |= match command {
+                 LiveInputCommand::Key(value) => !value.trim_start().starts_with("up:"),
+@@ -74,7 +75,9 @@ impl LiveInputController {
+                 _ => return true,
+             };
+             // Keep the queue receipt for the app, but distinguish it from delivery to the device.
+-            if command.is_pointer_move() {
++            if quiet {
++                return false;
++            } else if command.is_pointer_move() {
+                 note_accepted(command, &mut self.accepted_pointer_moves);
+             } else {
+                 println!("live input accepted: command={command:?} asleep");
+@@ -83,7 +86,9 @@ impl LiveInputController {
+         });
+         if pressed {
+             platform.press_wake_button();
+-            println!("BVSLEEP wake pressed");
++            if !quiet {
++                println!("BVSLEEP wake pressed");
++            }
+         }
+     }
+ 
+@@ -109,9 +114,10 @@ impl LiveInputController {
+             return;
+         }
+         platform.set_host_now(now);
+-        match queue_input(command, platform, mem) {
++        let quiet = self.uses_socket();
++        match queue_input(command, platform, mem, quiet) {
+             Ok(accepted) => {
+-                if accepted {
++                if accepted && !quiet {
+                     note_accepted(command, &mut self.accepted_pointer_moves);
+                 }
+                 self.pending.pop_front();
+@@ -123,7 +129,9 @@ impl LiveInputController {
+                 self.pass_busy_endpoint(platform, mem);
+             }
+             Err(false) => {
+-                eprintln!("live input rejected: command={command:?} queue_error=invalid");
++                if !quiet {
++                    eprintln!("live input rejected: command={command:?} queue_error=invalid");
++                }
+                 self.pending.pop_front();
+             }
+         }
+@@ -202,9 +210,10 @@ impl LiveInputController {
+         if !(unread || command.is_plain_move()) {
+             return;
+         }
+-        match queue_input(command, platform, mem) {
+-            Ok(true) => note_accepted(command, &mut self.accepted_pointer_moves),
+-            Ok(false) => {}
++        let quiet = self.uses_socket();
++        match queue_input(command, platform, mem, quiet) {
++            Ok(true) if !quiet => note_accepted(command, &mut self.accepted_pointer_moves),
++            Ok(_) => {}
+             Err(_) => return, // busy, or judged once it is in front
+         }
+         self.pending.remove(index);
+@@ -350,6 +359,7 @@ fn queue_input(
+     command: &LiveInputCommand,
+     platform: &mut VirtPlatform,
+     mem: &mut dyn GuestMemoryMut,
++    quiet: bool,
+ ) -> Result<bool, bool> {
+     match command {
+         LiveInputCommand::Key(value) => match key_actions::parse_command(value) {
+@@ -363,7 +373,9 @@ fn queue_input(
+                 .map(|()| true)
+                 .map_err(|error| matches!(error, XhciSetupInputQueueError::Busy)),
+             Err(error) => {
+-                eprintln!("live input rejected: kind=key parse_error={}", error);
++                if !quiet {
++                    eprintln!("live input rejected: kind=key parse_error={}", error);
++                }
+                 Ok(false)
+             }
+         },
+@@ -374,7 +386,9 @@ fn queue_input(
+                     .map_err(|error| matches!(error, XhciPointerInputQueueError::Busy))
+             }
+             Err(error) => {
+-                eprintln!("live input rejected: kind=pointer parse_error={error}");
++                if !quiet {
++                    eprintln!("live input rejected: kind=pointer parse_error={error}");
++                }
+                 Ok(false)
+             }
+         },
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs
+new file mode 100644
+index 0000000..e0fbd48
+--- /dev/null
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket.rs
+@@ -0,0 +1,189 @@
++//! The direct parent passes one end of its anonymous socketpair at exec.
++//! Only vCPU0 reads it, before taking the platform lock. No reply or file.
++
++use super::{LiveInputCommand, LiveInputController, MAX_PENDING_COMMANDS};
++use crate::probe_runtime::FollowupTimer;
++use std::ffi::OsStr;
++use std::io::{BufRead, BufReader, ErrorKind};
++use std::os::fd::{AsFd, FromRawFd, RawFd};
++use std::os::unix::net::UnixStream;
++use std::sync::Arc;
++
++#[cfg(test)]
++#[path = "input_socket_tests.rs"]
++mod tests;
++
++pub(crate) fn inherited_socket() -> Result<Option<UnixStream>, &'static str> {
++    let Some(value) = std::env::var_os("CW_INPUT_FD") else {
++        return Ok(None);
++    };
++    let fd = parse_fd(&value, std::env::var_os("BRIDGEVM_INPUT_CONTROL").is_some())?;
++    // xhci/setup_input_report.rs traces raw keyboard reports below this layer.
++    if crate::env_flag("BRIDGEVM_TRACE_XHCI_BRINGUP") {
++        return Err("disable BRIDGEVM_TRACE_XHCI_BRINGUP for private input");
++    }
++    if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0
++        || !parent_pair(fd, unsafe { libc::getppid() })
++    {
++        return Err("expected the direct parent's anonymous AF_UNIX stream pair");
++    }
++    // SAFETY: called once at process entry. The launcher transfers sole
++    // ownership of this validated, inheritable, non-stdio descriptor at exec.
++    let stream = unsafe { UnixStream::from_raw_fd(fd) };
++    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
++        || stream.set_nonblocking(true).is_err()
++    {
++        return Err("could not set close-on-exec and nonblocking mode");
++    }
++    Ok(Some(stream))
++}
++
++fn parse_fd(value: &OsStr, file_set: bool) -> Result<RawFd, &'static str> {
++    if file_set {
++        return Err("unset BRIDGEVM_INPUT_CONTROL when using a socket");
++    }
++    value
++        .to_str()
++        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
++        .and_then(|s| s.parse().ok())
++        .filter(|&fd| fd > libc::STDERR_FILENO)
++        .ok_or("expected an inherited descriptor >= 3")
++}
++
++fn option(fd: RawFd, level: i32, name: i32) -> Option<i32> {
++    let mut value = 0i32;
++    let mut len = size_of_val(&value) as libc::socklen_t;
++    // SAFETY: both options queried below return one integer.
++    let status = unsafe {
++        libc::getsockopt(
++            fd,
++            level,
++            name,
++            std::ptr::addr_of_mut!(value).cast(),
++            &mut len,
++        )
++    };
++    (status == 0 && len as usize == size_of_val(&value)).then_some(value)
++}
++
++fn unnamed(addr: &libc::sockaddr_un) -> bool {
++    // Darwin returns a padded sockaddr for an unnamed end, not just the family.
++    i32::from(addr.sun_family) == libc::AF_UNIX && addr.sun_path.iter().all(|&b| b == 0)
++}
++
++fn parent_pair(fd: RawFd, parent: libc::pid_t) -> bool {
++    if option(fd, libc::SOL_SOCKET, libc::SO_TYPE) != Some(libc::SOCK_STREAM) {
++        return false;
++    }
++    for query in [libc::getsockname, libc::getpeername] {
++        // SAFETY: sockaddr_un contains only integers. Both calls receive its
++        // capacity and a writable length, even for a different socket family.
++        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
++        let mut len = size_of_val(&addr) as libc::socklen_t;
++        if unsafe { query(fd, std::ptr::addr_of_mut!(addr).cast(), &mut len) } != 0
++            || !unnamed(&addr)
++        {
++            return false;
++        }
++    }
++    parent > 1 && option(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID) == Some(parent)
++}
++
++const READ_BUDGET: usize = 4096;
++
++pub(super) struct InputSocket {
++    reader: Option<BufReader<UnixStream>>,
++    timer: Option<Arc<FollowupTimer>>,
++    retry: bool,
++}
++
++impl InputSocket {
++    fn arm(&mut self) {
++        // Registering after WouldBlock also covers a write in between.
++        self.retry = self.reader.as_ref().is_some_and(|reader| {
++            self.timer
++                .as_ref()
++                .is_none_or(|timer| !timer.watch_input(reader.get_ref().as_fd()))
++        });
++    }
++}
++
++impl LiveInputController {
++    pub(crate) fn from_socket(stream: UnixStream) -> Self {
++        let mut input = Self::new(None);
++        input.socket = Some(InputSocket {
++            reader: Some(BufReader::with_capacity(READ_BUDGET, stream)),
++            timer: None,
++            retry: true,
++        });
++        input
++    }
++
++    pub(crate) fn uses_socket(&self) -> bool {
++        self.socket.is_some()
++    }
++
++    pub(crate) fn watch_socket(&mut self, timer: Arc<FollowupTimer>) {
++        if let Some(socket) = &mut self.socket {
++            socket.timer = Some(timer);
++            socket.arm();
++        }
++    }
++
++    pub(super) fn socket_retry(&self) -> bool {
++        self.socket.as_ref().is_some_and(|s| s.retry)
++    }
++
++    pub(super) fn read_socket(&mut self) {
++        let mut left = READ_BUDGET;
++        // Bound the number of fragments too, even for empty or rejected lines.
++        for _ in 0..2 * MAX_PENDING_COMMANDS {
++            let Some(socket) = self.socket.as_mut() else {
++                return;
++            };
++            let Some(reader) = &mut socket.reader else {
++                return;
++            };
++            // A full queue leaves the next frame in BufReader or in the kernel.
++            // No second command queue and no read-ahead for control verbs.
++            socket.retry = true;
++            if left == 0 || self.pending.len() >= MAX_PENDING_COMMANDS {
++                return;
++            }
++            let bytes = match reader.fill_buf() {
++                Ok(bytes) if !bytes.is_empty() => bytes,
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(e) if e.kind() == ErrorKind::WouldBlock => {
++                    socket.arm();
++                    return;
++                }
++                _ => {
++                    // Keep socket mode (including quiet delivery) until the
++                    // last complete command drains. Never replay an EOF tail.
++                    socket.reader = None;
++                    socket.retry = false;
++                    self.lines.clear();
++                    return;
++                }
++            };
++            let bytes = &bytes[..left.min(bytes.len())];
++            let n = bytes
++                .iter()
++                .position(|&b| b == b'\n')
++                .map_or(bytes.len(), |i| i + 1);
++            // At most one LF, so no staging queue for extra lines.
++            let mut command = None;
++            self.lines.feed(&bytes[..n], true, |frame| {
++                if let Ok(line) = std::str::from_utf8(frame) {
++                    command = LiveInputCommand::parse_input(line.trim());
++                }
++            });
++            reader.consume(n);
++            self.offset = self.offset.saturating_add(n as u64);
++            left -= n;
++            if let Some(command) = command {
++                self.push_command(command);
++            }
++        }
++    }
++}
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket_tests.rs
+new file mode 100644
+index 0000000..4acaf52
+--- /dev/null
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/input_socket_tests.rs
+@@ -0,0 +1,249 @@
++use super::*;
++use crate::live_input::{LiveInputCommand, MAX_COMMAND_BYTES, POLL_INTERVAL};
++use crate::xhci_hid_input::test_support::*;
++use std::io::Write;
++use std::os::fd::AsRawFd;
++use std::os::unix::net::UnixDatagram;
++use std::os::unix::process::CommandExt;
++use std::time::{Duration, Instant};
++
++fn pair() -> (UnixStream, LiveInputController) {
++    let (writer, reader) = UnixStream::pair().unwrap();
++    reader.set_nonblocking(true).unwrap();
++    (writer, LiveInputController::from_socket(reader))
++}
++
++#[test]
++fn rejects_mixed_sources_bad_fds_non_streams_and_other_parents() {
++    assert!(parse_fd(OsStr::new("3"), true).is_err());
++    for value in [
++        "",
++        "0",
++        "1",
++        "2",
++        "-1",
++        "+4",
++        " 4",
++        "4 ",
++        "2147483648",
++        "abc",
++    ] {
++        assert!(parse_fd(OsStr::new(value), false).is_err());
++    }
++    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
++    addr.sun_family = libc::AF_INET as _;
++    assert!(!unnamed(&addr));
++    addr.sun_family = libc::AF_UNIX as _;
++    addr.sun_path[0] = b'/' as _;
++    assert!(!unnamed(&addr));
++    let parent = unsafe { libc::getppid() };
++    assert!(!parent_pair(i32::MAX, parent));
++    let (a, _b) = UnixDatagram::pair().unwrap();
++    let (s, _t) = UnixStream::pair().unwrap();
++    let file = std::fs::File::open("/dev/null").unwrap();
++    assert!(!parent_pair(file.as_raw_fd(), parent));
++    assert!(!parent_pair(a.as_raw_fd(), parent));
++    // The stream's peer is this process, not its parent.
++    assert!(!parent_pair(s.as_raw_fd(), parent));
++    assert!(parent_pair(s.as_raw_fd(), std::process::id() as i32));
++}
++
++#[test]
++fn parent_passes_a_private_stream_to_the_hid_path() {
++    const FIXTURE: &str = "CW_SOCKET_TEST_CHILD";
++    if std::env::var_os(FIXTURE).is_none() {
++        let (mut writer, reader) = UnixStream::pair().unwrap();
++        writer
++            .write_all(
++                b"KEY down:left\nKEY up:left\nPOINTER press:5x6\nKEY invalid\nPOINTER invalid\n",
++            )
++            .unwrap();
++        let fd = reader.as_raw_fd();
++        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
++        child
++            .args([
++                "--exact",
++                "live_input::input_socket::tests::parent_passes_a_private_stream_to_the_hid_path",
++                "--nocapture",
++            ])
++            .env_clear()
++            .env(FIXTURE, "1")
++            .env("CW_INPUT_FD", fd.to_string());
++        // Clear CLOEXEC in this child alone, like pass_fds.
++        unsafe {
++            child.pre_exec(move || {
++                if libc::fcntl(fd, libc::F_SETFD, 0) == 0 {
++                    Ok(())
++                } else {
++                    Err(std::io::Error::last_os_error())
++                }
++            });
++        }
++        let output = child.output().unwrap();
++        assert!(output.status.success());
++        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
++        for log in [&output.stdout, &output.stderr] {
++            assert!(!String::from_utf8_lossy(log).contains("live input"));
++        }
++        let traced = child
++            .env("BRIDGEVM_TRACE_XHCI_BRINGUP", "1")
++            .output()
++            .unwrap();
++        assert!(
++            traced.status.success() && String::from_utf8_lossy(&traced.stdout).contains("1 passed")
++        );
++        return;
++    }
++    if crate::env_flag("BRIDGEVM_TRACE_XHCI_BRINGUP") {
++        assert!(inherited_socket().is_err());
++        return;
++    }
++    let reader = inherited_socket().unwrap().unwrap();
++    let fd = reader.as_raw_fd();
++    assert_ne!(
++        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
++        0
++    );
++    assert_ne!(
++        unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK,
++        0
++    );
++    let mut input = LiveInputController::from_socket(reader);
++    let (mut platform, mut mem) = new_platform_and_ram();
++    program_xhci_bar0(&mut platform, &mut mem);
++    configure_dci3_and_dci5_interrupt_in_over_bar0(&mut platform, &mut mem);
++    write_dci3_normal_trb(&mut mem, DCI3_RING, DCI3_KEY_BUFFER);
++    write_dci3_normal_trb(&mut mem, DCI3_RING + TRB_SIZE, DCI3_RELEASE_BUFFER);
++    write_dci5_normal_trb(&mut mem, DCI5_RING, DCI5_POINTER_BUFFER);
++    for _ in 0..5 {
++        input.tick(&mut platform, &mut mem, Instant::now(), true);
++    }
++    assert!(input.pending.is_empty());
++    assert_eq!(
++        platform.xhci_setup_input_report_stats().emitted_key_reports,
++        1
++    );
++    assert_eq!(
++        platform
++            .xhci_setup_input_report_stats()
++            .emitted_release_reports,
++        1
++    );
++    assert_eq!(
++        platform
++            .xhci_pointer_input_report_stats()
++            .emitted_button_reports,
++        1
++    );
++}
++
++#[test]
++fn socket_wake_rearms_after_partial_read_and_stops_on_eof() {
++    let (mut writer, mut input) = pair();
++    let timer = Arc::new(FollowupTimer::new().unwrap());
++    input.watch_socket(Arc::clone(&timer));
++    let now = Instant::now();
++    input.next_poll = now + Duration::from_secs(60);
++    let deadline = now + Duration::from_secs(2);
++    timer.wake_by(deadline); // also bounds the wait on a broken registration
++    for fragment in [
++        b"KEY dow".as_slice(),
++        b"n:left\r\nKEY up:",
++        b"left\nKEY incomplete",
++    ] {
++        writer.write_all(fragment).unwrap();
++        assert!(timer.wait());
++        assert!(!input.poll_due(now));
++        assert!(input.prepare_tick(now, true));
++        assert!(!input.socket_retry());
++    }
++    drop(writer);
++    assert!(timer.wait());
++    assert_eq!(
++        timer.take_due(),
++        Some(deadline),
++        "readiness consumed a device deadline"
++    );
++    input.prepare_tick(now, true);
++    assert!(input.lines.is_empty() && input.uses_socket());
++    assert_eq!(input.pending.len(), 2);
++    assert!(matches!(&input.pending[0], LiveInputCommand::Key(v) if v == "down:left"));
++    assert!(matches!(&input.pending[1], LiveInputCommand::Key(v) if v == "up:left"));
++    let (platform, _) = new_platform_and_ram();
++    assert!(input.followup(&platform).is_some());
++    assert!(input.poll_due(now + POLL_INTERVAL));
++    input.pending.clear();
++    assert!(input.followup(&platform).is_none());
++    assert!(!input.poll_due(now + POLL_INTERVAL));
++    timer.wake_by(Instant::now() + Duration::from_millis(2));
++    assert!(!timer.wait(), "EOF must not rearm");
++}
++
++#[test]
++fn full_queue_keeps_the_unread_tail_and_drains_after_close() {
++    let (mut writer, mut input) = pair();
++    let now = Instant::now();
++    let count = MAX_PENDING_COMMANDS + 3;
++    for i in 0..count {
++        writeln!(writer, "KEY text:{i}").unwrap();
++    }
++    drop(writer);
++    input.prepare_tick(now, true);
++    assert_eq!(input.pending.len(), MAX_PENDING_COMMANDS);
++    let offset = input.offset;
++    input.prepare_tick(now, true);
++    assert_eq!(input.offset, offset);
++    for i in 0..count {
++        assert!(
++            matches!(input.pending.pop_front(), Some(LiveInputCommand::Key(v)) if v == format!("text:{i}"))
++        );
++        if input.socket_retry() {
++            assert!(input.prepare_tick(now + (i as u32 + 1) * POLL_INTERVAL, false));
++        }
++        assert!(input.pending.len() <= MAX_PENDING_COMMANDS);
++    }
++    assert!(!input.socket_retry() && input.pending.is_empty());
++}
++
++#[test]
++fn only_input_verbs_and_only_adjacent_plain_moves_coalesce() {
++    let (mut writer, mut input) = pair();
++    writer
++        .write_all(
++            b"RESET\nPAUSE\nRESUME\nSAVE x\nSUSPEND\nPOWERBUTTON\nRESTART\n\
++                       DISC eject\nDISC insert x\nRESIZE 1x2\nRESIZE2 1x2\nSNAPSHOT x\nKEY \xff\n",
++        )
++        .unwrap();
++    writer
++        .write_all(&vec![b'x'; MAX_COMMAND_BYTES + 1])
++        .unwrap();
++    input.read_new_commands();
++    assert!(input.pending.is_empty());
++    writer
++        .write_all(
++            b"KEY enter\nPOINTER move:1x2\nPOINTER move:2x3\nKEY enter\n\
++                       POINTER move:3x4,press:3x4\nPOINTER move:4x5\nPOINTER release:4x5\n",
++        )
++        .unwrap();
++    input.read_new_commands();
++    assert_eq!(input.pending.len(), 5);
++    assert!(matches!(&input.pending[0], LiveInputCommand::Pointer(v) if v == "move:2x3"));
++    assert!(matches!(&input.pending[1], LiveInputCommand::Key(_)));
++    assert!(matches!(&input.pending[2], LiveInputCommand::Pointer(v) if v.contains("press:")));
++    assert!(matches!(&input.pending[4], LiveInputCommand::Pointer(v) if v.starts_with("release:")));
++}
++
++#[test]
++fn rejected_flood_yields_and_schedules_remaining_bytes() {
++    let (mut writer, mut input) = pair();
++    writer.write_all(&vec![b'x'; READ_BUDGET + 1]).unwrap();
++    writer.write_all(b"\nKEY enter\n").unwrap();
++    drop(writer);
++    let now = Instant::now();
++    input.prepare_tick(now, true);
++    assert!(input.offset <= READ_BUDGET as u64 && input.pending.is_empty());
++    let (platform, _) = new_platform_and_ram();
++    assert!(input.followup(&platform).is_some());
++    input.prepare_tick(now + POLL_INTERVAL, false);
++    assert!(!input.socket_retry() && input.pending.len() == 1);
++}
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/line_frames.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/line_frames.rs
+index faad64e..a5d0b5a 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/line_frames.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/line_frames.rs
+@@ -18,26 +18,34 @@ impl InputLines {
+ 
+     pub(super) fn consume(&mut self, bytes: &[u8]) -> Vec<String> {
+         let mut lines = Vec::new();
++        self.feed(bytes, false, |frame| {
++            let line = String::from_utf8_lossy(frame).trim().to_string();
++            if !line.is_empty() {
++                lines.push(line);
++            }
++        });
++        lines
++    }
++
++    pub(super) fn feed(&mut self, bytes: &[u8], quiet: bool, mut emit: impl FnMut(&[u8])) {
+         for &byte in bytes {
+             if byte == b'\n' {
+                 if !self.discarding {
+-                    let line = String::from_utf8_lossy(&self.partial).trim().to_string();
+-                    if !line.is_empty() {
+-                        lines.push(line);
+-                    }
++                    emit(&self.partial);
+                 }
+                 self.clear();
+             } else if !self.discarding {
+                 if self.partial.len() == MAX_COMMAND_BYTES {
+                     self.partial.clear();
+                     self.discarding = true;
+-                    eprintln!("live input rejected: command_too_long");
++                    if !quiet {
++                        eprintln!("live input rejected: command_too_long");
++                    }
+                 } else {
+                     self.partial.push(byte);
+                 }
+             }
+         }
+-        lines
+     }
+ }
+ 
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+index cfb7c3a..1a76242 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+@@ -18,6 +18,7 @@ mod generation_tpm;
+ mod hda_service_tick;
+ #[path = "../hvf_gic_boot_probe/input_control_wake.rs"]
+ mod input_control_wake;
++pub(crate) use input_control_wake::followup_timer::FollowupTimer;
+ #[path = "probe_runtime/stop.rs"]
+ mod stop;
+ #[path = "probe_runtime/system_reset_failure.rs"]
+@@ -38,6 +39,7 @@ use bridgevm_hvf::snapshot_pair::managed::runtime::{acquire, RuntimeLease};
+ use bridgevm_hvf::virtio_gpu::VblankWakeState;
+ use generation_tpm::generation_tpm;
+ use hda_service_tick::HdaServiceTick;
++use std::os::unix::net::UnixStream;
+ pub(crate) use stop::{Stop, StopKind};
+ use system_reset_failure::system_reset_failure;
+ 
+@@ -63,6 +65,14 @@ fn prepare() -> Option<(ProbeConfig, RuntimeLease, Tpm)> {
+ }
+ 
+ pub(crate) fn run() -> ExitCode {
++    // Claim the inherited endpoint before opening media or starting any threads.
++    let input_socket = match live_input::inherited_socket() {
++        Ok(socket) => socket,
++        Err(reason) => {
++            eprintln!("CW_INPUT_FD refused: {reason}");
++            return ExitCode::FAILURE;
++        }
++    };
+     // Before any media is leased: from here TERM ends the run through persistence.
+     install_host_term_handler();
+     // run.log keeps room for the disk-full pause's lines (pause_gate.rs).
+@@ -74,7 +84,7 @@ pub(crate) fn run() -> ExitCode {
+     let media_lease = Arc::new(Mutex::new(media_lease));
+     // SAFETY: this thread becomes vCPU0; run_vm owns the VM, vCPU0 and the
+     // guest RAM they use until it returns. The lease outlives all of them.
+-    unsafe { run_vm(config, &media_lease, tpm_backend) }.exit_code()
++    unsafe { run_vm(config, &media_lease, tpm_backend, input_socket) }.exit_code()
+ }
+ 
+ /// Creates the VM, its GIC and platform, guest RAM and vCPU0 (this thread),
+@@ -85,6 +95,7 @@ unsafe fn run_vm(
+     config: ProbeConfig,
+     media_lease: &Arc<Mutex<RuntimeLease>>,
+     tpm_backend: Tpm,
++    input_socket: Option<UnixStream>,
+ ) -> StopKind {
+     let ram_size = config.ram_size;
+     #[cfg(feature = "venus")]
+@@ -145,6 +156,7 @@ unsafe fn run_vm(
+     // The 3D device keeps its copies locked until its queue thread starts.
+     platform.set_virtio_gpu_unlocked_copy(true);
+     let vm = Vm {
++        input_socket,
+         vcpu,
+         exit,
+         ram,
+@@ -170,6 +182,7 @@ fn reset_primary(vcpu: HvVcpuT) {
+ /// vCPU0, guest RAM and the platform as `run_vm` made them, moved into the
+ /// boot loop (`run_vm` keeps the HVF guards and the RAM backing).
+ struct Vm {
++    input_socket: Option<UnixStream>,
+     vcpu: HvVcpuT,
+     exit: *mut HvVcpuExit,
+     ram: *mut u8,
+@@ -245,7 +258,12 @@ struct ProbeServices {
+ }
+ 
+ impl ProbeServices {
+-    fn start(config: &ProbeConfig, platform: &Arc<Mutex<VirtPlatform>>, vcpu: HvVcpuT) -> Self {
++    fn start(
++        config: &ProbeConfig,
++        platform: &Arc<Mutex<VirtPlatform>>,
++        vcpu: HvVcpuT,
++        input_socket: Option<UnixStream>,
++    ) -> Self {
+         // Probe-lifetime: follows the Mac's battery off the vCPUs and ends
+         // with the platform (host_power.rs). Each boot's agent console says
+         // whether the running agent's task survives battery.
+@@ -290,7 +308,10 @@ impl ProbeServices {
+         // Recreating the controller per boot generation replays every command
+         // already consumed from an append-only control file, which can repeat
+         // destructive guest actions such as a TPM-clear reboot request.
+-        let mut live_input = LiveInputController::from_env();
++        let mut live_input = match input_socket {
++            Some(stream) => LiveInputController::from_socket(stream),
++            None => LiveInputController::from_env(),
++        };
+         println!("BVINPUT open"); // the app inserts the disc again now (HvfDisc.swift)
+         if config.qemu_guest_agent && config.suspended().is_none() {
+             live_input.linux_starts(Instant::now());
+@@ -386,6 +407,7 @@ unsafe fn run_boots(
+     media_lease: &Arc<Mutex<RuntimeLease>>,
+ ) -> StopKind {
+     let Vm {
++        input_socket,
+         vcpu,
+         exit,
+         ram,
+@@ -395,7 +417,7 @@ unsafe fn run_boots(
+         mut resume,
+     } = vm;
+     let ram_size = config.ram_size;
+-    let mut services = ProbeServices::start(config, &platform, vcpu);
++    let mut services = ProbeServices::start(config, &platform, vcpu, input_socket);
+     // Off vCPU0; joined on drop, before the guest RAM backing is unmapped.
+     let ramfb_display = RamfbDisplayThread::start(&platform, ram, ram_size);
+     // Runs a 3D device's control queue off the kicking vCPU; same lifetime.
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick_tests.rs
+index 931815b..8caa36a 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick_tests.rs
+@@ -105,7 +105,7 @@ fn with_boot(
+     queue(&mut platform);
+     let platform = Arc::new(Mutex::new(platform));
+ 
+-    let mut services = ProbeServices::start(&config, &platform, 0);
++    let mut services = ProbeServices::start(&config, &platform, 0, None);
+     services.input_control_wake = InputControlWake::simulated();
+     let supervision = BootSupervision {
+         watchdog_generation: Arc::default(),
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
+index d584514..9f9a64c 100644
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
+@@ -100,7 +100,7 @@ impl BootAutomation {
+         };
+         let clipboard = clipboard
+             .map(|clipboard| wake.spawn_service(vcpu, clipboard, probe.platform, Port::Clipboard));
+-        services.input_control_wake.ensure_started(vcpu);
++        services.input_control_wake.ensure_started(vcpu, &mut services.live_input);
+         // A finished NVMe flush completes at the next pre-run drain: run one now.
+         // (vCPU0's live handle; the call only asks it to leave hv_vcpu_run.)
+         let _ = bridgevm_hvf::nvme::FLUSH_DONE_HOOK.set(Box::new(move || {

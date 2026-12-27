@@ -1,0 +1,48 @@
+[package]
+name = "cocoa-way-surface-metal"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "cocoa-way-viewer"
+path = "src/bin/cocoa-way-viewer/main.rs"
+required-features = ["viewer"]
+
+[features]
+app-slot = ["cocoa-way-core/app-slot"]
+viewer = [
+    "present", "dep:objc2-app-kit", "dep:winit", "dep:raw-window-handle", "dep:libc",
+    "dep:png", "objc2-foundation/NSData", "objc2-foundation/NSNotification",
+    "objc2-foundation/NSOperation", "objc2-foundation/block2",
+]
+present = [
+    "dep:block2", "dep:objc2-quartz-core", "objc2-metal/block2",
+    "objc2-metal/MTLDrawable", "objc2-metal/MTLRenderCommandEncoder",
+    "objc2-metal/MTLRenderPass", "objc2-metal/MTLRenderPipeline",
+]
+
+[dependencies]
+png = { version = "=0.18.1", optional = true }
+libc = { version = "0.2", optional = true }
+winit = { version = "=0.30.13", optional = true, default-features = false, features = ["rwh_06"] }
+raw-window-handle = { version = "0.6", optional = true }
+objc2-app-kit = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "NSView", "NSResponder", "NSWindow", "NSScreen", "NSPasteboard", "objc2-quartz-core",
+    "NSApplication", "NSEvent",
+] }
+block2 = { version = "=0.5.1", optional = true }
+cocoa-way-core = { path = "../core" }
+objc2 = { version = "=0.5.3", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "=0.2.2", default-features = false, features = [
+    "std", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder",
+    "MTLLibrary", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLBuffer",
+    "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes",
+] }
+objc2-quartz-core = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "CABase", "CALayer", "CAMetalLayer", "objc2-metal",
+] }

@@ -60,8 +60,10 @@ def check_lock(lock, root=ROOT):
             require(re.fullmatch(r"[0-9a-f]{64}", package.get("checksum", "")),
                     f"Missing registry checksum: {package['name']}")
         else:
-            require(package["name"] in {"cocoa-way", "test-client", "smithay", "wayland-backend"},
+            require(package["name"] in {"cocoa-way", "cocoa-way-core", "test-client", "smithay", "wayland-backend"},
                     f"Unapproved path package: {package['name']}")
+            if package["name"] == "cocoa-way-core":
+                require(not package.get("dependencies"), "Review new dependencies in the platform-free core")
             if package["name"] == "wayland-backend":
                 require(package["version"] == "0.3.11", "Re-review the local Wayland backend patch after version changes")
     client = tomllib.loads((root / "test-client/Cargo.toml").read_text())
@@ -91,12 +93,13 @@ def check_api_sources(paths, tokens):
 def check_graph(metadata, policy, paths, root=ROOT):
     graph = reachable_graph(metadata)
     packages = {package["id"]: package for package in metadata["packages"]}
-    local = {root.resolve(), (root / "test-client").resolve(), (root / "vendor/smithay").resolve(),
-             (root / "vendor/wayland-backend").resolve()}
+    local = {"cocoa-way": root.resolve(), "test-client": root.resolve() / "test-client",
+             "cocoa-way-core": root.resolve() / "graphics/core", "smithay": root.resolve() / "vendor/smithay",
+             "wayland-backend": root.resolve() / "vendor/wayland-backend"}
     for identifier in graph:
         package = packages[identifier]
         if package["source"] is None:
-            require(Path(package["manifest_path"]).parent.resolve() in local,
+            require(Path(package["manifest_path"]).parent.resolve() == local.get(package["name"]),
                     f"Unapproved local dependency: {package['manifest_path']}")
             if package["name"] == "wayland-backend":
                 require(package["version"] == "0.3.11", "Re-review the local Wayland backend patch after version changes")

@@ -1,0 +1,471 @@
+use super::*;
+use std::{io::Cursor, os::unix::net::UnixStream};
+
+fn args(text: &str) -> io::Result<Options> {
+    parse(text.split_whitespace().map(OsString::from))
+}
+
+#[test]
+fn viewport_requires_a_retained_tree_and_matching_output() {
+    let prefix = "run-virtio --cursor-images --subsurfaces";
+    let output = "--output 1920 1080 2 75000";
+    for scale in [121, 180, 240] {
+        let cmd = format!("{prefix} --viewport-scale {scale} {output} -- /app");
+        assert_eq!(args(&cmd).unwrap().viewport_scale, Some(scale));
+    }
+    for bad in ["0", "120", "241", "x", "180 --viewport-scale 180"] {
+        assert!(args(&format!("{prefix} {output} --viewport-scale {bad} -- /app")).is_err());
+    }
+    assert!(
+        args(&format!(
+            "run-virtio --cursor-images {output} --viewport-scale 180 -- /app"
+        ))
+        .is_err()
+    );
+    assert!(args(&format!("{prefix} --viewport-scale 180 -- /app")).is_err());
+    assert_eq!(
+        args(&format!("{prefix} {output} -- /app"))
+            .unwrap()
+            .viewport_scale,
+        None
+    );
+}
+
+#[test]
+fn panel_check_never_runs_a_program_or_accepts_arguments() {
+    assert!(panel_program(&std::env::current_exe().unwrap()).is_ok());
+    assert!(panel_program(std::path::Path::new("/")).is_err());
+    assert!(panel_program(std::path::Path::new("relative/app")).is_err());
+    assert!(check_panel(&["/bin/true".into(), "--flag".into()]).is_err());
+    assert!(check_panel(&["/".into()]).is_err());
+}
+
+#[test]
+fn native_window_state_is_an_independent_panel_option() {
+    for a in [
+        "--window-state --paired-motion",
+        "--paired-motion --window-state --paced",
+    ] {
+        let o = args(&format!("app {a} /app --window-state")).unwrap();
+        assert_eq!(o.device, Device::PanelWindow { paired: true });
+        assert_eq!(o.args, ["--window-state"]);
+    }
+    assert_eq!(
+        args("app --window-state /app").unwrap().device,
+        Device::PanelWindow { paired: false }
+    );
+    assert!(args("app --window-state --window-state /app").is_err());
+    assert!(args("run-virtio --window-state /app").is_err());
+}
+
+#[test]
+fn paired_motion_is_opt_in_before_the_program_only() {
+    for a in ["--paired-motion --paced", "--paced --paired-motion"] {
+        let o = args(&format!("app {a} /app --paired-motion")).unwrap();
+        assert_eq!(o.device, Device::PanelMotion);
+        assert!(o.panel_clock && o.manual_start && o.pointer);
+        assert_eq!(o.args, ["--paired-motion"]);
+    }
+    assert!(args("app --paired-motion --paired-motion /app").is_err());
+    assert_eq!(
+        args("app /app --paired-motion").unwrap().device,
+        Device::Panel
+    );
+}
+
+#[test]
+fn panel_pacing_is_explicit_and_preserves_guest_arguments() {
+    let opts = args("app --paced /app --flag").unwrap();
+    assert!(opts.panel_clock && opts.manual_start && opts.device == Device::Panel);
+    assert_eq!(opts.args, ["--flag"]);
+    let plain = args("app /app --paced").unwrap();
+    assert!(!plain.panel_clock);
+    assert_eq!(plain.args, ["--paced"]);
+    for bad in [
+        "app --paced",
+        "app --paced --paced /app",
+        "app --paced not-absolute",
+        "run-virtio --paced -- /app",
+        "run-fds --paced -- /app",
+    ] {
+        assert!(args(bad).is_err());
+    }
+}
+
+#[test]
+fn app_is_a_guest_only_panel_preset() {
+    let opts = args("app /usr/bin/foot --clipboard-text --manual-start").unwrap();
+    assert!(opts.source == Source::Virtio && opts.manual_start);
+    assert!(opts.pointer && opts.subsurfaces && opts.device == Device::Panel);
+    assert!(!opts.device.text() && !opts.device.png() && !opts.stats);
+    assert!(opts.rows == Rows::Rect);
+    assert_eq!(opts.keymap, Some(Keymap::PanelUs));
+    assert_eq!(opts.program, PathBuf::from("/usr/bin/foot"));
+    assert_eq!(opts.args, ["--clipboard-text", "--manual-start"]);
+    for bad in ["app", "app foot", "app --pointer /app", "app -- /bin/true"] {
+        assert!(args(bad).is_err(), "{bad}");
+    }
+    #[cfg(not(all(target_os = "linux", feature = "panel-keymap")))]
+    assert!(Keymap::PanelUs.open().is_err());
+}
+
+#[test]
+fn manual_start_is_a_single_virtio_flag_not_a_command() {
+    assert!(!args("run-fds -- /app").unwrap().manual_start);
+    assert!(!args("run-virtio -- /app").unwrap().manual_start);
+    let opts = args("run-virtio --pointer --manual-start -- /app --arg").unwrap();
+    assert!(opts.manual_start && opts.pointer);
+    assert_eq!(opts.program, PathBuf::from("/app"));
+    assert_eq!(opts.args, ["--arg"]);
+    for cmd in [
+        "run-fds --manual-start -- /app",
+        "run-virtio --manual-start --manual-start -- /app",
+        "run-virtio --manual-start=1 -- /app",
+        "run-virtio --manual-start /other -- /app",
+        "run-virtio --manual-start --",
+    ] {
+        assert!(args(cmd).is_err(), "accepted {cmd}");
+    }
+}
+
+#[test]
+fn local_arguments_only() {
+    let opts =
+        args("run-fds --pointer --row-diff --keymap /opt/client.xkb --output 2560 1600 2 75000 -- /usr/bin/app --arg")
+            .unwrap();
+    assert!(opts.source == Source::Fds);
+    assert!(opts.pointer && opts.rows == Rows::Diff);
+    assert!(args("run-fds -- /app").unwrap().rows == Rows::All);
+    assert!(args("run-fds --row-reuse -- /app").unwrap().rows == Rows::Reuse);
+    assert!(args("run-fds --rect-diff -- /app").unwrap().rows == Rows::Rect);
+    assert!(args("run-virtio --regions -- /app").unwrap().rows == Rows::Regions);
+    assert!(args("run-virtio --fused -- /app").unwrap().rows == Rows::Fused);
+    assert!(
+        args("run-fds --regions --capture-stats -- /app")
+            .unwrap()
+            .stats
+    );
+    assert!(!args("run-fds --fused -- /app").unwrap().stats);
+    assert_eq!(opts.output.unwrap().scale, 2);
+    assert_eq!(opts.args, ["--arg"]);
+    let named =
+        args("run-virtio --pointer --row-diff --keymap /opt/client.xkb --output 2560 1600 2 75000 -- /usr/bin/app --arg")
+            .unwrap();
+    assert!(named.source == Source::Virtio && named.pointer && named.rows == opts.rows);
+    assert_eq!(named.output.unwrap().scale, 2);
+    assert_eq!(named.keymap, opts.keymap);
+    assert_eq!(named.program, opts.program);
+    assert_eq!(named.args, opts.args);
+    assert!(!args("run-virtio -- /app").unwrap().pointer);
+    assert_eq!(named.device, Device::Basic);
+    let icons = args("run-virtio --cursor-images -- /app").unwrap();
+    assert!(
+        args("run-virtio --cursor-images --clipboard-text --keymap /map -- /app")
+            .unwrap()
+            .device
+            .text()
+    );
+    assert!(icons.pointer && icons.device == Device::Icons);
+    let png = "run-virtio --cursor-images --keymap /map --clipboard-png";
+    assert!(args(&format!("{png} -- /app")).is_err());
+    assert!(args(&format!("{png} --clipboard-text --clipboard-png -- /app")).is_err());
+    assert_eq!(
+        args(&format!("{png} --clipboard-text -- /app"))
+            .unwrap()
+            .device,
+        Device::TextPng
+    );
+    assert_eq!(
+        args(&format!("{png} --clipboard-text --popups -- /app"))
+            .unwrap()
+            .device,
+        Device::MenusTextPng
+    );
+    assert_eq!(
+        args("run-virtio --cursor-images --popups -- /app")
+            .unwrap()
+            .device,
+        Device::Menus
+    );
+    assert_eq!(
+        args("run-virtio --cursor-images --popups --keymap /map --clipboard-text -- /app")
+            .unwrap()
+            .device,
+        Device::MenusText
+    );
+    assert!(args("run-fds --popups -- /app").is_err());
+    assert!(args("run-virtio --pointer --popups -- /app").is_err());
+    assert!(args("run-virtio --cursor-images --popups --popups -- /app").is_err());
+    assert!(
+        args("run-virtio --cursor-images --popups --subsurfaces -- /app")
+            .unwrap()
+            .subsurfaces
+    );
+    assert!(
+        !args("run-virtio --cursor-images -- /app")
+            .unwrap()
+            .subsurfaces
+    );
+    for cmd in [
+        "run-fds --subsurfaces -- /app",
+        "run-virtio --pointer --subsurfaces -- /app",
+        "run-virtio --cursor-images --subsurfaces --subsurfaces -- /app",
+        "run-virtio --cursor-images --fused --subsurfaces -- /app",
+    ] {
+        assert!(args(cmd).is_err(), "accepted {cmd}");
+    }
+    for invalid in [
+        "run-fds --cursor-images -- /app",
+        "run-virtio --clipboard-text --keymap /map -- /app",
+        "run-virtio --clipboard-text --cursor-images -- /app",
+        "run-virtio --cursor-images --keymap /map --clipboard-text --clipboard-text -- /app",
+        "run-virtio --pointer --cursor-images -- /app",
+        "run-virtio --cursor-images --pointer -- /app",
+        "--cmd anything",
+        "run-fds -- app",
+        "run-fds --output 0 1080 1 60000 -- /app",
+        "run-fds --output 12 12 17 75000 -- /app",
+        "run-fds --keymap map -- /app",
+        "run-fds --keymap /map --keymap /other -- /app",
+        "run-fds --pointer --pointer -- /app",
+        "run-fds --row-diff --row-diff -- /app",
+        "run-fds --row-diff --row-reuse -- /app",
+        "run-fds --rect-diff --row-reuse -- /app",
+        "run-fds --",
+        "run-virtio --dev /tmp -- /app",
+        "run-virtio --sysfs /tmp -- /app",
+        "run-virtio -- app",
+        "run-virtio --row-diff --rect-diff -- /app",
+        "run-fds --rect-diff --regions -- /app",
+        "run-fds --regions --fused -- /app",
+        "run-fds --row-reuse --fused -- /app",
+        "run-fds --capture-stats -- /app",
+        "run-fds --capture-stats --fused --capture-stats -- /app",
+    ] {
+        assert!(args(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn only_private_lanes_are_negotiated() {
+    let hello = Hello {
+        session: 42,
+        lanes: LIVE,
+        required: LIVE,
+        max_chunk: 512 << 10,
+    };
+    let mut wire = Cursor::new(hello.encode().unwrap().to_vec());
+    let link = negotiate(&mut wire, false, Device::Basic).unwrap();
+    assert_eq!(link.session(), 42);
+    assert_eq!(link.max_chunk(), 256 << 10);
+    assert_eq!(wire.get_ref().len(), 48);
+    let extra = cocoa_way_core::transport::Lane::File.bit();
+    let invalid = Hello {
+        lanes: LIVE | extra,
+        required: LIVE | extra,
+        ..hello
+    };
+    let mut bad = Cursor::new(invalid.encode().unwrap().to_vec());
+    assert!(negotiate(&mut bad, false, Device::Basic).is_err());
+    assert_eq!(bad.get_ref().len(), 24);
+
+    let mut old = Cursor::new(hello.encode().unwrap().to_vec());
+    assert!(negotiate(&mut old, true, Device::Basic).is_err());
+    let extended = Hello {
+        lanes: LIVE | Lane::Cursor.bit(),
+        required: LIVE | Lane::Cursor.bit(),
+        ..hello
+    };
+    let mut wire = Cursor::new(extended.encode().unwrap().to_vec());
+    assert!(
+        negotiate(&mut wire, true, Device::Basic)
+            .unwrap()
+            .bind(Lane::Cursor)
+            .is_ok()
+    );
+    wire.set_position(0);
+    assert!(negotiate(&mut wire, false, Device::Basic).is_err());
+    wire.set_position(0);
+    assert!(negotiate(&mut wire, true, Device::Icons).is_err());
+    let mask = extended.lanes
+        | cocoa_way_core::transport::TOPLEVELS
+        | cocoa_way_core::transport::CURSOR_IMAGES;
+    let icons = Hello {
+        lanes: mask,
+        required: mask,
+        ..extended
+    };
+    let mut wire = Cursor::new(icons.encode().unwrap().to_vec());
+    assert!(
+        negotiate(&mut wire, true, Device::Icons)
+            .unwrap()
+            .cursor_images()
+    );
+    wire.set_position(0);
+    assert!(negotiate(&mut wire, true, Device::Text).is_err());
+    wire.set_position(0);
+    assert!(negotiate(&mut wire, true, Device::Basic).is_err());
+}
+
+fn pair() -> (Port, UnixStream) {
+    let (a, b) = UnixStream::pair().unwrap();
+    (
+        Port::new(File::from(std::os::fd::OwnedFd::from(a))).unwrap(),
+        b,
+    )
+}
+
+#[test]
+fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
+    for (cmd, greeting, manual) in [
+        ("run-fds -- /app", &b""[..], false),
+        ("run-virtio -- /app", b"CWT1_READY\n", false),
+        ("run-virtio --cursor-images -- /app", b"CWT1_ICONS\n", false),
+        (
+            "run-virtio --manual-start --cursor-images -- /app",
+            b"CWT1_ICONS\n",
+            true,
+        ),
+    ] {
+        let opts = args(cmd).unwrap();
+        let lanes = LIVE | opts.device.required() | cocoa_way_core::transport::TOPLEVELS;
+        let hello = Hello {
+            session: 42,
+            lanes,
+            required: lanes,
+            max_chunk: 256 << 10,
+        }
+        .encode()
+        .unwrap();
+        let (mut control, mut host) = pair();
+        let timeout = Duration::from_secs(2);
+        host.set_read_timeout(Some(timeout)).unwrap();
+        let guest = std::thread::spawn(move || handshake(&mut control, &opts, timeout));
+        if manual {
+            let mut offer = [0; 11];
+            host.read_exact(&mut offer).unwrap();
+            assert_eq!(&offer, b"CWT1_OFFER\n");
+            host.set_nonblocking(true).unwrap();
+            assert_eq!(
+                host.read(&mut [0]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            host.set_nonblocking(false).unwrap();
+            host.write_all(&[0x01]).unwrap();
+        }
+        let mut ready = vec![0; greeting.len()];
+        host.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, greeting);
+        host.write_all(&hello).unwrap();
+        let mut reply = Vec::new();
+        host.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, hello);
+        assert_eq!(guest.join().unwrap().unwrap().unwrap().session(), 42);
+    }
+}
+
+fn stopped_start(response: Option<u8>, timeout: Duration) -> io::Result<Option<Link>> {
+    let opts = args("run-virtio --manual-start -- /app").unwrap();
+    let (mut control, mut host) = pair();
+    if let Some(byte) = response {
+        host.write_all(&[byte]).unwrap();
+    }
+    let result = handshake(&mut control, &opts, timeout);
+    drop(control);
+    let mut sent = Vec::new();
+    host.read_to_end(&mut sent).unwrap();
+    assert_eq!(sent, b"CWT1_OFFER\n");
+    result
+}
+
+#[test]
+fn manual_start_cancel_and_unknown_bytes_never_send_readiness() {
+    let timeout = Duration::from_secs(1);
+    assert_eq!(stopped_start(Some(0x00), timeout).unwrap(), None);
+    assert!(
+        stopped_start(Some(START_UNSUPPORTED), timeout)
+            .unwrap_err()
+            .to_string()
+            .contains("--manual-start")
+    );
+    for byte in [0x02, b'1', b'/', 0xff] {
+        assert_eq!(
+            stopped_start(Some(byte), timeout).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn manual_start_disconnect_after_offer_is_not_approval_or_cancellation() {
+    let opts = args("run-virtio --manual-start -- /app").unwrap();
+    let (mut control, mut host) = pair();
+    let timeout = Duration::from_secs(2);
+    host.set_read_timeout(Some(timeout)).unwrap();
+    let guest = std::thread::spawn(move || handshake(&mut control, &opts, timeout));
+    let mut offer = [0; 11];
+    host.read_exact(&mut offer).unwrap();
+    assert_eq!(&offer, b"CWT1_OFFER\n");
+    drop(host);
+    assert!(matches!(
+        guest.join().unwrap().unwrap_err().kind(),
+        ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+    ));
+}
+
+#[test]
+fn manual_start_uses_its_own_deadline() {
+    assert_eq!(START_TIMEOUT, Duration::from_secs(300));
+    let start = Instant::now();
+    let result = stopped_start(None, Duration::from_millis(15));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn ports_reject_regular_files_and_terminate_on_eof() {
+    use rustix::{
+        fs::{OFlags, fcntl_getfl},
+        io::{FdFlags, fcntl_getfd},
+    };
+
+    assert!(Port::new(File::open("Cargo.toml").unwrap()).is_err());
+    assert!(Port::new(File::open("/dev/null").unwrap()).is_err());
+    let (mut port, mut remote) = pair();
+    assert!(fcntl_getfd(&port).unwrap().contains(FdFlags::CLOEXEC));
+    assert!(fcntl_getfl(&port).unwrap().contains(OFlags::NONBLOCK));
+    remote.write_all(b"state").unwrap();
+    drop(remote);
+    let mut bytes = [0; 5];
+    port.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"state");
+    assert!(port.read_exact(&mut bytes[..1]).is_err());
+}
+
+#[test]
+fn child_exit_closes_an_empty_session_without_graphics_credit() {
+    let (control, _c) = pair();
+    let (input, mut host) = pair();
+    let (graphics, _g) = pair();
+    let hello = Hello {
+        session: 41,
+        lanes: LIVE,
+        required: LIVE,
+        max_chunk: 4096,
+    };
+    let link = hello.agree(hello).unwrap();
+    let mut lane = link.bind(cocoa_way_core::transport::Lane::Input).unwrap();
+    session::run(
+        args("run-fds -- /usr/bin/true").unwrap(),
+        None,
+        link,
+        control,
+        input,
+        graphics,
+        [None, None],
+    )
+    .unwrap();
+    let mut goodbye = [1; 8];
+    let message = lane.receive(&mut host, &mut goodbye).unwrap();
+    assert_eq!((message.kind, message.length, goodbye), (3, 8, [0; 8]));
+}

@@ -3,11 +3,19 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+#[path = "../acceleration.rs"]
+mod acceleration;
 #[path = "../control_client.rs"]
 mod control_client;
 #[allow(dead_code)]
 #[path = "../control_protocol.rs"]
 mod control_protocol;
+#[path = "../guest_desktop.rs"]
+mod guest_desktop;
+#[path = "../runtime_guide.rs"]
+mod runtime_guide;
+#[path = "../transport_plan.rs"]
+mod transport_plan;
 
 use control_protocol::ControlRequest;
 
@@ -216,13 +224,13 @@ fn tools(allow_control: bool) -> Vec<Value> {
         read_only_tool(
             "cocoa_way_onboarding",
             "Cocoa-Way onboarding",
-            "Inspect this Mac and return the next safe setup steps for Apple Container applications or classic Waypipe connections.",
+            "Guide setup for a Linux virtual machine, Apple Container application, or classic Waypipe connection.",
             json!({
                 "type": "object",
                 "properties": {
                     "goal": {
                         "type": "string",
-                        "enum": ["overview", "apple-container", "remote-ssh", "local-socket"],
+                        "enum": ["overview", "virtual-machine", "apple-container", "remote-ssh", "local-socket"],
                         "default": "overview"
                     }
                 },
@@ -303,6 +311,58 @@ fn tools(allow_control: bool) -> Vec<Value> {
             "Cocoa-Way displays",
             "List the default and active dedicated display assignments.",
             empty_schema(),
+        ),
+        read_only_tool(
+            "cocoa_way_machines",
+            "Virtual machine inventory",
+            "Read cached VM inventory, limits, console visibility and optional catalog counts. The source viewer kit may include viewer_metrics: received bytes, Metal staging, and recent seat ACK round trips (microseconds, not display latency). Missing or null means unmeasured. Reload Virtual Machines to refresh. No boot, disk scan, guest app names, console contents or container CLI calls.",
+            empty_schema(),
+        ),
+        read_only_tool(
+            "cocoa_way_transport_plan",
+            "Plan a graphics transport",
+            "Offline route and prerequisites. Omit arguments for choices. Null selection means no product route. VM includes opt-in GTK, Qt, Linux playback, Weston, PTY, Waypipe and HVF/Metal lab recipes, not results. No file access, probes, preference changes or execution.",
+            json!({"type":"object", "additionalProperties":false, "properties":{
+                "target":{"type":"string", "enum":transport_plan::TARGETS, "maxLength":16},
+                "presentation":{"type":"string", "enum":transport_plan::PRESENTATIONS, "maxLength":8, "description":"Defaults to desktop; requires target."},
+                "provider":{"type":"string", "enum":transport_plan::PROVIDERS, "maxLength":16, "description":"Defaults to automatic; requires target. Native is not an app launcher."}
+            }}),
+        ),
+        read_only_tool(
+            "cocoa_way_acceleration_plan",
+            "Plan an acceleration comparison",
+            "Offline development guide to modes, native fallback, ABI and pins. Choose game-pacing for a macOS arm64 D9 replay plan, not measured game performance. No SDK or trace access, runtime changes or execution.",
+            json!({"type":"object", "additionalProperties":false, "properties":{
+                "workload":{"type":"string", "enum":acceleration::WORKLOADS},
+                "mode":{"type":"string", "enum":acceleration::MODES}
+            }}),
+        ),
+        read_only_tool(
+            "cocoa_way_machine_plan",
+            "Plan a virtual machine",
+            "Offline guide to media, architecture and provider limits. Omit profile to list options. No availability probe; use cocoa_way_machines to inspect the host cache.",
+            json!({"type":"object", "additionalProperties":false, "properties":{
+                "profile":{"type":"string", "enum":runtime_guide::MACHINES}
+            }}),
+        ),
+        read_only_tool(
+            "cocoa_way_app_plan",
+            "Plan an application runtime",
+            "Describe unverified candidates without inspecting files or executing them. Omit both arguments for the catalog. File inspection is local CLI only.",
+            json!({"type":"object", "additionalProperties":false, "properties":{
+                "format":{"type":"string", "enum":runtime_guide::FORMATS},
+                "arch":{"type":"string", "enum":runtime_guide::ARCHES}
+            }}),
+        ),
+        read_only_tool(
+            "cocoa_way_guest_desktops",
+            "Guest desktop guide",
+            "Offline desktop and window recipes. Omit arguments for the catalog. Not a check of installed software; no guest login, command execution or profile changes.",
+            json!({"type":"object", "additionalProperties":false, "properties":{
+                "desktop":{"type":"string", "enum":guest_desktop::DESKTOPS.map(|entry|entry.0)},
+                "mode":{"type":"string","enum":guest_desktop::MODES,"default":"window"},
+                "layout":{"type":"string","enum":guest_desktop::LAYOUTS,"default":"auto"}
+            }}),
         ),
         read_only_tool(
             "cocoa_way_images",
@@ -403,9 +463,9 @@ fn control_tools() -> Vec<Value> {
     let mut catalog = vec![action_tool(
         "cocoa_way_open_panel",
         "Open Cocoa-Way panel",
-        "Queue opening an applications, displays, or diagnostics panel. Queue acceptance is not completion or success.",
+        "Queue opening an applications, displays, machines, or diagnostics panel. Opening a panel never boots a virtual machine. Queue acceptance is not completion or success.",
         json!({"type": "object", "properties": {
-            "page": {"type": "string", "enum": ["applications", "displays", "diagnostics"], "default": "applications"}
+            "page": {"type": "string", "enum": ["applications", "displays", "machines", "diagnostics"], "default": "applications"}
         }, "additionalProperties": false}),
     )];
     for (name, title, description) in [
@@ -632,6 +692,50 @@ fn call_tool(params: &Value, socket: &Path, allow_control: bool) -> Result<Value
         return issue_draft(&arguments, socket);
     }
     match name {
+        "cocoa_way_transport_plan" => {
+            return guided_result(transport_plan::plan(
+                optional_text(&arguments, "target"),
+                optional_text(&arguments, "presentation"),
+                optional_text(&arguments, "provider"),
+            )?);
+        }
+        "cocoa_way_acceleration_plan" => {
+            return guided_result(acceleration::plan(
+                optional_text(&arguments, "workload"),
+                optional_text(&arguments, "mode"),
+            )?);
+        }
+        "cocoa_way_machine_plan" => {
+            return guided_result(runtime_guide::machine(optional_text(
+                &arguments, "profile",
+            ))?);
+        }
+        "cocoa_way_app_plan" => {
+            return guided_result(
+                match (
+                    optional_text(&arguments, "format"),
+                    optional_text(&arguments, "arch"),
+                ) {
+                    (None, None) => runtime_guide::catalog(),
+                    (Some(format), Some(arch)) => runtime_guide::plan(format, arch)?,
+                    _ => {
+                        return Err(
+                            "Supply both format and arch, or omit both for the catalog.".into()
+                        );
+                    }
+                },
+            );
+        }
+        "cocoa_way_guest_desktops" => {
+            if arguments.as_object().is_some_and(|map| map.is_empty()) {
+                return guided_result(guest_desktop::catalog());
+            }
+            return guided_result(guest_desktop::plan(
+                required_text(&arguments, "desktop")?,
+                optional_text(&arguments, "mode").unwrap_or("window"),
+                optional_text(&arguments, "layout").unwrap_or("auto"),
+            )?);
+        }
         "cocoa_way_onboarding" => return onboarding(&arguments, socket),
         "cocoa_way_image_sources" => return image_sources(socket),
         "cocoa_way_application_template" => return application_template(&arguments),
@@ -684,6 +788,7 @@ fn call_tool(params: &Value, socket: &Path, allow_control: bool) -> Result<Value
         "cocoa_way_sessions" => ("applications", None, 100),
         "cocoa_way_running" => ("running", None, 100),
         "cocoa_way_displays" => ("displays", None, 100),
+        "cocoa_way_machines" => ("machines", None, 100),
         "cocoa_way_images" => ("images", None, 100),
         "cocoa_way_volumes" => ("volumes", None, 100),
         "cocoa_way_runtimes" => ("runtimes", None, 100),
@@ -723,6 +828,22 @@ fn onboarding(arguments: &Value, socket: &Path) -> Result<Value, String> {
         .get("goal")
         .and_then(Value::as_str)
         .unwrap_or("overview");
+    if goal == "virtual-machine" {
+        return guided_result(json!({
+            "goal":goal,
+            "inventory":control_data(socket,"machines")?,
+            "next_steps":[
+                "Open Virtual Machines from the Cocoa-Way menu. Reload for host limits and errors. No container runtime or Waypipe is needed.",
+                "Call cocoa_way_machine_plan. Use an EFI Linux ISO for host_arch, a compatible macOS restore IPSW on Apple silicon, or a matching Windows ISO or bootable FAT32 setup disk (.raw) for an experimental offline QEMU profile. Do not select an existing system disk or OCI archive.",
+                "For an existing machine, select its Cocoa-Way folder. Keep the original backend and identity files. Windows profiles have no TPM or Secure Boot and do not meet Windows 11 requirements.",
+                "Choose a location with room for the disk and at least 1 GiB to spare. Reconnect a missing drive and choose Locate rather than creating a replacement.",
+                "Wait until installation finishes. Start from disk after shutdown. Closing a Virtualization.framework console leaves the guest running; use Open Console to reconnect. Closing the separate QEMU window may stop the machine.",
+                "If the console has black borders after resizing on macOS 14 or later, select the preferred resolution in Linux display settings. Not every desktop applies a new display mode automatically. Do not force-stop a running guest to resize it.",
+                "shutdown_requested means the power button was sent, not that the guest stopped. If still running, save work and shut down inside the guest. Force Stop can lose data."
+            ],
+            "safety":"Read-only guidance. Creation, boot, power controls and deletion are never run by MCP."
+        }));
+    }
     let environment = control_data(socket, "environment")?;
     let features = control_data(socket, "features")?;
     let applications = control_data(socket, "applications")?;
@@ -742,6 +863,7 @@ fn onboarding(arguments: &Value, socket: &Path) -> Result<Value, String> {
         ],
         _ => vec![
             "Use Apple Container applications for managed local GUI workloads.",
+            "For a full Linux system, choose the virtual-machine goal instead. No separate container tools are needed.",
             "Use saved Connections or run_waypipe.sh for SSH, OrbStack, Docker, and existing local sockets.",
             "Use cocoa_way_diagnostics before reporting a failure; destructive operations are never exposed by MCP.",
         ],
@@ -1083,6 +1205,379 @@ mod tests {
     }
 
     #[test]
+    fn offline_guides_never_need_a_live_socket_or_file_path() {
+        let query = |name: &str, arguments: Value| {
+            call_tool(
+                &json!({"name":name,"arguments":arguments}),
+                Path::new("/absent/cw.sock"),
+                false,
+            )
+            .map(|v| v["structuredContent"].clone())
+        };
+        let vm = query("cocoa_way_machine_plan", json!({"profile":"windows-hvf"})).unwrap();
+        assert_eq!(vm["profiles"][0]["arch"], "arm64");
+        assert_eq!(vm["profiles"][0]["hardware_3d_verified"], false);
+        assert_eq!(vm["host_probed"], false);
+        assert!(vm["profiles"][0].get("guest_catalog").is_none());
+        assert!(vm["profiles"][0].get("viewer").is_none());
+        for profile in ["linux", "linux-rosetta"] {
+            let plan = query("cocoa_way_machine_plan", json!({"profile":profile})).unwrap();
+            let viewer = &plan["profiles"][0]["viewer"];
+            assert_eq!(viewer["default"], false);
+            assert_eq!(viewer["source_only"], true);
+            assert_eq!(viewer["with_catalog"], false);
+            assert_eq!(viewer["requires_local_confirmation"], true);
+            assert_eq!(viewer["mcp_can_approve"], false);
+            assert_eq!(
+                viewer["panel_guest"],
+                "./cocoa-way-bridge app /absolute/program"
+            );
+            assert!(
+                viewer["panel_animation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --paced /absolute/program")
+            );
+            assert!(
+                viewer["panel_motion"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --paired-motion /absolute/program")
+            );
+            assert!(
+                viewer["panel_window"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --window-state /absolute/program")
+            );
+            assert_eq!(
+                viewer["panel_check"],
+                "./cocoa-way-bridge check /absolute/program"
+            );
+            assert!(
+                viewer["panel_scaling"]
+                    .as_str()
+                    .unwrap()
+                    .contains("wp_viewporter")
+            );
+            assert!(
+                viewer["panel_media"]
+                    .as_str()
+                    .unwrap()
+                    .contains("COCOA_WAY")
+            );
+            assert!(
+                viewer["panel"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Start + App Windows")
+            );
+            let catalog = &plan["profiles"][0]["guest_catalog"];
+            assert_eq!(catalog["default"], false);
+            assert_eq!(catalog["read_only"], true);
+            assert_eq!(catalog["guest_command"], "cocoa-way-guest --publish-apps");
+        }
+        let app = query("cocoa_way_app_plan", json!({"format":"pe","arch":"x86_64"})).unwrap();
+        assert_eq!(app["policy"]["auto_run"], false);
+        let desk = query(
+            "cocoa_way_guest_desktops",
+            json!({"desktop":"plyra-mobile","mode":"login"}),
+        )
+        .unwrap();
+        assert_eq!(desk["status"], "not_implemented");
+        assert!(desk["launch"].is_null());
+        for &workload in acceleration::WORKLOADS {
+            for &mode in acceleration::MODES {
+                let entry = query(
+                    "cocoa_way_acceleration_plan",
+                    json!({"workload":workload,"mode":mode}),
+                )
+                .unwrap();
+                assert_eq!(entry["execution"], "none");
+                assert_eq!(entry["experiment"]["abi"], 1);
+                assert_eq!(
+                    entry["experiment"]["manifest_sha256"]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    64
+                );
+                assert_eq!(entry["fallback"], "native");
+                if workload == "wayland-motion" {
+                    assert_eq!(entry["experiment"]["build"], "37895bd");
+                    assert_eq!(entry["product_backend_changed"], false);
+                }
+            }
+        }
+        assert!(
+            query(
+                "cocoa_way_acceleration_plan",
+                json!({"mode":"experimental"})
+            )
+            .is_err()
+        );
+        assert!(query("cocoa_way_acceleration_check", json!({"path":"/tmp"})).is_err());
+        for name in [
+            "cocoa_way_transport_plan",
+            "cocoa_way_acceleration_plan",
+            "cocoa_way_app_plan",
+            "cocoa_way_machine_plan",
+            "cocoa_way_guest_desktops",
+        ] {
+            assert!(query(name, json!({})).is_ok());
+            assert!(query(name, json!({"path":"/absent/data"})).is_err());
+        }
+        assert!(query("cocoa_way_app_plan", json!({"format":"elf"})).is_err());
+        assert!(query("cocoa_way_guest_desktops", json!({"mode":"login"})).is_err());
+        assert!(query("cocoa_way_machine_plan", json!({"profile":"unsupported"})).is_err());
+    }
+
+    #[test]
+    fn acceleration_plan_game_pacing_stays_offline_with_control() {
+        let query = |arguments| {
+            call_tool(
+                &json!({"name":"cocoa_way_acceleration_plan","arguments":arguments}),
+                Path::new("/absent/cw.sock"),
+                true,
+            )
+            .map(|v| v["structuredContent"].clone())
+        };
+        let catalog = query(json!({})).unwrap();
+        let workloads = catalog["workloads"].as_array().unwrap();
+        assert!(workloads.contains(&json!("game-pacing")));
+        let plan = query(json!({"workload":"game-pacing","mode":"diagnostic"})).unwrap();
+        assert_eq!(plan["selection"], "compare-only");
+        assert_eq!(plan["experiment"]["build"], "83fd9e4");
+        assert_eq!(plan["product_backend_changed"], false);
+        assert_eq!(plan["sdk_checked"], false);
+        assert_eq!(plan["execution"], "none");
+        let visibility = plan["comparison"]["visibility"].as_str().unwrap();
+        assert!(visibility.contains("presentedTime"));
+        assert!(query(json!({"workload":"game-pacing","timeline":"trace.csv"})).is_err());
+        assert!(query(json!({"workload":"game-pacing","execute":true})).is_err());
+    }
+
+    #[test]
+    fn transport_plan_is_offline_even_with_control_and_rejects_unknown_inputs() {
+        let query = |arguments: Value, control| {
+            call_tool(
+                &json!({"name":"cocoa_way_transport_plan","arguments":arguments}),
+                Path::new("/absent/cw.sock"),
+                control,
+            )
+            .map(|v| v["structuredContent"].clone())
+        };
+        let args = json!({"target":"apple-container","presentation":"rootless","provider":"waypipe-stdio"});
+        let plan = query(args.clone(), false).unwrap();
+        assert_eq!(query(args, true).unwrap(), plan);
+        assert_eq!(plan["selection"], "waypipe-stdio");
+        assert_eq!(plan["relay"]["mode"], "stdio");
+        assert_eq!(plan["preferences_changed"], false);
+        assert_eq!(plan["runtime_probed"], false);
+        assert_eq!(plan["execution"], "none");
+        assert!(plan.get("comparison").is_none());
+        let args = json!({"target":"vm","presentation":"desktop","provider":"native"});
+        let vm = query(args.clone(), false).unwrap();
+        assert_eq!(query(args, true).unwrap(), vm);
+        assert!(vm["selection"].is_null());
+        assert_eq!(vm["execution"], "none");
+        assert_eq!(vm["runtime_probed"], false);
+        assert_eq!(vm["preferences_changed"], false);
+        let lab = &vm["comparison"];
+        let metrics = &lab["viewer_kit"]["panel_metrics"];
+        assert!(
+            metrics["source"]
+                .as_str()
+                .unwrap()
+                .contains("cocoa_way_machines")
+        );
+        assert!(
+            metrics["timing"]
+                .as_str()
+                .unwrap()
+                .contains("seat_ack_rtt_us")
+        );
+        for (section, field, term) in [
+            ("weston", "translation", "--x86-bridge"),
+            ("weston", "presentation", "presentedTime"),
+            ("weston", "preview_double", "--preview-drawables 2"),
+            (
+                "terminal",
+                "preview",
+                "--terminal-pair waypipe-fused --preview --preview-drawables 2",
+            ),
+            ("terminal", "paced", "--terminal-pair waypipe-fused --paced"),
+            ("terminal", "presentation", "key_to_present"),
+            ("gtk", "scope", "Ctrl+D"),
+            ("gtk", "viewer", "--gtk --viewer"),
+            ("gtk", "viewer_pointer", "--viewer-pointer"),
+            (
+                "gtk",
+                "two_windows_pointer",
+                "--two-windows --viewer-pointer",
+            ),
+            ("viewer_kit", "host", "--surface-viewer"),
+            ("viewer_kit", "panel_build", "--panel"),
+            (
+                "viewer_kit",
+                "panel_guest",
+                "./cocoa-way-bridge app /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_animation",
+                "./cocoa-way-bridge app --paced /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_motion",
+                "./cocoa-way-bridge app --paired-motion /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_window",
+                "./cocoa-way-bridge app --window-state /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_pacing",
+                "Optional in the matched OUT1 kit",
+            ),
+            (
+                "viewer_kit",
+                "panel_check",
+                "./cocoa-way-bridge check /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_custom_keyboard",
+                "run-virtio --manual-start",
+            ),
+            ("viewer_kit", "panel", "Allow Once or Skip Request"),
+            ("viewer_kit", "panel", "Receive Next App"),
+            ("viewer_kit", "catalog", "--guest-tools --surface-viewer"),
+            ("viewer_kit", "catalog", "cocoa-way-guest --publish-apps"),
+            ("viewer_kit", "catalog", "No app launch permission"),
+            ("viewer_kit", "guest", "run-virtio"),
+            ("viewer_kit", "cursor", "--pointer"),
+            ("viewer_kit", "cursor", "--cursor-images"),
+            ("viewer_kit", "capture", "Esc or F8"),
+            ("viewer_kit", "clipboard", "Cmd+Shift+V"),
+            ("viewer_kit", "clipboard", "Cmd+Shift+C"),
+            ("viewer_kit", "clipboard", "--clipboard-text"),
+            ("gtk", "two_windows_text", "--viewer-text"),
+            ("gtk", "two_windows_png", "--viewer-png"),
+            ("gtk", "playback", "--viewer-audio"),
+            ("gtk", "recover", "--viewer-recover"),
+            ("gtk", "manual_start", "--viewer-manual"),
+            ("viewer_kit", "manual_start", "viewer-start TICKET"),
+            ("viewer_kit", "manual_start", "viewer-skip TICKET"),
+            ("viewer_kit", "restart", "viewer-rearm"),
+            ("viewer_kit", "audio", "--audio-output"),
+            ("gtk", "image_check", "private named pasteboard"),
+            ("viewer_kit", "clipboard_png", "--clipboard-png"),
+            ("viewer_kit", "clipboard_png", "Cmd+Shift+Option+C"),
+            ("gtk", "menu", "--viewer-menu"),
+            ("gtk", "subsurface", "--viewer-tree"),
+            ("qt", "native", "--qt 1 --viewer --viewer-pointer"),
+            ("qt", "hidpi", "--qt 2 --viewer --viewer-pointer"),
+            ("qt", "fractional", "--qt 1.5 --viewer --viewer-pointer"),
+            ("viewer_kit", "viewports", "--viewport-scale 180"),
+            ("qt", "scope", "nonzero Metal presentations"),
+            ("firefox", "native", "--firefox --viewer --viewer-pointer"),
+            (
+                "firefox",
+                "drawables",
+                "--firefox --viewer --viewer-pointer --abba",
+            ),
+            ("firefox", "timing", "3/2/2/3"),
+            (
+                "firefox",
+                "resources",
+                "--preview-drawables 2 --viewer-resources",
+            ),
+            (
+                "firefox",
+                "panel",
+                "--viewer-pointer --viewer-manual --viewer-on-demand",
+            ),
+            ("firefox", "panel_scope", "one-time main display mode"),
+            (
+                "firefox",
+                "regions",
+                "--viewer-pointer --abba --firefox-regions",
+            ),
+            (
+                "firefox",
+                "regions_scope",
+                "guest confirms rect-diff / regions / regions / rect-diff",
+            ),
+            (
+                "firefox",
+                "resource_scope",
+                "Guest wait4 is a separate lifetime",
+            ),
+            (
+                "firefox",
+                "scheduler",
+                "--viewer-on-demand --preview-drawables 2",
+            ),
+            ("firefox", "scope", "No network, user profile"),
+            ("firefox", "scope", "two animation frames"),
+            ("firefox", "scope", "hover, click"),
+            ("viewer_kit", "subsurfaces", "--subsurfaces"),
+            ("viewer_kit", "on_demand", "--on-demand"),
+            ("viewer_kit", "popups", "--popups"),
+            ("gtk", "text_check", "private named pasteboard"),
+            ("guest_bridge", "damage", "--regions"),
+            ("guest_bridge", "damage", "--fused"),
+            ("guest_bridge", "selection", "Guest-local"),
+            ("terminal", "timing", "host raster"),
+            ("terminal", "bytes", "wire_bytes"),
+            ("terminal", "profile", "--capture-stats"),
+            ("terminal", "profile", "guest_stages"),
+            ("terminal", "vsock", "terminal_pairs.py"),
+            ("terminal", "repaint", "12 distributed"),
+        ] {
+            assert!(lab[section][field].as_str().unwrap().contains(term));
+        }
+        for name in ["fused", "waypipe-fused", "fused-profile", "waypipe-repaint"] {
+            assert!(
+                lab["terminal"]["pairs"][name]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("--terminal --abba --terminal-pair {name}"))
+            );
+        }
+        for name in ["vsock", "vsock-repaint"] {
+            assert!(
+                lab["terminal"]["pairs"][name]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("--terminal-pair {name} --vsock-modules MODULES"))
+            );
+        }
+        assert!(lab["hvf_surface"]["pipeline"].is_string());
+        for bad in [
+            json!({"provider":"automatic"}),
+            json!({"presentation":"rootless"}),
+            json!({"target":"other"}),
+            json!({"target":["vm"]}),
+            json!({"target":"vm","presentation":"auto"}),
+            json!({"target":"vm","provider":null}),
+            json!({"target":"vm","provider":"run"}),
+            json!({"target":"vm","kernel":"/tmp/Image"}),
+            json!({"target":"vm","execute":true}),
+            json!({"target":"vm","preview":true}),
+            json!({"target":"vm","live":true}),
+            json!({"target":"vm","terminal_pair":"waypipe"}),
+            json!({"target":"vm","vsock_modules":"/tmp/modules"}),
+        ] {
+            assert!(query(bad, true).is_err());
+        }
+    }
+
+    #[test]
     fn tool_catalog_is_read_only() {
         let catalog = tools(false);
         assert!(catalog.iter().all(|tool| {
@@ -1102,6 +1597,12 @@ mod tests {
             "cocoa_way_applications",
             "cocoa_way_running",
             "cocoa_way_displays",
+            "cocoa_way_machines",
+            "cocoa_way_transport_plan",
+            "cocoa_way_acceleration_plan",
+            "cocoa_way_machine_plan",
+            "cocoa_way_guest_desktops",
+            "cocoa_way_app_plan",
             "cocoa_way_images",
             "cocoa_way_volumes",
             "cocoa_way_runtimes",

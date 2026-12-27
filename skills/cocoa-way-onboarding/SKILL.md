@@ -1,13 +1,13 @@
 ---
 name: cocoa-way-onboarding
-description: Guide a new Cocoa-Way user through choosing an image source, creating an Apple Container application profile, or saving a classic SSH/local Waypipe connection. Use for first-run setup and configuration questions.
+description: Guide virtual machine, Apple Container, application and SSH/local Waypipe setup. Use for first-run setup and configuration questions.
 ---
 
 # Cocoa-Way Onboarding
 
 Keep setup local, reviewable, and reversible.
 
-1. Call `cocoa_way_onboarding` with the user's goal.
+1. Call `cocoa_way_onboarding` with the user's goal. For a VM use `virtual-machine`, then `cocoa_way_machine_plan` for media and provider limits instead of the container flow below. Check `cocoa_way_machines` for cached availability; null means unprobed. With control enabled, `cocoa_way_open_panel` accepts `{"page":"machines"}`; only the user controls power and disks.
 2. For Apple Container, confirm that Apple's separate `container` runtime is installed. If it is missing, direct the user to `https://github.com/apple/container/releases/latest`; if it is stopped, direct the user to Container > Apple Container > Start System.
 3. Call `cocoa_way_image_sources`, then `cocoa_way_application_template` with the chosen image and command.
 4. Explain that a base OCI image is not automatically GUI-ready. It needs Waypipe and the requested GUI command; clipboard and audio need the Cocoa-Way image helpers.
@@ -16,6 +16,28 @@ Keep setup local, reviewable, and reversible.
 7. For SSH or an existing local Waypipe socket, call `cocoa_way_connection_template`. Save the reviewed fields through Connections > Connect to Machine or run the generated `run_waypipe.sh` command.
 8. Create or select a managed Display before connecting when the default display is occupied.
 9. If setup fails, switch to the `cocoa-way-diagnose` workflow and collect evidence before changing configuration.
+
+Use `cocoa_way_app_plan` and `cocoa_way_guest_desktops` to identify candidates, not to promise execution. If asked about experimental performance, `cocoa_way_acceleration_plan` describes comparisons, not measured support on this Mac. Do not ask a beginner to install an SDK.
+
+For source-only Linux viewer tests, request `cocoa_way_transport_plan` for the VM. GTK, Qt and Firefox are test recipes, not an installed product route. Firefox uses a temporary offline page to check hover, click, key and scroll, not browsing or network access. Text and optional PNG require separate opt-ins on both ends; do not enable them automatically or read the user's clipboard. Use the private fixtures when checking interoperability.
+
+Only if the user wants a guest app list alongside the viewer, build the developer kit with `--guest-tools` and pass `--guest-tools --surface-viewer` on the host. The guest user separately runs `cocoa-way-guest --publish-apps`. This lists names once per boot; it does not grant launch access or need repeating after `viewer-rearm`.
+
+For the source-only Mac panel, use `python3 -B scripts/build-surface-kit.py --panel` and launch `cocoa-way` from the printed kit directory. Choose **Virtual Machines > Start + App Windows** on a stopped, installed ARM64 Linux VM. Building needs xkbcli and xkeyboard-config on the Mac. If `limits.bridge_media` is true, open the read-only `COCOA_WAY` disk in Linux and copy `cocoa-way-bridge` to your own directory. Otherwise transfer the matching kit executable yourself. No host folder or automatic installation. As a regular Linux user with access to the control, input, graphics and cursor ports, run `chmod +x ./cocoa-way-bridge` then `./cocoa-way-bridge app /usr/bin/foot`, replacing the path with a Wayland app installed there. For a local permissions or executable check, `./cocoa-way-bridge check /usr/bin/foot` never opens ports, requests a window, or verifies host readiness. The preset embeds a US layout. It uses the Mac's main display scale at connection time. Reconnect after changing the main display; for a 1.5x test use the transport plan's `qt.fractional` probe. For other layouts use the advanced command in `viewer_kit.panel_custom_keyboard`. Only approve your own request with **Allow Once**; **Skip Request** leaves Linux running. Use **Receive Next App** after release. This boot does not enable audio, clipboard or catalog access. MCP can describe the phase but cannot approve or start an app.
+
+For direct worker use, put `--manual-start` last on the kit host and use `run-virtio --manual-start` in Linux. Read `viewer_offer` from the running worker's status, then send `viewer-start TICKET` or `viewer-skip TICKET` to that worker. Never supply an app name or command from the Mac. A skip returns exit 2 in Linux. Wait for port release before `viewer-rearm`; never reuse a ticket.
+
+For Linux VM playback only, append `--audio-output` before optional `--manual-start` to the viewer kit's host command. This is off by default, requires guest VirtIO sound support, and exposes no microphone. The GTK playback fixture uses silent samples.
+
+To compare viewer scheduling on an unlocked Mac, use `comparison.firefox.scheduler` with a pinned kernel. The four isolated boots alternate display link and worker in ABBA order with VSync enabled. Report per-workload P50/P95/P99 and zero timestamps; this is not hardware input latency. To try the worker in a private Linux kit, insert `--on-demand` after any clipboard options and before audio. Omit it to restore the display link.
+
+For process cost, use `comparison.firefox.resources`; to vary only the damage strategy with a fixed worker and two drawables, use `comparison.firefox.regions`. Compare CPU time per 64 keys, not just CPU percentage. The quiet interval has no scripted input; check its image count before calling it idle. Keep Linux lifetime accounting separate from Mac interval counters. Neither measures watts.
+
+To launch another application in the same developer VM, wait for "Viewer ports released", send `viewer-rearm` once to worker stdin, then wait for "Viewer ready" before starting the next Linux bridge. A guest exit alone does not grant access.
+Before rearming a panel VM, use Reload and `cocoa_way_machines` for optional per-round `viewer_metrics`. Only the aggregate byte and input timing counters are shared. See the VM transport plan for definitions.
+For browsers and terminals use plain `app`: repeated identical window images already slow down after the first repeat. Reserve `app --paced` for animation that should follow the panel rate even when pixels change.
+For a Linux app that requests pointer lock, try `app --paired-motion /absolute/program` only with a matching kit. F8 in the focused window grants capture, Esc releases it. macOS unaccelerated movement is best effort, not raw HID. Omit the flag on older viewers.
+Use `app --window-state /absolute/program` on a matching kit for Linux apps that need to know when the Mac window is zoomed, fullscreen or restored. Use the Mac controls, not a guest hotkey, to change Spaces. Both flags can precede the program.
 
 ## Safety
 

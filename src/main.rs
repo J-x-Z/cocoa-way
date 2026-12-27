@@ -17,6 +17,7 @@ mod apple_update_notice;
 mod application_model;
 mod audio;
 mod clipboard_transfer;
+mod config_file;
 mod connections;
 mod container_mode;
 mod container_sessions;
@@ -27,7 +28,7 @@ mod diagnostics;
 mod display_link;
 mod event_loop_signal;
 mod event_turn;
-mod frame_clock;
+use cocoa_way_core::frame_clock;
 mod i18n;
 mod image_resources;
 mod input_policy;
@@ -36,6 +37,7 @@ mod latency_trace;
 mod layout;
 mod lifecycle;
 mod lifecycle_producers;
+mod machines;
 mod macos_gestures;
 #[cfg(target_os = "macos")]
 mod macos_preferences;
@@ -4394,6 +4396,12 @@ fn create_event_handler(
                     }
                 }
                 CompositorMessage::OpenPanel(page) => menu_bar::open_panel(page),
+                CompositorMessage::MachinesChanged => {
+                    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                        menu_bar::refresh_machines(mtm);
+                        container_mode::machines_changed();
+                    }
+                }
                 CompositorMessage::ShowDefaultDisplay => {
                     if display_worker_slot.is_none() {
                         reveal_first_desktop_client = false;
@@ -7132,6 +7140,9 @@ fn create_event_handler(
                         sender.clone(),
                         mtm,
                     );
+                    if display_worker_slot.is_none() {
+                        machines::initialize(sender.clone());
+                    }
                     apple_update_notice::probe(sender.clone());
                     app_update::probe(sender.clone());
                     container_mode::set_event_sender(sender);
@@ -7173,6 +7184,7 @@ fn create_event_handler(
             Event::LoopExiting => {
                 lifecycle_producers::GLOBAL.close();
                 if display_worker_slot.is_none() {
+                    machines::shutdown();
                     if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
                         menu_bar::remove_status_item(mtm);
                     }

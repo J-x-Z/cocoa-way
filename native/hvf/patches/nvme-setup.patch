@@ -1,0 +1,16 @@
+diff --git a/crates/bridgevm-hvf/src/nvme/identify.rs b/crates/bridgevm-hvf/src/nvme/identify.rs
+--- a/crates/bridgevm-hvf/src/nvme/identify.rs
++++ b/crates/bridgevm-hvf/src/nvme/identify.rs
+@@ -86,7 +86,11 @@
+         // NN (516..520): the highest namespace ID a disc can get.
+         d[516..520].copy_from_slice(&MAX_NSID.to_le_bytes());
+         // ONCS (520..522): optional NVM commands; DLFEAT stays 0.
+-        d[520..522].copy_from_slice(&ONCS_DATASET_MANAGEMENT.to_le_bytes());
++        // Cocoa-Way: some external volumes stall for seconds on F_PUNCHHOLE.
++        // Do not advertise TRIM to Setup there. Flush and writeback are unchanged.
++        if std::env::var_os("CW_NVME_NO_DSM").as_deref() != Some(std::ffi::OsStr::new("1")) {
++            d[520..522].copy_from_slice(&ONCS_DATASET_MANAGEMENT.to_le_bytes());
++        }
+         // VWC (525): cache present with broadcast-NSID flush support.
+         d[525] = VWC_IDENTIFY_CAPABILITIES;
+         // SUBNQN (768..1024): NUL-terminated subsystem NQN. Linux warns for

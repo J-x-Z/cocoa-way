@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+project(neptune_coast LANGUAGES C OBJC)
+
+get_filename_component(work "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+if(NOT CMAKE_BINARY_DIR STREQUAL "${work}/target/neptune-coast-build")
+  message(FATAL_ERROR "Use run.py --build in the external workspace")
+endif()
+
+# Configure the pinned worker in a private binary tree. Never build or run probe.m.
+add_subdirectory(.. worker EXCLUDE_FROM_ALL)
+get_target_property(worker_sources probe SOURCES)
+list(FILTER worker_sources EXCLUDE REGEX "(^|/)probe[.]m$")
+add_executable(coast coast.m control.c npt2.c ${worker_sources})
+get_target_property(worker_headers probe INCLUDE_DIRECTORIES)
+target_include_directories(coast SYSTEM PRIVATE ${worker_headers})
+foreach(prop COMPILE_OPTIONS COMPILE_DEFINITIONS LINK_OPTIONS LINK_LIBRARIES)
+  get_target_property(value probe ${prop})
+  set_property(TARGET coast PROPERTY ${prop} "${value}")
+endforeach()
+target_compile_definitions(coast PRIVATE COAST_BUILD="${CMAKE_BINARY_DIR}")
+set_source_files_properties(coast.m control.c npt2.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")

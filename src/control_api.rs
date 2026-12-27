@@ -226,6 +226,7 @@ fn dispatch(
         "applications" | "sessions" => ControlResponse::success(&command, sessions_snapshot()),
         "running" => ControlResponse::success(&command, active_sessions_json()),
         "displays" => ControlResponse::success(&command, displays_snapshot()),
+        "machines" => ControlResponse::success(&command, crate::machines::snapshot().summary(true)),
         "debug-snapshot" => ControlResponse::success(&command, debug_snapshot(path)),
         "performance" => ControlResponse::success(&command, performance_snapshot(path)),
         "clipboard" => ControlResponse::success(&command, json!(diagnostics::clipboard_snapshot())),
@@ -266,7 +267,7 @@ fn dispatch(
         "open-panel" => queue_panel_command(request.session.as_deref(), sender),
         _ => ControlResponse::failure(
             &command,
-            "unsupported command; use status, applications, running, displays, debug-snapshot, performance, clipboard, images, volumes, runtimes, tasks, environment, features, diagnostics, logs, check, launch, stop, display-create, display-close, or open-panel",
+            "unsupported command; use status, applications, running, displays, machines, debug-snapshot, performance, clipboard, images, volumes, runtimes, tasks, environment, features, diagnostics, logs, check, launch, stop, display-create, display-close, or open-panel",
         ),
     }
 }
@@ -354,11 +355,12 @@ fn queue_panel_command(page: Option<&str>, sender: &Sender<CompositorMessage>) -
     let target = match page {
         "applications" => container_mode::PanelPage::Applications,
         "displays" => container_mode::PanelPage::Displays,
+        "machines" => container_mode::PanelPage::Machines,
         "diagnostics" => container_mode::PanelPage::Diagnostics,
         _ => {
             return ControlResponse::failure(
                 "open-panel",
-                "page must be applications, displays, or diagnostics",
+                "page must be applications, displays, machines, or diagnostics",
             );
         }
     };
@@ -557,6 +559,7 @@ fn debug_snapshot(path: &Path) -> Value {
         "status": status_snapshot(path),
         "applications": sessions_snapshot(),
         "displays": displays_snapshot(),
+        "virtual_machines": crate::machines::snapshot().summary(false),
         "features": feature_matrix_snapshot(),
         "collection": "cached state and read-only configuration; no runtime subprocesses or network probes",
         "privacy": "Diagnostic redaction is applied; clipboard contents are never included. Review before sharing.",
@@ -820,11 +823,17 @@ fn feature_matrix_snapshot() -> Value {
             "audio": { "status": "supported_default_on", "format": "s16le/48000/2", "note": "Apple Container playback uses an independent published socket and macOS CoreAudio. Profiles can explicitly disable it; Metal rendering is unchanged." },
         },
         "runtime_control": {
+            "virtual_machines": {"backend":"Virtualization.framework","requires":"macOS 13+ on a supported Mac",
+                "guest":"host-native Linux","providers":["linux","macos","windows-hvf","windows-tcg"],
+                "backends":["Virtualization.framework","QEMU HVF","QEMU TCG"], "experimental":["windows-hvf","windows-tcg"],
+                "guide":"machine-plan", "container_runtime_required":false, "inventory":"machines", "lifecycle":"GUI only"},
             "apple_container": ["system", "containers", "images", "volumes"],
             "docker": ["contexts", "containers", "images"],
             "orbstack": ["system", "machines", "docker_compatible_containers"],
         },
         "automation": {
+            "offline_guides":["machine-plan","guest-desktops","app-plan","acceleration-plan","transport-plan"],
+            "local_cli_inspection":["app-inspect","acceleration-check"],
             "control_socket": "local Unix socket",
             "cli": "cocoa-wayctl",
             "mcp": { "status": "read_only_by_default", "optional_control_flag": "--allow-control", "control": ["open-panel", "check", "launch", "stop", "display-create", "display-close"], "destructive_tools": false },
@@ -1105,7 +1114,7 @@ mod tests {
     #[test]
     fn panel_requests_queue_only_allowlisted_nonmodal_pages() {
         let (sender, receiver) = crate::event_loop_signal::channel_with_waker(|| {});
-        for page in ["applications", "displays", "diagnostics"] {
+        for page in ["applications", "displays", "machines", "diagnostics"] {
             let response = queue_panel_command(Some(page), &sender);
             assert!(response.ok);
             assert_eq!(response.data["accepted"], true);

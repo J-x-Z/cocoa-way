@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Cocoa-Way | Input check</title>
+<style>
+  html, body { margin: 0; height: 300vh; }
+  main { position: fixed; inset: 0; background: linear-gradient(to right, var(--stage) 50%, #142a45 50%); }
+  h1 { margin: 5vh 4vw; font: 700 4vmin sans-serif; color: white; }
+  #patch { position: fixed; left: 12vw; top: 45vh; width: 27vw; height: 38vh; }
+</style>
+<main style="--stage:#142a45"><h1>Loading</h1></main>
+<div id="patch"></div>
+<script>
+  const canvas = document.querySelector("main");
+  function show(label, color) {
+    canvas.style.setProperty("--stage", color);
+    canvas.firstElementChild.textContent = label;
+  }
+  let step = 0;
+  let reply = 0;
+  let hovered = false;
+  // Firefox can dispatch a trusted boundary crossing without a mousemove
+  // during initial layout. The pointer starts on the right (reference) side.
+  function hover(e) {
+    if (e.isTrusted && step === 0 && !hovered && e.clientX > 0 && e.clientX < innerWidth / 2) {
+      hovered = true;
+      show("Click", "#6f30aa");
+    }
+  }
+  addEventListener("pointerover", hover);
+  addEventListener("mousemove", hover);
+  addEventListener("click", e => {
+    if (e.isTrusted && hovered && step === 0 && e.button === 0 && e.clientX < innerWidth / 2) {
+      step++;
+      show("Type K", "#1856bc");
+    }
+  });
+  addEventListener("keydown", e => {
+    if (!e.isTrusted || e.repeat) return;
+    if (step === 3 && reply < 68) {
+      const large = reply % 2 === 1;
+      if (e.code !== (large ? "KeyL" : "KeyJ") || e.key !== (large ? "l" : "j")) return;
+      const color = `rgb(${16 + 30 * (reply % 8)} ${16 + 28 * Math.floor(reply / 8)} ${238 - 3 * reply})`;
+      document.getElementById("patch").style.background = large ? "transparent" : color;
+      if (large) canvas.style.background = color;
+      reply++;
+      return;
+    }
+    if (step === 1 && e.code === "KeyK" && e.key === "k") {
+      step++;
+      show("Scroll", "#188459");
+    }
+  });
+  addEventListener("scroll", e => {
+    if (e.isTrusted && step === 2 && scrollY > 0) {
+      step++;
+      show("Input verified", "#cd6c21");
+    }
+  }, {passive: true});
+  addEventListener("load", () => {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (step === 0 && !hovered) show("Hover", "#d94160");
+    }));
+  }, {once: true});
+</script>

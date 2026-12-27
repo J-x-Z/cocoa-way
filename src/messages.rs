@@ -28,6 +28,7 @@ pub enum CompositorMessage {
     RootlessBeginMove(smithay::reexports::wayland_server::backend::ObjectId),
     ShowDefaultDisplay,
     OpenPanel(crate::container_mode::PanelPage),
+    MachinesChanged,
     StartupDiagnosticsFinished(crate::startup_diagnostics::Report),
     AppleContainerUpdateAvailable(String),
     AppReleaseChecked {

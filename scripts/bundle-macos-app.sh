@@ -56,7 +56,7 @@ if [[ ! -f "${RESOURCES_DIR}/xkb/rules/evdev" ]]; then
 fi
 
 APP_EXECUTABLES=("${MAIN_BIN}")
-for helper in cocoa-wayctl cocoa-way-mcp cocoa-way-research-mcp; do
+for helper in cocoa-wayctl cocoa-way-mcp cocoa-way-research-mcp cocoa-way-vm; do
     helper_path="${APP_DIR}/Contents/MacOS/${helper}"
     if [[ -f "${helper_path}" ]]; then
         APP_EXECUTABLES+=("${helper_path}")
@@ -165,6 +165,7 @@ version_number() {
 
 MIN_MACOS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${APP_DIR}/Contents/Info.plist")
 for current in "${QUEUE[@]}"; do
+    [[ "$current" != "$APP_DIR/Contents/MacOS/cocoa-way-vm" ]] || continue
     while IFS= read -r required; do
         [[ -n "${required}" ]] || continue
         if [[ $(version_number "${required}") -gt $(version_number "${MIN_MACOS}") ]]; then
@@ -186,8 +187,14 @@ if command -v codesign >/dev/null 2>&1; then
     done < <(find "${FRAMEWORKS_DIR}" -type f -print)
 
     for executable in "${APP_EXECUTABLES[@]}"; do
-        codesign --force --sign - --timestamp=none "${executable}"
+        if [[ "$executable" == "$APP_DIR/Contents/MacOS/cocoa-way-vm" ]]; then
+            codesign --force --sign - --timestamp=none \
+                --entitlements "$(dirname "$0")/../native/machines/entitlements.plist" "$executable"
+        else
+            codesign --force --sign - --timestamp=none "$executable"
+        fi
     done
 
-    codesign --force --deep --sign - --timestamp=none "${APP_DIR}"
+    # Recursive signing would overwrite the VM worker's private entitlement.
+    codesign --force --sign - --timestamp=none "${APP_DIR}"
 fi

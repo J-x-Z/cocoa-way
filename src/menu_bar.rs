@@ -41,6 +41,9 @@ struct DesktopBackgroundMenuState {
 struct NativeMenuState {
     handler: Option<Retained<MenuHandler>>,
     status_item: Option<Retained<NSStatusItem>>,
+    machines: Option<Retained<NSMenu>>,
+    machine_actions: Vec<(isize, crate::machines::Request)>,
+    machine_tag: isize,
     update_item: Option<Retained<NSMenuItem>>,
     update: Option<Version>,
 }
@@ -134,6 +137,30 @@ declare_class!(
         #[method(openDisplays:)]
         fn open_displays(&self, _sender: &AnyObject) {
             open_panel(crate::container_mode::PanelPage::Displays);
+        }
+
+        #[method(openMachines:)]
+        fn open_machines(&self,_sender:&AnyObject){
+            open_panel(crate::container_mode::PanelPage::Machines);
+        }
+
+        #[method(machineShortcut:)]
+        fn machine_shortcut(&self,sender:&AnyObject){
+            let tag:isize=unsafe{msg_send![sender,tag]};
+            let request=NATIVE_MENU.with(|state|state.borrow().machine_actions.iter()
+                .find(|(key,_)|*key==tag).map(|(_,request)|request.clone()));
+            if !request.is_some_and(|req|crate::machines::request(req).is_ok()) {
+                open_panel(crate::container_mode::PanelPage::Machines);
+            }
+        }
+
+        #[method(quitCocoaWay:)]
+        fn quit_cocoa_way(&self,_sender:&AnyObject){
+            let Some(mtm)=MainThreadMarker::new() else {return;};
+            let view=crate::machines::snapshot();
+            if (view.working || view.rows.iter().any(crate::machines::Row::active))
+                && !crate::container_mode::confirm_quit_machines() {return;}
+            unsafe { NSApplication::sharedApplication(mtm).terminate(None); }
         }
 
         #[method(openDiagnostics:)]
@@ -285,6 +312,8 @@ pub fn remove_status_item(mtm: MainThreadMarker) {
             }
         }
         state.handler = None;
+        state.machines = None;
+        state.machine_actions.clear();
         state.update_item = None;
         state.update = None;
     });
@@ -631,9 +660,10 @@ pub fn setup_menu(
         let quit = NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc::<NSMenuItem>(),
             &NSString::from_str(&tr("Quit Cocoa-Way")),
-            Some(sel!(terminate:)),
+            Some(sel!(quitCocoaWay:)),
             &NSString::from_str("q"),
         );
+        quit.setTarget(Some(&handler));
         app_menu.addItem(&quit);
         app_item.setSubmenu(Some(&app_menu));
         root.addItem(&app_item);
@@ -699,6 +729,12 @@ pub fn setup_menu(
         );
         let _: () = msg_send![&*open_container, setTarget: &*handler];
         container_menu.addItem(&open_container);
+        container_menu.addItem(&action_item(
+            &tr("Virtual Machines..."),
+            sel!(openMachines:),
+            &handler,
+            mtm,
+        ));
         container_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         if container_sessions.is_empty() {
@@ -785,7 +821,7 @@ pub fn setup_menu(
         root.addItem(&view_item);
 
         app.setMainMenu(Some(&root));
-        install_status_menu(connections, container_sessions, &handler, &app, mtm);
+        install_status_menu(connections, container_sessions, &handler, mtm);
     }
 }
 
@@ -832,11 +868,64 @@ pub(crate) fn set_update(version: Option<Version>, mtm: MainThreadMarker) {
     }
 }
 
+pub(crate) fn refresh_machines(mtm: MainThreadMarker) {
+    let view = crate::machines::snapshot();
+    NATIVE_MENU.with(|state| {
+        let mut state = state.borrow_mut();
+        let (Some(menu), Some(handler)) = (state.machines.clone(), state.handler.clone()) else {
+            return;
+        };
+        state.machine_actions.clear();
+        unsafe {
+            menu.removeAllItems();
+            menu.addItem(&action_item(
+                &tr("Manage Virtual Machines..."),
+                sel!(openMachines:),
+                &handler,
+                mtm,
+            ));
+            if view.error.is_some()
+                || view
+                    .rows
+                    .iter()
+                    .any(|r| r.state == crate::machines::State::Failed)
+            {
+                menu.addItem(&action_item(
+                    &tr("View machine error..."),
+                    sel!(openMachines:),
+                    &handler,
+                    mtm,
+                ));
+            }
+            for row in &view.rows {
+                let Some(request) = row.shortcut(view.supports(&row.entry) && !view.working) else {
+                    continue;
+                };
+                if state.machine_actions.is_empty() {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                }
+                state.machine_tag = state.machine_tag.wrapping_add(1);
+                let tag = state.machine_tag;
+                let verb = if row.active() {
+                    "Open Console"
+                } else {
+                    "Start"
+                };
+                let label = format!("{}: {}", tr(verb), row.entry.spec.name);
+                let item = action_item(&label, sel!(machineShortcut:), &handler, mtm);
+                item.setTag(tag);
+                item.setEnabled(!view.working);
+                menu.addItem(&item);
+                state.machine_actions.push((tag, request));
+            }
+        }
+    });
+}
+
 unsafe fn install_status_menu(
     connections: &[Connection],
     sessions: &[ContainerSession],
     handler: &MenuHandler,
-    app: &NSApplication,
     mtm: MainThreadMarker,
 ) {
     let menu = NSMenu::new(mtm);
@@ -875,6 +964,15 @@ unsafe fn install_status_menu(
         let item = unsafe { action_item(&tr(title), action, handler, mtm) };
         menu.addItem(&item);
     }
+    let machines = NSMenu::new(mtm);
+    unsafe {
+        machines.setAutoenablesItems(false);
+    }
+    let machines_item = unsafe { label_item(&tr("Virtual Machines"), mtm) };
+    machines_item.setSubmenu(Some(&machines));
+    menu.addItem(&machines_item);
+    NATIVE_MENU.with(|state| state.borrow_mut().machines = Some(machines));
+    refresh_machines(mtm);
     if !connections.is_empty() {
         let submenu = NSMenu::new(mtm);
         for (index, connection) in connections.iter().enumerate() {
@@ -928,10 +1026,7 @@ unsafe fn install_status_menu(
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let quit = unsafe { action_item(&tr("Quit Cocoa-Way"), sel!(terminate:), handler, mtm) };
-    unsafe {
-        quit.setTarget(Some(app));
-    }
+    let quit = unsafe { action_item(&tr("Quit Cocoa-Way"), sel!(quitCocoaWay:), handler, mtm) };
     menu.addItem(&quit);
     let version = NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();

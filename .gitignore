@@ -3,4 +3,23 @@ build/
 .DS_Store
 *.log
 **/.git/
+__pycache__/
+*.pyc
+.build/
+experiments/**/evidence/
+*.ext4
+*.qcow2
+*.vhd
+*.vhdx
+*.vmdk
+*.raw
+*.iso
+*.img
+*.ipsw
+*.sparseimage
+*.sparsebundle/
+*.nvram
+*.p12
+*.mobileprovision
+*.provisionprofile
 

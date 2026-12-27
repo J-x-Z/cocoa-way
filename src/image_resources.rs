@@ -340,7 +340,9 @@ mod tests {
     #[test]
     fn missing_resources_and_relative_executables_fail_clearly() {
         let fixture = Fixture::new();
-        let executable = fixture.file("prefix/bin/cocoa-way", b"fixture");
+        // TMPDIR may itself be under a checkout. Keep the eight-ancestor
+        // source fallback inside the deliberately empty fixture.
+        let executable = fixture.file("a/b/c/d/e/f/g/h/prefix/bin/cocoa-way", b"fixture");
         let error = resolve_example_image_resources_for(&executable).unwrap_err();
         assert!(
             error.contains("share/cocoa-way/container-images") && error.contains("Reinstall"),

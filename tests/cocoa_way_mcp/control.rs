@@ -56,7 +56,7 @@ fn rpc(socket: &Path, method: &str, params: Value, allow_control: bool) -> Value
     .unwrap()
 }
 
-fn route(name: &str, arguments: Value, allow_control: bool) -> ControlRequest {
+fn single_query(name: &str, arguments: Value, allow_control: bool) -> (ControlRequest, Value) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("control.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -95,11 +95,37 @@ fn route(name: &str, arguments: Value, allow_control: bool) -> ControlRequest {
     let request = worker.join().unwrap();
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["isError"], false);
-    assert_eq!(
-        response["result"]["structuredContent"]["data"]["completed"],
-        false
-    );
+    (request, response["result"]["structuredContent"].clone())
+}
+
+fn route(name: &str, arguments: Value, allow_control: bool) -> ControlRequest {
+    let (request, content) = single_query(name, arguments, allow_control);
+    assert_eq!(content["data"]["completed"], false);
     request
+}
+
+#[test]
+fn vm_setup_reads_only_the_machine_inventory() {
+    for enabled in [false, true] {
+        let (request, body) = single_query(
+            "cocoa_way_onboarding",
+            json!({"goal": "virtual-machine"}),
+            enabled,
+        );
+        assert_eq!(request.command, "machines");
+        assert!(request.session.is_none());
+        assert_eq!(body["goal"], "virtual-machine");
+        assert_eq!(body["inventory"]["completed"], false);
+        let steps = body["next_steps"].as_array().unwrap();
+        assert!(steps.iter().any(|step| {
+            step.as_str()
+                .is_some_and(|s| s.contains("preferred resolution") && s.contains("Linux"))
+        }));
+        assert!(steps.iter().any(|step| {
+            step.as_str()
+                .is_some_and(|s| s.contains("shutdown_requested") && s.contains("Force Stop"))
+        }));
+    }
 }
 
 #[test]
@@ -182,6 +208,7 @@ fn cached_read_commands_route_without_selectors_in_both_modes() {
             ("cocoa_way_debug_snapshot", "debug-snapshot"),
             ("cocoa_way_performance", "performance"),
             ("cocoa_way_clipboard", "clipboard"),
+            ("cocoa_way_machines", "machines"),
         ] {
             let request = route(tool, json!({}), enabled);
             assert_eq!(request.command, command);
@@ -201,7 +228,7 @@ fn bounded_actions_route_exactly_to_existing_control_protocol() {
         assert_eq!(request.command, command);
         assert_eq!(request.session.as_deref(), Some(PROFILE));
     }
-    for page in ["applications", "displays", "diagnostics"] {
+    for page in ["applications", "displays", "machines", "diagnostics"] {
         let request = route("cocoa_way_open_panel", json!({"page": page}), true);
         assert_eq!(request.command, "open-panel");
         assert_eq!(request.session.as_deref(), Some(page));
@@ -319,10 +346,19 @@ fn readonly_bypass_and_invalid_arguments_never_reach_socket() {
             true,
         );
     }
+    for enabled in [false, true] {
+        for operation in ["start", "force_stop", "delete"] {
+            reject(
+                json!({"name":"cocoa_way_machines", "arguments":{"action":operation}}),
+                enabled,
+            );
+        }
+    }
     for name in [
         "cocoa_way_debug_snapshot",
         "cocoa_way_performance",
         "cocoa_way_clipboard",
+        "cocoa_way_machines",
         "cocoa_way_status",
     ] {
         for args in [

@@ -38,6 +38,7 @@ mod components;
 mod dashboard;
 mod displays;
 mod glass;
+mod machine_page;
 mod native_layout;
 mod panel_shell;
 mod runtime_quick_controls;
@@ -113,6 +114,7 @@ const NAV_ORBSTACK: usize = 6;
 const NAV_ACTIVITY: usize = 7;
 const NAV_COMMANDS: usize = 8;
 const NAV_RUNNING: usize = 9;
+const NAV_MACHINES: usize = 10;
 
 const PANEL_MIN_WIDTH: f64 = 1000.0;
 const PANEL_MIN_HEIGHT: f64 = 568.0;
@@ -123,6 +125,7 @@ const DETAIL_MIN_WIDTH: f64 = 444.0;
 pub enum PanelPage {
     Applications,
     Displays,
+    Machines,
     Diagnostics,
 }
 
@@ -4715,7 +4718,7 @@ declare_class!(
 
         #[method(windowDidResize:)]
         fn window_did_resize(&self, _notification: &AnyObject) {
-            if displays::relayout() { return; }
+            if displays::relayout() || machine_page::relayout() { return; }
             unsafe {
                 refresh_window_for_resize(Duration::from_millis(16));
             }
@@ -4724,7 +4727,7 @@ declare_class!(
         #[method(windowDidEndLiveResize:)]
         fn window_did_end_live_resize(&self, _notification: &AnyObject) {
             *LAST_RESIZE_REBUILD.lock().unwrap() = None;
-            if displays::relayout() { return; }
+            if displays::relayout() || machine_page::relayout() { return; }
             unsafe {
                 refresh_window_without_focus();
             }
@@ -4742,7 +4745,7 @@ declare_class!(
                 let window = unsafe { &*(window_ptr as *mut NSWindow) };
                 fit_panel_to_visible_screen(window);
             }
-            if !displays::relayout() { unsafe { refresh_window_without_focus(); } }
+            if !displays::relayout() && !machine_page::relayout() { unsafe { refresh_window_without_focus(); } }
         }
 
         #[method(toggleDisplayConnectionDetails:)]
@@ -4883,9 +4886,23 @@ declare_class!(
 
         #[method(reloadContainerMode:)]
         fn reload_container_mode(&self, _sender: &AnyObject) {
+            if *SELECTED_NAV.lock().unwrap() == NAV_MACHINES {
+                machine_page::refresh();
+                return;
+            }
             invalidate_ui_command_cache();
             request_selected_runtime_container_details();
             unsafe { rebuild_window(); }
+        }
+
+        #[method(newVirtualMachine:)]
+        fn new_virtual_machine(&self, _sender: &AnyObject) {
+            machine_page::create();
+        }
+
+        #[method(virtualMachineAction:)]
+        fn machine_action(&self, sender: &AnyObject) {
+            machine_page::dispatch(unsafe { msg_send![sender, tag] });
         }
 
         #[method(createManagedDisplay:)]
@@ -5627,6 +5644,9 @@ declare_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             let selected = tag.max(0) as usize;
             *SELECTED_NAV.lock().unwrap() = selected;
+            if selected == NAV_MACHINES {
+                machine_page::inspect();
+            }
             if !matches!(selected, NAV_SESSIONS | NAV_RUNNING) {
                 *SELECTED_SESSION.lock().unwrap() = None;
             }
@@ -5685,6 +5705,7 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
     let nav = match page {
         PanelPage::Applications => NAV_SESSIONS,
         PanelPage::Displays => NAV_DISPLAYS,
+        PanelPage::Machines => NAV_MACHINES,
         PanelPage::Diagnostics => NAV_ACTIVITY,
     };
     if *SELECTED_NAV.lock().unwrap() != nav {
@@ -5696,7 +5717,28 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
         *DETAIL_SCROLL_VIEW.lock().unwrap() = None;
         *SELECTED_NAV.lock().unwrap() = nav;
     }
+    if nav == NAV_MACHINES {
+        machine_page::inspect();
+    }
     show(sender, mtm);
+}
+
+pub(crate) fn machines_changed() {
+    if *SELECTED_NAV.lock().unwrap() == NAV_MACHINES && panel_is_visible() {
+        unsafe {
+            refresh_window_without_focus();
+        }
+    }
+}
+
+pub(crate) fn confirm_quit_machines() -> bool {
+    machine_page::confirm(
+        "Quit Cocoa-Way?",
+        &tr(
+            "All virtual machines will stop, including paused machines. Unsaved changes may be lost.",
+        ),
+        "Quit Cocoa-Way",
+    )
 }
 
 pub fn show(sender: Sender<CompositorMessage>, mtm: MainThreadMarker) {
@@ -5830,6 +5872,7 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     *SUMMARY_FPS_LABEL.lock().unwrap() = None;
     LIVE_DISPLAY_FPS_LABELS.lock().unwrap().clear();
     displays::clear();
+    machine_page::clear();
     let load_report = container_sessions::load_sessions_report();
     let sessions = load_report.sessions;
     *PROFILE_VIEW.lock().unwrap() = sessions.iter().map(|session| session.id).collect();
@@ -5837,6 +5880,10 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     let handler = unsafe { ensure_handler() };
     let selected_nav = *SELECTED_NAV.lock().unwrap();
 
+    if selected_nav == NAV_MACHINES {
+        machine_page::install(window, sessions.len(), handler, mtm);
+        return;
+    }
     schedule_automatic_profile_validation(&sessions);
     if selected_nav == NAV_DISPLAYS {
         displays::install(window, &sessions, config_error.as_deref(), handler, mtm);
@@ -12025,6 +12072,7 @@ fn nav_title(index: usize) -> &'static str {
         NAV_IMAGES => "Images",
         NAV_VOLUMES => "Volumes",
         NAV_DISPLAYS => "Displays",
+        NAV_MACHINES => "Virtual Machines",
         NAV_APPLE_CONTAINER => "Apple Container",
         NAV_DOCKER => "Docker-compatible",
         NAV_ORBSTACK => "OrbStack",
