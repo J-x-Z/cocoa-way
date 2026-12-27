@@ -12,9 +12,9 @@ driver in existing containers or replaces the Waypipe SSH path.
 | [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Integrated in the development build. The [native helper](native/machines/) has Linux and macOS profiles. The panel's QEMU Windows profiles are separate from the ARM lab below. | Clean-host installer coverage, recovery and device checks. A profile is not a boot or acceleration test. |
 | [CLI](src/bin/cocoa-wayctl.rs) and [MCP](src/bin/cocoa-way-mcp.rs) | Machine inventory, panel entry and offline setup, transport, application and acceleration plans. | Keep diagnostics and capability checks in sync with the runtime. A plan does not install software or start a VM. |
 | [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | Opt-in source kit with native app windows, input and bounded frame delivery. [Guest Tools](guest-tools/) can publish an application catalog. | Broader app, popup, HiDPI, focus, clipboard, audio and reconnect coverage. Keep Smithay and Waypipe as baselines. |
-| [Linux graphics](experiments/gpu-vz-probe/G2/) | ARM64 guest, virtio-gpu/Venus, Metal presentation and a real Vulkan game on one M4. DXVK and Veneer also drew the common D3D11 scene offscreen under FEX/Wine. | Visible x64 Windows games, Proton, D3D12, controllers, audio, mouse capture and sustained-load testing. No Steam compatibility claim. |
-| [Windows ARM lab](tests/hvf/windows/) | Booted WinPE and a persistent Windows 11 ARM64 test system via [BridgeVM](https://github.com/Ketchio-dev/bridgevm/tree/e505c35acb14c782d678617199ea2156289d93dd) and [local HVF patches](native/hvf/patches/). Native ARM64 and x64 D3D11 ran using **WARP**. | Hardware-backed WDDM, DXGI through to Metal, driver recovery, networking, audio and full guest integration. This is not the panel's QEMU path. |
-| [Neptune / DXMT](experiments/windows-graphics/neptune/coast/) | Local macOS replay and the control rendered matching checkpoints. [Driver inspection](experiments/windows-graphics/driver/) is separate. | Run the same commands across a live guest boundary. Local replay is not Windows acceleration. |
+| [Linux graphics](experiments/gpu-vz-probe/G2/) | ARM64, virtio-gpu/Venus, Metal and a real Linux Vulkan game. DXVK and Veneer drew Coast offscreen. FEX/Wine + DXVK also reached a visible x64 D3D11 window in the lab. | Repeat with real x64 games, Proton, D3D12, sound, controllers and capture. No Steam compatibility claim. |
+| [Windows ARM lab](tests/hvf/windows/) | WinPE and a persistent Windows 11 ARM64 test system booted with [BridgeVM](https://github.com/Ketchio-dev/bridgevm/tree/e505c35acb14c782d678617199ea2156289d93dd) and [local HVF patches](native/hvf/patches/). WARP is a software control, not the only path tested. | Driver recovery, reliable default adapter selection, networking, audio and guest integration. Not the panel's QEMU path. |
+| [Neptune / DXMT](experiments/windows-graphics/neptune/coast/) | Beyond local replay: the lab ran ARM64 and x64 D3D11 on VirtIO 1af4:1050 and tracked a visible x64 guest swapchain to Mac Metal presentation. | Diagnose time in Present and DWM. The custom driver setup and temporary primary-display switch are not shipped features. |
 | [DMA-BUF and shared resources](experiments/dmabuf/README.md) | Real PRIME slot, host Vulkan buffer and Metal texture verified across a VM. Direct DMA-BUF image import blocked on the tested stock driver. | A compatible ICD, producer fences, multiple in-flight resources, reset tests and actual window pacing. |
 | [AetherLang](native/aether-pins.json) | Optional SDK checks, workload comparisons and [D9 scheduling replay](scripts/aether-d9.py). No SDK needed for the normal application. | Compare against native code with the same queue limits. A replay with impossible completion times must stop, not manufacture timestamps. |
 
@@ -68,13 +68,47 @@ FEX + Wine 11 runs with DXVK and Veneer matched one another offscreen.
 Their nonuniform pixel counts matched Windows, but the hashes differed.
 These results do not establish a faster Windows gaming route.
 
+### Visible x64 D3D11 on both guests
+
+The [paced variant](experiments/windows-graphics/coast-paced/) ran on the same
+M4, one VM at a time. Same x64 binary, 960 x 540, 30 Hz producer target,
+sync interval 0, 301 frames and six GPU readbacks. Windows used Metal FIFO
+depth 1; Linux used its normal Wayland window presenter.
+All runs returned 301 successful Presents. **That is not a display count.**
+Each host matched a source marker to the first nonzero Metal `presentedTime`
+of its drawable. The count covers the entire run; rates and intervals
+exclude source IDs 0 through 59.
+
+| Guest and viewer | IDs presented | Guest returns/s | Display FPS / 1% low | Display interval P50 / P95 / P99 (ms) |
+| --- | ---: | ---: | ---: | --- |
+| Windows 11 ARM64, input-only refresh boost | 186/301 | 12.04 | 7.58 / 2.83 | 106.71 / 200.07 / 306.78 |
+| Windows 11 ARM64, motion-aware viewer | 300/301 | 11.55 | 11.50 / 6.82 | 80.03 / 106.71 / 120.04 |
+| Arch ARM64, FEX + Wine 11 + DXVK 2.6 + Venus / MoltenVK | 301/301 | 30.00 | 29.99 / 24.99 | 26.68 / 40.02 / 40.02 |
+
+**What changed on Windows:** the [console](native/hvf/console/WindowsConsole.swift)
+could fall back to 100 ms reads when the guest was animating without input.
+It now follows consecutive publications at display cadence without requesting
+extra guest work. The guest did not get faster: median time inside Present
+was still 65.02 ms. One source ID was unobserved; that alone cannot tell us
+where it went. These are not input-to-photon measurements.
+
+**Scope:** the Windows lab (4 vCPU, 4 GiB) used Neptune / DXMT with VirtIO
+temporarily set as primary; both test runs restored the original layout.
+The Linux lab (2 vCPU, 2 GiB) needed a private Wayland listener and a bounded
+command-pool handover. Each backend produced six distinct pixel hashes; they
+were not bit-identical across backends. The branch contains the workload,
+[Linux viewer instrumentation](graphics/surface-metal/src/bin/cocoa-way-viewer/receipt.rs),
+analysis tools and console fix, not the full lab provisioning or capture setup.
+These short, differently provisioned runs do not rank games or operating systems.
+
 ## Where to contribute
 
 1. **Shared memory:** compare the same producer on a different driver using the
    [capability probe](experiments/dmabuf/caps.c) before implementing another importer.
    Report the exact format, usage, modifier, ownership transitions and release fence.
-2. **Visible workloads:** take Coast through a real swapchain on both guests.
-   Include the selected adapter, checkpoint differences and actual presentation times.
+2. **Visible workloads:** isolate Windows Present stalls with the paced scene,
+   or reproduce the same workload on another adapter. Report guest calls and
+   host presentations separately. A real x64 game on both paths is still open.
 3. **Usability:** try the source kit with a different Linux app or compositor.
    Capture the smallest failing focus, resizing or reconnect sequence.
 4. **Packaging:** make lab inputs reproducible from their upstream sources without

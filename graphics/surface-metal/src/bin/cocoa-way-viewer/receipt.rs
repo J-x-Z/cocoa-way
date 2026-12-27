@@ -1,0 +1,348 @@
+//! Optional run-virtio observation. No additional drawable callbacks, GPU work
+//! or event-loop wakeups. Keep only the small Metal receipts, never textures.
+mod marker;
+
+use cocoa_way_surface_metal::Presentation;
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io::{self, Write},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const MAX_PENDING: usize = 128;
+const MAX_SAMPLES: usize = 65_536;
+
+fn enabled(args: &[OsString]) -> bool {
+    args == [
+        "run-virtio",
+        "--pointer",
+        "--on-demand",
+        "--presentation-receipt",
+    ]
+}
+
+pub fn parse(args: &[OsString]) -> (&[OsString], Option<Report>) {
+    let coast = args.last().is_some_and(|s| s == "--coast-marker");
+    let base = &args[..args.len() - usize::from(coast)];
+    if !enabled(base) {
+        return (args, None);
+    }
+    let mut report = Report::default();
+    report.stats.marker = coast.then(Box::default);
+    (&base[..base.len() - 1], Some(report))
+}
+
+#[derive(Clone, Default)]
+pub struct Counter(Arc<AtomicU64>);
+
+impl Counter {
+    // On the image thread, before AppKit dispatch. Excludes cursors, geometry
+    // and unmaps, but includes popups and updates later retained or coalesced.
+    pub fn received(&self) -> f64 {
+        let rx = objc2_quartz_core::CACurrentMediaTime();
+        self.0.fetch_add(1, Ordering::Relaxed);
+        rx
+    }
+}
+
+// One per successfully uploaded root in its own View. All presentations of
+// that root serial share this record, including late callbacks after unmap.
+pub struct Frame {
+    serial: u64,
+    rx: f64,
+    marker: Option<u16>,
+    shown: Cell<bool>,
+    sample: Cell<Option<usize>>,
+}
+
+impl Frame {
+    pub fn new(serial: u64, rx: f64, marker: Option<u16>) -> Rc<Self> {
+        Rc::new(Self {
+            serial,
+            rx,
+            marker,
+            shown: Cell::new(false),
+            sample: Cell::new(None),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub counter: Counter,
+    pending: Vec<(Presentation, Option<Rc<Frame>>)>,
+    stats: Stats,
+}
+
+impl Report {
+    // Inspect once, before retain/coalescing or any Metal upload retries.
+    pub fn observe(&mut self, update: &crate::Update) -> Option<u16> {
+        let marker = self.stats.marker.as_mut()?;
+        let image = update.rx.image(update.commit.surface)?;
+        if image.serial != update.commit.serial {
+            return None;
+        }
+        marker.receive(image.desc, image.bytes(), update.received?)
+    }
+
+    pub fn submitted(&mut self, receipt: Presentation, source: Option<&Rc<Frame>>) {
+        self.stats.submitted += 1;
+        self.collect();
+        if self.pending.len() == MAX_PENDING {
+            // Never stall or throttle presentation to make room for diagnostics.
+            self.stats.overflow += 1;
+            return;
+        }
+        let frame = source.filter(|f| f.serial == receipt.serial).cloned();
+        self.pending.push((receipt, frame));
+    }
+
+    fn collect(&mut self) {
+        self.pending.retain(|(receipt, frame)| {
+            if receipt.is_pending() {
+                return true;
+            }
+            // Requires a completed Metal command AND finite positive presentedTime.
+            self.stats
+                .returned(frame.as_deref(), receipt.presented_time());
+            false
+        });
+    }
+
+    pub fn emit(mut self) {
+        let end = Instant::now() + Duration::from_millis(32);
+        loop {
+            self.collect();
+            let left = end.saturating_duration_since(Instant::now());
+            if self.pending.is_empty() || left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(1)));
+        }
+        let _ = self.write_lines(io::stdout().lock());
+    }
+
+    fn write_lines(mut self, mut out: impl Write) -> io::Result<()> {
+        if let Some(marker) = self.stats.marker.take() {
+            writeln!(out, "{}", marker.json())?;
+        }
+        let line = self
+            .stats
+            .json(self.counter.0.load(Ordering::Relaxed), self.pending.len());
+        writeln!(out, "{line}")
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    marker: Option<Box<marker::Track>>,
+    submitted: u64,
+    nonzero: u64,
+    unique: u64,
+    overflow: u64,
+    samples: Vec<u64>,
+    truncated: bool,
+}
+
+impl Stats {
+    fn returned(&mut self, frame: Option<&Frame>, time: Option<f64>) {
+        let Some(time) = time.filter(|t| t.is_finite() && *t > 0.) else {
+            return;
+        };
+        self.nonzero += 1;
+        let Some(frame) = frame else { return };
+        if !frame.shown.replace(true) {
+            self.unique += 1;
+        }
+        if !frame.rx.is_finite() || frame.rx <= 0. || time < frame.rx {
+            return;
+        }
+        if let (Some(marker), Some(n)) = (&mut self.marker, frame.marker) {
+            marker.presented(n, frame.rx, time);
+        }
+        let Ok(delta) = Duration::try_from_secs_f64(time - frame.rx) else {
+            return;
+        };
+        let Ok(ns) = u64::try_from(delta.as_nanos()) else {
+            return;
+        };
+        if let Some(i) = frame.sample.get() {
+            // Completion order need not be presentation order.
+            self.samples[i] = self.samples[i].min(ns);
+        } else if self.samples.len() < MAX_SAMPLES {
+            frame.sample.set(Some(self.samples.len()));
+            self.samples.push(ns);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn json(mut self, received: u64, pending: usize) -> String {
+        self.samples.sort_unstable();
+        let n = self.samples.len();
+        let rank = |p: usize| {
+            if n == 0 {
+                "null".to_owned()
+            } else {
+                self.samples[(p * n).div_ceil(100) - 1].to_string()
+            }
+        };
+        format!(
+            concat!(
+                r#"{{"event":"g2_app_presented","surface_frames":{},"mtl_submitted":{},"#,
+                r#""presented_nonzero":{},"presented_missing":{},"unique_presented":{},"#,
+                r#""receipt_pending":{},"receipt_overflow":{},"rx_to_presented_samples":{},"#,
+                r#""rx_to_presented_truncated":{},"rx_to_presented_p50_ns":{},"#,
+                r#""rx_to_presented_p95_ns":{},"rx_to_presented_p99_ns":{}}}"#
+            ),
+            received,
+            self.submitted,
+            self.nonzero,
+            self.submitted - self.nonzero,
+            self.unique,
+            pending,
+            self.overflow,
+            n,
+            self.truncated,
+            rank(50),
+            rank(95),
+            rank(99)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_explicit_interactive_invocation_is_observed() {
+        let accepts = |args: &str| {
+            enabled(
+                &args
+                    .split_whitespace()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let run = "run-virtio --pointer --on-demand";
+        assert!(!accepts(run));
+        assert!(accepts(&format!("{run} --presentation-receipt")));
+        for args in [
+            "run-fds --pointer --on-demand --presentation-receipt",
+            "--check-game-one --pointer --on-demand --presentation-receipt",
+            "run-virtio --pointer --presentation-receipt --on-demand",
+            "run-virtio --pointer --on-demand --presentation-receipt --presentation-receipt",
+        ] {
+            assert!(!accepts(args));
+        }
+    }
+
+    #[test]
+    fn marker_is_a_final_opt_in_and_prints_one_line_before_the_receipt() {
+        let base = "run-virtio --pointer --on-demand";
+        let flags = "--presentation-receipt --coast-marker";
+        let args = |s: &str| s.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        for bad in [
+            format!("{base} --coast-marker"),
+            format!("{base} --coast-marker --presentation-receipt"),
+            format!("{base} {flags} --coast-marker"),
+            format!("run-fds --pointer --on-demand {flags}"),
+            format!("--check-game-one --pointer --on-demand {flags}"),
+        ] {
+            let invalid = args(&bad);
+            let (rest, report) = parse(&invalid);
+            assert_eq!(rest, invalid);
+            assert!(report.is_none());
+        }
+        let output = |suffix: &str| {
+            let argv = args(&format!("{base} {suffix}"));
+            let (rest, report) = parse(&argv);
+            assert_eq!(rest, args(base));
+            let mut bytes = Vec::new();
+            report.unwrap().write_lines(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let plain = output("--presentation-receipt");
+        assert_eq!(plain.lines().count(), 1);
+        assert!(plain.starts_with(r#"{"event":"g2_app_presented","#));
+        let empty = r#"{"event":"g2_app_marker","marker_v":1,"matched":0,"shown":""}"#;
+        assert_eq!(output(flags), format!("{empty}\n{plain}"));
+    }
+
+    #[test]
+    fn no_presented_time_means_no_samples_or_implicit_success() {
+        let mut stats = Stats {
+            submitted: 7,
+            overflow: 1,
+            ..Stats::default()
+        };
+        let frame = Frame::new(1, 10., None);
+        for time in [
+            None,
+            Some(0.),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-1.),
+        ] {
+            stats.returned(Some(&frame), time);
+        }
+        assert_eq!(
+            stats.json(11, 1),
+            concat!(
+                r#"{"event":"g2_app_presented","surface_frames":11,"mtl_submitted":7,"#,
+                r#""presented_nonzero":0,"presented_missing":7,"unique_presented":0,"#,
+                r#""receipt_pending":1,"receipt_overflow":1,"rx_to_presented_samples":0,"#,
+                r#""rx_to_presented_truncated":false,"rx_to_presented_p50_ns":null,"#,
+                r#""rx_to_presented_p95_ns":null,"rx_to_presented_p99_ns":null}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn redraws_share_the_earliest_display_but_not_other_windows() {
+        let mut stats = Stats::default();
+        let a = Frame::new(9, 1., None);
+        let b = Frame::new(9, 2., None);
+        stats.returned(Some(&a), Some(1.050));
+        stats.returned(Some(&b), Some(2.020));
+        stats.returned(Some(&a), Some(1.010));
+        stats.returned(Some(&a), Some(1.100));
+        stats.returned(Some(&Frame::new(10, 5., None)), Some(4.));
+        stats.returned(None, Some(8.));
+        assert_eq!((stats.nonzero, stats.unique), (6, 3));
+        assert_eq!(stats.samples, [10_000_000, 20_000_000]);
+    }
+
+    #[test]
+    fn flat_line_uses_integer_nearest_ranks_and_bounded_storage() {
+        let mut stats = Stats {
+            submitted: u64::MAX,
+            ..Stats::default()
+        };
+        for serial in (1..=100).rev() {
+            stats.returned(
+                Some(&Frame::new(serial, 1., None)),
+                Some(1. + serial as f64 / 1000.),
+            );
+        }
+        let line = stats.json(u64::MAX, 0);
+        assert!(line.len() < 4096 && !line.contains('\n'));
+        assert!(line.ends_with(concat!(
+            r#""rx_to_presented_p50_ns":50000000,"rx_to_presented_p95_ns":95000000,"#,
+            r#""rx_to_presented_p99_ns":99000000}"#,
+        )));
+        let mut full = Stats {
+            samples: vec![1; MAX_SAMPLES],
+            ..Stats::default()
+        };
+        full.returned(Some(&Frame::new(1, 1., None)), Some(2.));
+        assert!(full.truncated && full.samples.len() == MAX_SAMPLES);
+    }
+}

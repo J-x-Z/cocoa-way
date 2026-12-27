@@ -46,6 +46,8 @@ fn fail() -> io::Error {
 /// The Receiver holds one authoritative raster. Ownership moves, never the pixels.
 pub struct Update {
     pub commit: Commit,
+    pub received: Option<f64>,
+    pub marker: Option<u16>,
     pub wire_rx: (u64, u64),
     pub damage: Damage,
     pub rx: Box<Receiver>,
@@ -232,7 +234,12 @@ impl Ports {
         crate::clipboard::Exchange::new(self.link, port, proxy.clone(), fixture).map(Some)
     }
 
-    pub fn start(self, proxy: &Proxy, outlet: Option<metrics::Outlet>) -> io::Result<Sender> {
+    pub fn start(
+        self,
+        proxy: &Proxy,
+        outlet: Option<metrics::Outlet>,
+        counter: Option<crate::receipt::Counter>,
+    ) -> io::Result<Sender> {
         let link = self.link;
         let shared = Arc::new(Pipe {
             outlet,
@@ -267,7 +274,7 @@ impl Ports {
         };
         let progress = shared.clone();
         spawn(proxy, "cw-images", move |p| {
-            frames(surface, &p, &progress, link.cursor_images())
+            frames(surface, &p, &progress, link.cursor_images(), counter)
         })?;
         Ok(Sender(shared))
     }
@@ -292,6 +299,7 @@ fn frames(
     proxy: &Proxy,
     progress: &Pipe,
     pointer: bool,
+    counter: Option<crate::receipt::Counter>,
 ) -> io::Result<()> {
     let mut rx = Box::new(Receiver::new(lane.session(), 32 << 20).map_err(|_| fail())?);
     let (credit, returns) = sync_channel(1);
@@ -330,7 +338,7 @@ fn frames(
                         "too many simultaneous application windows",
                     ));
                 }
-                update = Some(c);
+                update = Some((c, counter.as_ref().map(|r| r.received())));
             }
             Change::Destroyed(k) => unmap = mapped.take(&k),
             Change::Popup(key, position) if mapped.contains(&key) => {
@@ -347,7 +355,7 @@ fn frames(
         }
         let mut dirty = Damage::Full;
         rx.copy_frame(|frame, _| {
-            if let Some(c) = update
+            if let Some((c, _)) = update
                 && let Some(layer) = frame.layers.iter().find(|l| l.key == c.surface)
             {
                 dirty = layer.damage.clone();
@@ -355,9 +363,11 @@ fn frames(
             Ok(())
         })
         .map_err(|_| fail())?;
-        if let Some(commit) = update {
+        if let Some((commit, received)) = update {
             let image = Update {
                 commit,
+                received,
+                marker: None,
                 wire_rx: traffic.wire_rx,
                 damage: dirty,
                 rx,

@@ -25,6 +25,7 @@ mod pair;
 mod png_clip;
 mod pointer;
 mod qt_check;
+mod receipt;
 mod routing;
 mod tree_check;
 mod view;
@@ -154,6 +155,7 @@ struct Viewer {
     seat: Seat,
     grab: Option<capture::Capture>,
     check: Option<check::Check>,
+    receipt: Option<receipt::Report>,
     clipboard: Option<clipboard::Exchange>,
     deadline: Option<Instant>,
     end: Option<(u64, u64)>,
@@ -323,10 +325,13 @@ impl Viewer {
                 ack.try_send(())
                     .map_err(|_| Error::other("placement receiver closed"))?;
             }
-            Notice::Image(image) => {
+            Notice::Image(mut image) => {
                 let c = image.commit;
                 if let Some(p) = image.rx.popup(c.surface) {
                     return self.show_menu(image, p);
+                }
+                if let Some(report) = &mut self.receipt {
+                    image.marker = report.observe(&image);
                 }
                 let check = self.check.is_some();
                 let created = !self.windows.contains_key(&c.surface);
@@ -594,6 +599,8 @@ impl Viewer {
                         qa.submitted(receipt, c.surface)?;
                     }
                     qa.live_resize(v)?;
+                } else if let (Some(report), Some(receipt)) = (&mut self.receipt, receipt) {
+                    report.submitted(receipt, v.received.as_ref());
                 }
             }
             _ => {}
@@ -773,6 +780,7 @@ impl ApplicationHandler<Notice> for Viewer {
 fn main() -> io::Result<()> {
     let entered = objc2_quartz_core::CACurrentMediaTime();
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let (args, receipt) = receipt::parse(&args);
     let demand = args.last().is_some_and(|s| s == "--on-demand");
     let args = &args[..args.len() - usize::from(demand)];
     if demand && args == ["--check-game-receive", "--pointer"] {
@@ -838,7 +846,7 @@ fn main() -> io::Result<()> {
     if text && qa && !clipboard.as_ref().is_some_and(|c| c.png == png) {
         return Err(Error::other("clipboard not negotiated"));
     }
-    let input = ports.start(&proxy, outlet)?;
+    let input = ports.start(&proxy, outlet, receipt.as_ref().map(|r| r.counter.clone()))?;
     // Compile the pipelines while the client starts, not while the first
     // surface holds the only receiver credit. Retain lazy creation on failure.
     let first_gpu = if panel {
@@ -870,10 +878,15 @@ fn main() -> io::Result<()> {
                     16
                 })
         }),
+        receipt,
         end: None,
         error: None,
     };
-    el.run_app(&mut viewer).map_err(Error::other)?;
+    let result = el.run_app(&mut viewer);
+    if let Some(report) = viewer.receipt.take() {
+        report.emit();
+    }
+    result.map_err(Error::other)?;
     viewer.error.map_or(Ok(()), Err)
 }
 

@@ -35,7 +35,7 @@ pub fn receive(mut ports: crate::Ports) -> io::Result<()> {
     use std::time::{Duration, Instant};
     ports.receiver_mode()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(16);
-    let input = ports.start(&Proxy::Receiver(tx), None)?;
+    let input = ports.start(&Proxy::Receiver(tx), None, None)?;
     let deadline = Instant::now() + Duration::from_secs(56);
     let mut qa = Check::default();
     loop {

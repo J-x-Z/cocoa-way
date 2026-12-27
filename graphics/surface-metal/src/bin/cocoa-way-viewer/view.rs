@@ -37,6 +37,7 @@ pub struct View {
     // Host presentation epoch, not the guest commit serial. Redrawing the
     // same image after exposure or a geometry change gets a fresh budget.
     pub revision: u64,
+    pub received: Option<std::rc::Rc<crate::receipt::Frame>>,
     pending: Option<Update>,
     dirty: bool,
     ready: bool,
@@ -153,6 +154,7 @@ impl View {
             present_wait: false,
             strict: check,
             size: Size { w: 0, h: 0 },
+            received: None,
             pending: None,
             menus: Menus::default(),
             revision: 0,
@@ -281,6 +283,16 @@ impl View {
             };
             match target.submit(image, &frame.damage) {
                 Ok(submission) => {
+                    // Retains, overlays and retries still draw the previous root texture.
+                    if frame.commit.surface == root
+                        && let Some(rx) = frame.received
+                    {
+                        self.received = Some(crate::receipt::Frame::new(
+                            submission.serial,
+                            rx,
+                            frame.marker,
+                        ));
+                    }
                     self.revision += 1;
                     self.ready = true;
                     frame.release(crate::metrics::Applied::Upload(submission.uploaded_bytes))?;
