@@ -1,8 +1,13 @@
 # Cocoa-Way
 
+> **3.0 development branch** · [Roadmap and measured results](ROADMAP.md) · [DMA-BUF lab](experiments/dmabuf/README.md)
+>
+> This is source for contributors, not a 3.0 release. For normal use, see
+> [main](https://github.com/J-x-Z/cocoa-way/tree/main) or the [stable downloads](https://github.com/J-x-Z/cocoa-way/releases/latest).
+
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-2.1.6-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
+[![Stable version](https://img.shields.io/badge/stable-2.1.6-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
 [![Build Status](https://github.com/J-x-Z/cocoa-way/actions/workflows/release.yml/badge.svg)](https://github.com/J-x-Z/cocoa-way/actions)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -90,10 +95,14 @@ The app bundle declares the minimum macOS version required by its bundled native
 
 ```bash
 brew install libxkbcommon pkg-config
-git clone https://github.com/J-x-Z/cocoa-way.git
+git clone --branch dev/3.0 https://github.com/J-x-Z/cocoa-way.git
 cd cocoa-way
 cargo build --release
 ```
+
+For the optional **Virtual Machines** panel on a supported Mac running macOS 13 or later, also run `bash scripts/build-vm-helper.sh target/release/cocoa-way-vm`. Use a host-native Linux EFI installer ISO or, on Apple silicon, a compatible macOS restore IPSW. Neither needs a container runtime or Waypipe. Experimental Windows profiles require local QEMU and a matching ISO. They are offline, without TPM or Secure Boot, and are **not** a verified Windows 11 or GPU solution.
+
+`cocoa-wayctl machine-plan` lists media requirements; `machines` reports the last probe, not a boot guarantee. Use `app-plan` and `guest-desktops` for compatibility guidance. For developers, `acceleration-plan` describes optional workload comparisons and `acceleration-check systems DIR` verifies a local SDK without executing it. No SDK is needed for the default build.
 
 `waypipe-darwin` is required on the Mac for transported applications. We recommend [Waypipe-Darwin 0.11.3](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.3-darwin.1). The Linux host or GUI-ready container image also needs a compatible Waypipe server.
 
@@ -250,11 +259,9 @@ waypipe ssh -o StreamLocalBindUnlink=yes user@host application
 - Continue refining GUI behavior and improving Cocoa-Way's responsiveness and runtime efficiency.
 - Continue closing the remaining integration gaps toward a WSLg-like experience for Linux applications on macOS.
 
-### Toward Cocoa-Way 3.0.0
-
-Preparations for Cocoa-Way 3.0.0 are underway, with Vulkan integration and a more modular rendering architecture as the next major focus. The goal is a stronger foundation for native presentation, efficient host/guest communication, and future acceleration backends.
-
-Vulkan support is not included in this release. Guest GPU acceleration and game compatibility remain research goals, not promises of hardware passthrough or current capabilities.
+See the [3.0 roadmap](ROADMAP.md) for the VM manager, native app windows,
+Linux and Windows graphics, current results, and work that needs a contributor.
+The guest graphics labs are opt-in and separate from the default Metal renderer.
 
 ## Development
 
