@@ -2,6 +2,30 @@ import CoreGraphics
 import Darwin
 import Foundation
 
+/// Only input can request RAMFB work. New publications without input (e.g. a
+/// VirtIO animation) can keep the display link reading, never writing BREQ.
+struct ScanoutCadence {
+    private var demandUntil = 0.0
+    private var motionUntil = 0.0
+    private var previousFrame: Double?
+
+    mutating func input(at now: Double) {
+        demandUntil = now + 0.5
+    }
+
+    // Called once per complete, changed sequence. One isolated update such as
+    // a blinking caret must not start a display-rate polling loop.
+    mutating func received(at now: Double) {
+        if let last = previousFrame, now - last <= 0.2 {
+            motionUntil = now + 0.2
+        }
+        previousFrame = now
+    }
+
+    func demandsFrame(at now: Double) -> Bool { now < demandUntil }
+    func followsMotion(at now: Double) -> Bool { now < max(motionUntil, demandUntil) }
+}
+
 /// One BVFB scanout. Only an interactive console can negotiate the request word.
 public final class BridgeSurface: Sendable {
     public enum Failure: Error, Equatable {

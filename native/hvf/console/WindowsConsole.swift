@@ -202,7 +202,7 @@ private struct WindowsRun: Sendable {
     private let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     private var reading = false
     private var refresh: CADisplayLink?
-    private var responsiveUntil = 0.0
+    private var cadence = ScanoutCadence()
     private var active = false
     private var closing = false
     private var failed = false
@@ -323,8 +323,8 @@ private struct WindowsRun: Sendable {
     private func boost() {
         guard !closing, !failed else { return }
         let now = CACurrentMediaTime()
-        let wake = now >= responsiveUntil || refresh?.isPaused == true
-        responsiveUntil = now + 0.5
+        let wake = !cadence.demandsFrame(at: now) || refresh?.isPaused == true
+        cadence.input(at: now)
         if wake {
             refresh?.isPaused = false
             sample(demand: true)
@@ -332,9 +332,10 @@ private struct WindowsRun: Sendable {
     }
 
     @objc private func refreshTick(_ sender: CADisplayLink) {
-        guard !closing, !failed, CACurrentMediaTime() < responsiveUntil,
+        let now = CACurrentMediaTime()
+        guard !closing, !failed, cadence.followsMotion(at: now),
               window.occlusionState.contains(.visible) else { sender.isPaused = true; return }
-        sample(demand: true)
+        sample(demand: cadence.demandsFrame(at: now))
     }
 
     @objc private func tick() {
@@ -344,7 +345,7 @@ private struct WindowsRun: Sendable {
             fail("No complete frame in display.fb after 60 seconds.")
             return
         }
-        if refresh?.isPaused != false { sample(demand: CACurrentMediaTime() < responsiveUntil) }
+        if refresh?.isPaused != false { sample(demand: cadence.demandsFrame(at: CACurrentMediaTime())) }
     }
 
     private func sample(demand: Bool) {
@@ -377,6 +378,11 @@ private struct WindowsRun: Sendable {
             }
             let useMetal = view.overlay == nil && metal?.isEnabled == true
             try view.accept(frame, redraw: !useMetal)
+            let now = CACurrentMediaTime()
+            cadence.received(at: now)
+            if refresh?.isPaused == true, cadence.followsMotion(at: now), window.occlusionState.contains(.visible) {
+                refresh?.isPaused = false
+            }
             if useMetal {
                 if metal?.present(frame) != true { view.needsDisplay = true }
             } else {

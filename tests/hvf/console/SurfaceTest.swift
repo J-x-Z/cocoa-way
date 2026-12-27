@@ -47,7 +47,28 @@ enum SurfaceTest {
                                    0, 0, 255, 255, 255, 255, 255, 255]))
     }
 
+    static func checkCadence() {
+        var cadence = ScanoutCadence()
+        for t in [1.0, 1.5, 2.0] {
+            cadence.received(at: t)
+            precondition(!cadence.followsMotion(at: t))
+        }
+        for i in 1...24 {
+            let now = 2.0 + Double(i) / 12
+            cadence.received(at: now)
+            precondition(cadence.followsMotion(at: now) && !cadence.demandsFrame(at: now))
+        }
+        precondition(!cadence.followsMotion(at: 4.21))
+        cadence.input(at: 5)
+        precondition(cadence.demandsFrame(at: 5.49) && cadence.followsMotion(at: 5.49))
+        cadence.received(at: 5.4)
+        cadence.received(at: 5.49)
+        precondition(cadence.followsMotion(at: 5.51) && !cadence.demandsFrame(at: 5.51))
+        precondition(!cadence.followsMotion(at: 5.7))
+    }
+
     static func main() throws {
+        checkCadence()
         let fm = FileManager.default
         let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
             .appendingPathComponent("fixtures-\(UUID().uuidString)", isDirectory: true)
