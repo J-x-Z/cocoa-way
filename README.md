@@ -1,5 +1,8 @@
 # Cocoa-Way
 
+> [!IMPORTANT]
+> **Cocoa-Way 3.0 is under active development on [`dev/3.0`](https://github.com/J-x-Z/cocoa-way/tree/dev/3.0), with major breaking changes to the rendering and transport architecture; `main` remains the stable 2.x branch, so please coordinate substantial changes intended for upstream before starting work.**
+
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-2.1.6-green.svg)](https://github.com/J-x-Z/cocoa-way/releases)
