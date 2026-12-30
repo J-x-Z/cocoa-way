@@ -83,6 +83,8 @@ enum Notice {
     Retry(Key),
     ResizeReady(Key, u64),
     ModeChanged(Key),
+    #[cfg(feature = "display-credit")]
+    ScreenChanged(Key),
     PresentReady(Key),
     Finished {
         sent: u64,
@@ -292,6 +294,14 @@ impl Viewer {
                     .ready(ready)?;
                 self.finish_panel()?;
             }
+            #[cfg(feature = "display-credit")]
+            Notice::ScreenChanged(key) => {
+                if self.end.is_none()
+                    && let Some(window) = self.windows.get_mut(&key)
+                {
+                    window.view.screen_changed();
+                }
+            }
             Notice::ModeChanged(key) => {
                 #[cfg(feature = "game-session")]
                 if self.end.is_none() && self.focus_within(key).is_some() {
@@ -454,6 +464,8 @@ impl Viewer {
                         drawables,
                         self.demand,
                         (gpu, self.first_window.take()),
+                        #[cfg(feature = "display-credit")]
+                        (&self.proxy, c.surface),
                     )?;
                     if cube_check::OPEN.get().is_some() {
                         println!("CW_CUBE_TARGET {} {}", view.size.w, view.size.h);

@@ -21,6 +21,43 @@ use std::{
 };
 use winit::{dpi::LogicalSize, event_loop::ActiveEventLoop, window::Window};
 
+// A move between equal-scale screens need not resize the window. Observe
+// AppKit's screen handoff, not every coordinate along a live drag.
+#[cfg(feature = "display-credit")]
+struct ScreenWatch(Retained<objc2_foundation::NSObject>);
+
+#[cfg(feature = "display-credit")]
+impl ScreenWatch {
+    fn new(view: &NSView, (proxy, key): (&Proxy, Key)) -> Option<Self> {
+        let window = view.window()?;
+        let proxy = proxy.clone();
+        let notify = block2::RcBlock::new(
+            move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                let _ = proxy.send_event(Notice::ScreenChanged(key));
+            },
+        );
+        // SAFETY: observe this window only; the callback owns no view or layer.
+        let token = unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter()
+                .addObserverForName_object_queue_usingBlock(
+                    Some(objc2_app_kit::NSWindowDidChangeScreenNotification),
+                    Some(&window),
+                    None,
+                    &notify,
+                )
+        };
+        Some(Self(token))
+    }
+}
+
+#[cfg(feature = "display-credit")]
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        // SAFETY: unregister the retained token before View drops its window.
+        unsafe { objc2_foundation::NSNotificationCenter::defaultCenter().removeObserver(&self.0) }
+    }
+}
+
 // The GPU releases its source lease independently. Only small callback
 // records are kept here, in submission order, never a drawable or image.
 #[cfg(feature = "display-credit")]
@@ -28,6 +65,7 @@ struct Sample {
     receipt: Presentation,
     offers: u64,
     limit: Instant,
+    learn: bool,
 }
 
 #[cfg(feature = "display-credit")]
@@ -41,15 +79,45 @@ struct Admission {
 
 #[cfg(feature = "display-credit")]
 impl Admission {
+    fn period(window: &Window) -> u64 {
+        window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .and_then(|hz| 1_000_000_000_000u64.checked_div(u64::from(hz)))
+            .unwrap_or(0)
+    }
+
+    fn change_period(&mut self, period: u64) {
+        if self.nominal == Some(period) {
+            return;
+        }
+        self.nominal = Some(period);
+        self.budget = Default::default();
+        self.single = false;
+        // Drain outstanding callbacks in order, but never train the new
+        // clock on them, even if we move back before the callback arrives.
+        for sample in self.pending.iter_mut().flatten() {
+            sample.learn = false;
+        }
+    }
+
     fn blocked(&self) -> bool {
         self.single && self.pending[0].is_some()
+    }
+
+    fn lost_feedback(&mut self) {
+        // A late callback is not a screen change.
+        *self = Self {
+            nominal: self.nominal,
+            ..Self::default()
+        };
     }
 
     fn drain(&mut self, now: Instant) {
         while let Some(old) = &self.pending[0] {
             let Some(time) = old.receipt.display_feedback() else {
                 if now >= old.limit {
-                    *self = Self::default();
+                    self.lost_feedback();
                 }
                 break;
             };
@@ -58,10 +126,12 @@ impl Admission {
             } else {
                 0
             };
-            self.single = self
-                .budget
-                .observe(ns, old.offers, self.nominal.unwrap_or(0))
-                == 1;
+            if old.learn {
+                self.single = self
+                    .budget
+                    .observe(ns, old.offers, self.nominal.unwrap_or(0))
+                    == 1;
+            }
             self.pending[0] = self.pending[1].take();
         }
     }
@@ -72,20 +142,15 @@ impl Admission {
         if self.pending[1].is_some() {
             // The OS can recycle a drawable before delivering its notice.
             // Do not extrapolate a cadence across incomplete feedback.
-            *self = Self::default();
+            self.lost_feedback();
         }
-        self.nominal.get_or_insert_with(|| {
-            window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz())
-                .and_then(|hz| 1_000_000_000_000u64.checked_div(u64::from(hz)))
-                .unwrap_or(0)
-        });
+        let nominal = *self.nominal.get_or_insert_with(|| Self::period(window));
         let next = usize::from(self.pending[0].is_some());
         self.pending[next] = Some(Sample {
             receipt: receipt.clone(),
             offers,
             limit: now + Duration::from_millis(125),
+            learn: nominal != 0,
         });
     }
 }
@@ -100,6 +165,8 @@ pub struct View {
     // Never hold a source frame, GPU lease or drawable to wait for scanout.
     #[cfg(feature = "display-credit")]
     display: Admission,
+    #[cfg(feature = "display-credit")]
+    screen: Option<ScreenWatch>,
     strict: bool,
     layer: Retained<CAMetalLayer>,
     gpu: MetalReceiver,
@@ -164,6 +231,7 @@ impl View {
         drawables: usize,
         demand: bool,
         initial: (MetalReceiver, Option<Window>),
+        #[cfg(feature = "display-credit")] events: (&Proxy, Key),
     ) -> io::Result<Self> {
         let (gpu, prepared) = initial;
         let fit = (1100. / logical.w as f64)
@@ -216,6 +284,12 @@ impl View {
         } else {
             window.set_visible(true);
         }
+        #[cfg(feature = "display-credit")]
+        let screen = if !check && matches!(link, Source::Demand(_)) {
+            ScreenWatch::new(view, events)
+        } else {
+            None
+        };
         let mut out = Self {
             window,
             layer,
@@ -228,6 +302,8 @@ impl View {
             present_wait: false,
             #[cfg(feature = "display-credit")]
             display: Admission::default(),
+            #[cfg(feature = "display-credit")]
+            screen,
             strict: check,
             size: Size { w: 0, h: 0 },
             received: None,
@@ -260,6 +336,18 @@ impl View {
             attrs = attrs.with_position(winit::dpi::LogicalPosition::new(x, 120.0));
         }
         el.create_window(attrs).map_err(Error::other)
+    }
+
+    #[cfg(feature = "display-credit")]
+    pub fn screen_changed(&mut self) {
+        if self.screen.is_none() || self.display.nominal.is_none() {
+            return;
+        }
+        let blocked = self.display.blocked();
+        self.display.change_period(Admission::period(&self.window));
+        if blocked && !self.display.blocked() && self.dirty {
+            self.request();
+        }
     }
 
     pub fn resize(&mut self) -> bool {
@@ -654,7 +742,7 @@ impl View {
             self.transition = Some((revision, Instant::now() + Duration::from_millis(125)));
         }
         #[cfg(feature = "display-credit")]
-        if feedback {
+        if feedback && self.screen.is_some() {
             self.display
                 .submitted(&receipt, self.latch.offered, &self.window);
         }
@@ -703,6 +791,27 @@ impl Drop for View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "display-credit")]
+    #[test]
+    fn display_credit_follows_period_not_window_position() {
+        let mut gate = Admission {
+            nominal: Some(8_333_333),
+            single: true,
+            ..Admission::default()
+        };
+        gate.change_period(8_333_333);
+        assert!(gate.single);
+        gate.change_period(16_666_666);
+        assert!(!gate.single);
+        gate.lost_feedback();
+        assert_eq!(gate.nominal, Some(16_666_666));
+        gate.single = true;
+        gate.change_period(0);
+        assert!(!gate.single);
+        assert_eq!(gate.nominal, Some(0));
+    }
+
     #[test]
     fn static_frame_recovery_is_bounded_even_if_all_drawables_are_dropped() {
         let mut gate = Retry::default();
