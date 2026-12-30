@@ -11,7 +11,7 @@ driver in existing containers or replaces the Waypipe SSH path.
 | --- | --- | --- |
 | [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Installed and booted Arch Linux ARM on a disposable offline disk on M4. Paused, resumed and shut down from the native panel. Shared NAT is a separate choice. | Clean-machine coverage, installation and recovery on other guests. Windows profiles in the panel are separate from the ARM lab. |
 | [CLI](src/bin/cocoa-wayctl.rs) and [MCP](src/bin/cocoa-way-mcp.rs) | Machine inventory, panel entry, runtime discovery and offline setup guides. | A plan does not install software, approve guest input or run a game. |
-| [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | On the same VM, granted one window request, ran Weston Terminal, resized during live updates, selected text, scrolled and exited back to a running VM. [Guest Tools](guest-tools/) also has a separate read-only catalog. | More clients, popup, HiDPI and reconnect coverage. No clipboard or audio on this one-shot panel route. Keep Smithay and Waypipe as baselines. |
+| [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | On the same VM, chose a guest-offered Weston Terminal, resized during live updates, selected text, scrolled and exited back to a running VM. [Guest Tools](guest-tools/) also has a separate read-only catalog. | More clients, popup, HiDPI and reconnect coverage. Manual clipboard requires separate consent. No audio on this panel route. Keep Smithay and Waypipe as baselines. |
 | [Linux graphics](native/graphics/venus/) and [Proton](native/guest/proton/) | ARM64, FEX, virtio-gpu/Venus and Metal. D3D11 via DXVK including an interactive Heaven 4.0 Basic session; x64 D3D12 via VKD3D-Proton including the indexed scene below. | Broader game coverage, physical controllers, input-to-display timing and power. No Steam, anti-cheat or general compatibility claim. |
 | [Windows ARM lab](tests/hvf/windows/) | WinPE and a persistent Windows 11 ARM64 test system booted with [BridgeVM](https://github.com/Ketchio-dev/bridgevm/tree/e505c35acb14c782d678617199ea2156289d93dd) and [local HVF patches](native/hvf/patches/). WARP is a software control, not the only path tested. | Driver recovery, reliable default adapter selection, networking, audio and guest integration. Not the panel's QEMU path. |
 | [Neptune / DXMT](experiments/windows-graphics/neptune/coast/) | Beyond local replay: the lab ran ARM64 and x64 D3D11 on VirtIO 1af4:1050 and tracked a visible x64 guest swapchain to Mac Metal presentation. | Diagnose time in Present and DWM. The custom driver setup and temporary primary-display switch are not shipped features. |
@@ -58,10 +58,20 @@ selecting another directory is not permission to run an arbitrary helper.
   [D3D12 rebuild](native/guest/proton/vkd3d/build.py) consumes the pinned
   [upstream archives](native/guest/proton/vkd3d/source-lock.json). Keep its
   notices beside the two DLLs when using `--topology`.
+  The [32-bit Wayland import](native/guest/proton/wine32.py) also rebuilds
+  from matching Valve Wine sources; matching bytes alone do not verify a game.
 * To include Linux app windows, pass `--surface-kit` and
   `--surface-kit-sha256` for the generated kit and its reviewed `kit.json`.
   On an installed ARM64 Linux VM, choose **Start + App Windows**. Use the
   bridge from the read-only **COCOA_WAY** disk, not a host directory share.
+  Run `./cocoa-way-bridge app /absolute/program` as a regular user in Linux.
+  To choose one of several programs on the Mac, use
+  `./cocoa-way-bridge offer /absolute/first /absolute/second` instead.
+  Approve only the request you made. To transfer text or PNG by shortcut,
+  use **More > Start + Manual Clipboard** for that boot and add `--clipboard`
+  after `app` or `offer`. In the focused app, Cmd+Shift+V sends text to Linux,
+  Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG.
+  Paste separately; nothing syncs in the background.
 * In **Virtual Machines**, select an application and review its files before
   launching. The guest is offline and session changes are discarded. Use the
   bundled `cocoa-wayctl --json app-preview` to check the local runtime and
