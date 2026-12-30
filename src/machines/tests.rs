@@ -1542,8 +1542,9 @@ fn guest_catalog_survives_transient_events_but_not_exit_or_a_new_generation() {
     assert!(view.rows[0].guest_catalog.is_none());
 }
 
-// Opt-in only. Use a trusted, host-native unattended ISO that powers off
-// after installation. The whole newly-created library is kept for verification.
+// Opt-in only. Use a trusted, host-native unattended ISO that powers off.
+// CW_QA_ARCH_RECORD opts the blank-disk fixture into marker verification and
+// reclamation. Keep unrecognized media, failures, or CW_QA_KEEP=1 for inspection.
 #[test]
 #[ignore = "boots an actual VM in a fresh external target directory"]
 fn install_external_linux() {
@@ -1559,11 +1560,18 @@ fn install_external_linux() {
     let iso = env_path("CW_QA_INSTALLER");
     let helper = env_path("CW_QA_HELPER");
     assert!(root.starts_with("/Volumes") && iso.starts_with(&root) && helper.starts_with(&root));
+    assert_ne!(root.metadata().unwrap().dev(), fs::metadata("/").unwrap().dev());
+    let disk_gib = 8;
+    assert!(crate::diagnostics::filesystem_available_bytes(&root)
+        .is_some_and(|free| free > ((300 + disk_gib) << 30)));
+    let install = std::env::var("CW_QA_ARCH_RECORD").ok();
+    let keep = install.is_none() || std::env::var_os("CW_QA_KEEP").is_some_and(|v| v == "1");
     let shelf = tempfile::Builder::new()
         .prefix("vm-acceptance-")
         .tempdir_in(&root)
         .unwrap()
         .keep();
+    let original = File::open(&shelf).unwrap();
     eprintln!("Test library: {}", shelf.display());
     let (tx, rx) = mpsc::channel();
     struct Scope(Controller);
@@ -1615,7 +1623,7 @@ fn install_external_linux() {
         name: "Cocoa-Way Linux QA".into(),
         cpus: 2,
         memory_mib: 4096,
-        disk_gib: 8,
+        disk_gib,
         installer: iso,
         library: shelf.clone(),
     }));
@@ -1663,10 +1671,42 @@ fn install_external_linux() {
     }
     assert!(done.rows[0].allocated.unwrap() > 1 << 20);
     assert!(done.rows[0].entry.check_boot(false).is_ok());
-    eprintln!(
-        "Disk: {}",
-        done.rows[0].entry.bundle.join("Disk.raw").display()
-    );
+    drop(scope);
+    let entry = &done.rows[0].entry;
+    if let Some(record) = install {
+        // A failed installer also powers off. Only its final, post-unmount
+        // marker binds success to this media's ID, root hash and EFI hash.
+        assert!(record.starts_with("CWQA1 INSTALLED ") && record.len() < 4096);
+        let mut page = [0u8; 4096];
+        File::open(entry.bundle.join("Disk.raw"))
+            .unwrap()
+            .read_exact_at(&mut page, 8190 << 20)
+            .unwrap();
+        let mut expected = format!("{record}\n").into_bytes();
+        expected.resize(page.len(), 0);
+        assert!(page.as_slice() == expected, "unconfirmed Arch installation");
+        eprintln!("Verified Arch install record.");
+    }
+    if keep {
+        eprintln!("Disk: {}", entry.bundle.join("Disk.raw").display());
+        return;
+    }
+    // Reuse the production identity, inventory and lock checks. Never walk
+    // the shelf recursively or delete the ISO, helper or a failed session.
+    let before = original.metadata().unwrap();
+    let after = shelf.symlink_metadata().unwrap();
+    assert!(after.is_dir() && before.dev() == after.dev() && before.ino() == after.ino());
+    assert_eq!(entry.bundle.parent(), Some(shelf.as_path()));
+    entry.trash(|bundle| {
+        for name in ["Disk.raw", "EFI.bin", "MachineID.bin", "machine.json"] {
+            fs::remove_file(bundle.join(name))?;
+        }
+        fs::remove_dir(bundle)
+    }).unwrap();
+    for name in ["index.json", "index.json.lock"] {
+        fs::remove_file(shelf.join(name)).unwrap();
+    }
+    fs::remove_dir(shelf).unwrap();
 }
 
 #[test]
