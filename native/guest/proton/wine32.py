@@ -1,7 +1,9 @@
 """Offline build of Wine 11's i386 Wayland builtin for ARM64 WoW64.
 
-Uses the unmodified Wine driver and winecrt0 sources (LGPL-2.1-or-later).
-The build host runs only LLVM and winebuild, never the resulting PE.
+Use --wine with clean Valve Wine e60892cc and --llvm-rc with LLVM 23.1.2,
+or --sources with the original prepared inputs. Both use the pinned LLVM
+toolchain, unmodified Wine sources (LGPL-2.1-or-later) and i386 providers.
+The host runs only native build tools, never the resulting PE.
 """
 import argparse
 from hashlib import sha256
@@ -33,6 +35,9 @@ IMPORTS = "4c3ad923fa7aef29c19a4080e8915c1f27c4976d7a876c9292ad76e687e93c85"
 WOW = "de77d81ae14eabd0b73709760211365144beac508460adb49e53d7e95434eeb4"
 RES = "658d2099d72a6e306497470fdeb6b53645e2d62e9a233bbabc84f3d8d5753cde"
 BUILTIN = "f2cac14d27bbe389603bd7cbaadd4c4935199186f6196ff5f97bbdb0a3fabe0d"
+WAYLAND_LOCK = "7e4787b887abe4726041ae3d54de822839b8c3ae77ed149853711a5617653888"
+LLVM_RC = "4033e7338633542ba6c5b659fb385ab66a73845e3d1d8d21a3c7fbaa75f9c3d0"
+I386_INPUTS = "f91f7d9543102bdc836a1dc821a6292883984c05729885e10b7783ed36413809"
 NAME = "winewayland.drv"
 DRIVER = "c380a06f24a940ff85508d5478c92d8259b538b546434e1676455dac00c259c6"
 UNITS = ("winewayland.drv/dllmain", "winecrt0/crt_dllmain", "winecrt0/unix_lib", "winecrt0/debug")
@@ -56,8 +61,53 @@ def check_components():
     require(components["wow64.tar.gz"] == [66995450, WOW], "unexpected WoW64 archive pin")
 
 
-def objects(run, work, lock, args):
-    wine = args.sources / "wine"
+def upstream(run, work, args):
+    # Share the ARM driver's pinned source projection, not its build products.
+    sys.path.insert(0, str(HERE))
+    from wayland import build as wl
+
+    require(wl.digest(wl.LOCK) == WAYLAND_LOCK, "changed Wayland source table")
+    pins = wl.PINS
+    checked(args.llvm_rc, LLVM_RC)
+    headers = {}
+    for path in (args.wine / "include").rglob("*"):
+        if path.suffix in (".h", ".rh", ".inl", ".rc", ".x"):
+            name = path.relative_to(args.wine).as_posix()
+            data = wl.read(path)
+            headers[name] = wl.digest(data)
+            wl.put(work / "wine" / name, data)
+    listing = "".join(h + "  " + k + "\n" for k, h in sorted(headers.items()))
+    require(dict(count=len(headers), sha256=wl.digest(listing.encode())) == pins["include"],
+            "expected pristine Wine headers")
+    units = {"dlls/" + u + ".c" for u in UNITS}
+    units.update("dlls/winewayland.drv/" + f for f in ("unixlib.h", "waylanddrv_dll.h", "version.rc"))
+    units.update(k for k in pins["wine"] if k == "tools/tools.h" or k.startswith("tools/winebuild/"))
+    for name in units:
+        data = checked(args.wine / name, pins["wine"][name])
+        wl.put(work / "wine" / name, data)
+
+    # Only native winebuild and the version resource are needed. No scanner,
+    # Unix sysroot, configured Wine build directory or generated ARM objects.
+    wl.put(work / "host/config.h", b'#define __WINE_CONFIG_H\n#define HAVE_SIGPROCMASK 1\n'
+           b'#define PACKAGE_VERSION "e60892cc2398"\n')
+    run("clang", "--no-default-config", "--ld-path=" + str(args.clt / "usr/bin/ld"),
+        "-isysroot", args.clt / "SDKs/MacOSX.sdk", "-O1", "-Ihost", "-Iwine/include",
+        "-D__WINESRC__", "-DWINE_UNIX_LIB", '-DEXEEXT=""',
+        *sorted("wine/" + k for k in units if k.startswith("tools/") and k.endswith(".c")),
+        "-o", "winebuild")
+    ver = run("clang", "--no-default-config", "--target=i686-windows-msvc", "-E", "-P", "-x", "c",
+              "-DRC_INVOKED", "-D__WINESRC__", "-D__WINE_DLGS_H", "-nostdinc", "-Iwine/include",
+              wl.DRIVER / "version.rc")
+    # Join Wine's adjacent numeric literals for llvm-rc.
+    wl.put(work / "version.rc", re.sub(rb'(?<=[0-9.])"[ \t]+"(?=[0-9.])', b"", ver))
+    run("llvm-rc", "/no-preprocess", "/fo", "version.res", "version.rc")
+    files = {"wine/" + k: v for k, v in headers.items()}
+    files.update({"wine/" + k: pins["wine"][k] for k in units})
+    return files, pins["imports"], pins["sources"]["wine"]
+
+
+def objects(run, work, lock, args, root):
+    wine = root / "wine"
     flags = ["--no-default-config", "--target=i686-windows-msvc", "-std=gnu11", "-ffreestanding",
              "-fno-builtin", "-fno-stack-protector", "-nostdinc", "-D__WINESRC__", "-D__WINE_PE_BUILD",
              "-I" + str(wine / "include"), "-I" + str(wine / "include/msvcrt"),
@@ -67,30 +117,34 @@ def objects(run, work, lock, args):
     for unit in UNITS:
         name = Path(unit).name
         src = "wine/dlls/" + unit + ".c"
-        checked(args.sources / src, lock[src][2])
+        checked(root / src, lock[src])
         obj = name + ".obj"
-        raw = run("clang", *flags, "-MD", "-MT", obj, "-MF", name + ".d", "-c", args.sources / src, "-o", "-")
+        raw = run("clang", *flags, "-MD", "-MT", obj, "-MF", name + ".d", "-c", root / src, "-o", "-")
         require(raw[:2] == b"\x4c\x01", "not an i386 object")
         (work / obj).write_bytes(raw[:4] + bytes(4) + raw[8:])  # COFF timestamp
         objs.append(obj)
         # Clang emits Make continuations and escapes spaces in source roots.
         depfile = (work / (name + ".d")).read_text().replace("\\\n", " ")
         paths = shlex.split(depfile)[1:]
-        deps.update(str(Path(p.replace("$$", "$")).relative_to(args.sources)) for p in paths)
+        deps.update(str(Path(p.replace("$$", "$")).relative_to(root)) for p in paths)
     names = ("\n".join(sorted(deps)) + "\n").encode()
     require(sha256(names).hexdigest() == "6bab7f21332fe304dd66eabe6359906e1c37892e76a3fc87a54ae52a2900004f",
             "changed Wine header closure")
-    for dep in deps:
-        checked(args.sources / dep, lock[dep][2])
-    return objs, {dep: lock[dep][2] for dep in sorted(deps)}
+    inputs = {dep: lock[dep] for dep in sorted(deps)}
+    for dep, pin in inputs.items():
+        checked(root / dep, pin)
+    require(sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest() == I386_INPUTS,
+            "changed Wine compilation inputs")
+    return objs, inputs
 
 
-def imports(run, work, objs, args):
+def imports(run, work, objs, args, table):
     # Reuse only the provider assignment, never an ARM import object. The
     # stack sizes come from the actual i386 COFF references, not a spec guess.
-    table = json.loads(checked(args.imports, IMPORTS))["verified_both_views"]
+    table = {k: list(v) for k, v in table.items()}
     table["ntdll"].append("_alldiv")
     providers = {sym: lib for lib, names in table.items() for sym in names}
+    require(len(providers) == sum(map(len, table.values())), "ambiguous provider")
     need = {lib: {} for lib in table}
     symbols = run("llvm-nm", "--undefined-only", *objs).decode().splitlines()
     for line in symbols:
@@ -102,7 +156,8 @@ def imports(run, work, objs, args):
         decorated = symbol.removeprefix("__imp_")[1:]
         plain = decorated.split("@")[0]
         require(plain in providers and re.fullmatch(r"\w+(?:@\d+)?", decorated), "unknown " + symbol)
-        need[providers[plain]][plain] = decorated
+        require(need[providers[plain]].setdefault(plain, decorated) == decorated,
+                "conflicting i386 calling conventions: " + plain)
 
     require(args.wow64.stat().st_size == 66995450, "unexpected WoW64 archive size")
     source = checked(args.wow64, WOW)
@@ -160,29 +215,43 @@ def link(run, work, objs, need, resource):
 
 
 def build(work, args):
-    source = json.loads(checked(args.sources / "lock.json", LOCK))
     for name, pin in TOOLS.items():
         checked(args.llvm / "bin" / name, pin)
-    checked(args.winebuild, BUILTIN)
+    winebuild = work / "winebuild" if args.wine else args.winebuild
     env = dict(HOME=str(work), TMPDIR=str(work) + "/", LC_ALL="C", SOURCE_DATE_EPOCH="1",
                PATH=str(args.llvm / "bin") + ":/usr/bin:/bin", XCRUN_NO_CACHE="1",
-               CLANG_MODULE_CACHE_PATH=str(work / "modules"), XDG_CACHE_HOME=str(work))
+               CLANG_MODULE_CACHE_PATH=str(work / "modules"), XDG_CACHE_HOME=str(work),
+               CFFIXED_USER_HOME=str(work), TMP=str(work), TEMP=str(work))
 
     def run(name, *argv, data=b""):
         tool = "llvm-ar" if name == "llvm-dlltool" else name  # LLVM multicall
-        exe = args.winebuild if tool == "winebuild" else args.llvm / "bin" / tool
+        exe = {"winebuild": winebuild, "llvm-rc": args.llvm_rc}.get(tool, args.llvm / "bin" / tool)
         return subprocess.check_output([name, *argv], executable=exe, cwd=work, env=env,
                                        input=data, timeout=30)
 
-    objs, deps = objects(run, work, source["files"], args)
-    need, providers = imports(run, work, objs, args)
-    pe, actual, entry = link(run, work, objs, need, args.resource)
+    if args.wine:
+        root, resource = work, work / "version.res"
+        lock, table, url = upstream(run, work, args)
+        provenance = dict(wine=url, wayland_lock=WAYLAND_LOCK, llvm_rc=LLVM_RC,
+                          provider_table=sha256(json.dumps(table, sort_keys=True).encode()).hexdigest())
+        flags = "--wine DIR --llvm-rc FILE --clt DIR"
+    else:
+        root, resource = args.sources, args.resource
+        source = json.loads(checked(root / "lock.json", LOCK))
+        lock = {k: v[2] for k, v in source["files"].items()}
+        table = json.loads(checked(args.imports, IMPORTS))["verified_both_views"]
+        provenance = dict(valve_lock=LOCK, umu=source["links"]["umu"], provider_table=IMPORTS)
+        flags = "--sources DIR --imports FILE --resource FILE --winebuild FILE"
+    # Even a locally rebuilt host executable must match before --builtin.
+    checked(winebuild, BUILTIN)
+    objs, deps = objects(run, work, lock, args, root)
+    need, providers = imports(run, work, objs, args, table)
+    pe, actual, entry = link(run, work, objs, need, resource)
     receipt = dict(schema="cw-winewayland-i386-v1", executed_pe=False,
-                   recipe=("python3 -IBS native/guest/proton/wine32.py --sources DIR --imports FILE "
-                           "--resource FILE --winebuild FILE --wow64 FILE --llvm DIR --output NEW_DIR"),
+                   recipe=(f"python3 -IBS native/guest/proton/wine32.py {flags} "
+                           "--wow64 FILE --llvm DIR --output NEW_DIR"),
                    script_sha256=sha256(Path(__file__).read_bytes()).hexdigest(),
-                   valve_lock=LOCK, umu=source["links"]["umu"], inputs=deps, release=RELEASE,
-                   tools=TOOLS, winebuild=BUILTIN, resource=RES, provider_table=IMPORTS,
+                   inputs=deps, release=RELEASE, tools=TOOLS, winebuild=BUILTIN, resource=RES, **provenance,
                    wow64_tar_gz=WOW, i386_providers=providers, imports=actual, entry_rva=entry,
                    destination="files/lib/wine/i386-windows/" + NAME,
                    size=len(pe), sha256=sha256(pe).hexdigest())
@@ -190,21 +259,38 @@ def build(work, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sources", type=Path, required=True, help="root containing lock.json and wine/")
-    parser.add_argument("--imports", type=Path, required=True, help="pinned COFF imports.json")
-    parser.add_argument("--resource", type=Path, required=True, help="Wine Wayland ver.res")
-    parser.add_argument("--winebuild", type=Path, required=True, help="native Wine builtin stamp tool")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--wine", type=Path, help="unconfigured Valve Wine e60892cc source root")
+    source.add_argument("--sources", type=Path, help="legacy root containing lock.json and wine/")
+    parser.add_argument("--llvm-rc", type=Path, help="with --wine: macOS LLVM 23.1.2 resource compiler")
+    parser.add_argument("--clt", type=Path, help="with --wine: macOS Command Line Tools root")
+    parser.add_argument("--imports", type=Path, help="legacy pinned COFF imports.json")
+    parser.add_argument("--resource", type=Path, help="legacy Wine Wayland ver.res")
+    parser.add_argument("--winebuild", type=Path, help="legacy native Wine builtin stamp tool")
     parser.add_argument("--wow64", type=Path, required=True, help="verified wow64.tar.gz with i386 providers")
     parser.add_argument("--llvm", type=Path, required=True, help="LLVM 23 prefix containing bin/ and lib/")
     parser.add_argument("--output", type=Path, required=True, help="new in-project directory; parent must exist")
     args = parser.parse_args()
-    for name in ("sources", "imports", "resource", "winebuild", "wow64", "llvm"):
+    legacy = ("imports", "resource", "winebuild")
+    if args.wine:
+        require(args.llvm_rc and not any(getattr(args, k) for k in legacy),
+                "--wine requires --llvm-rc and no legacy inputs")
+        args.wine = args.wine.resolve(strict=True)
+        args.llvm_rc = args.llvm_rc.resolve(strict=True)
+        args.clt = (args.clt or Path("/Library/Developer/CommandLineTools")).resolve(strict=True)
+    else:
+        require(not args.llvm_rc and not args.clt and all(getattr(args, k) for k in legacy),
+                "--sources requires --imports, --resource and --winebuild only")
+        for name in ("sources", *legacy):
+            setattr(args, name, getattr(args, name).absolute())
+    for name in ("wow64", "llvm"):
         setattr(args, name, getattr(args, name).absolute())
 
     out = args.output.absolute()
     require(out.parent.resolve(strict=True) == out.parent and out.is_relative_to(ROOT)
             and not os.path.lexists(out), "expected a fresh output directory inside the project")
+    os.umask(0o077)
     check_components()
     with tempfile.TemporaryDirectory(prefix=".wine32-", dir=out.parent) as scratch:
         work = Path(scratch)
