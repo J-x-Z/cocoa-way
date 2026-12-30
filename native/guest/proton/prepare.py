@@ -96,6 +96,33 @@ class Components:
         self.engines = {}
         LIBC.fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 
+    def use_renderer(self, root, library):
+        # A renderer/build.py --keep result binds the headers, implementation
+        # and provider together. Library bytes still go through stage() pins.
+        dev = self.root.stat().st_dev
+        require(private_root(root) == private_root(root / "provider") == dev,
+                "renderer kit must be on the component volume")
+        self.engines["libvirglrenderer.1.dylib"] = root / "libvirglrenderer.1.dylib"
+        self.engines["libvulkan.dylib"] = root / "provider/libvulkan.dylib"
+        from renderer.build import read
+
+        notice = read(root / "COPYING", limit=65536)
+        require(sha(notice) == "3b32caf16e2402c2aff2b716858713f3e1feded85c25e71bf829816ee5009402",
+                "wrong virglrenderer license")
+        files = {}
+        require(private_root(root / "notices") == dev, "invalid renderer notices")
+        for path in (root / "notices").rglob("*"):
+            if stat.S_ISDIR(path.lstat().st_mode):
+                continue
+            require(len(files) < 32, "unexpected provider notices")
+            files[path.relative_to(root).as_posix()] = read(path, limit=65536)
+        sums = "".join(f"{sha(files[n])}  {n}\n" for n in sorted(files))
+        require(sha(sums.encode("ascii")) == "ce3d8046325dd199f995ec6531c90283902b2fc640f36a47bf9a218a95a41db4",
+                "incomplete or changed vee7 notices")
+        write(library / "notices/virglrenderer/COPYING", notice)
+        for name, data in files.items():
+            write(library / name, data)
+
     def use_arch(self, root, expected):
         # A developer opts in to their own provision.py result explicitly.
         # The manifest, controller and CLI still pin every final file.
@@ -280,6 +307,7 @@ def preview(work, library, cache, wow):
     state = json.loads(raw)["data"]
     require(not state["vm_started"] and not state["library"]["user_selected"]
             and state["library"]["paired_directory"] == library.name
+            and state["library"]["readiness"] == "ready_for_validation"
             and all(state["session"][api]["pinned_entry"] for api in ("dx11", "dx12"))
             and state["catalog"]["heaven-4.0"]["pinned_entry"] == wow, "unpaired app or runtime")
 
@@ -294,17 +322,21 @@ def main():
     parser.add_argument("--preview-app", action="store_true",
                         help="also build the bound Cocoa-Way.app beside Cocoa-Way Runtime")
     parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
-    parser.add_argument("--virgl-headers", type=Path,
-                        help="build VZ host, viewer and Linux bridge with matching renderer headers")
+    renderer = parser.add_mutually_exclusive_group()
+    renderer.add_argument("--renderer-kit", type=Path,
+                          help="renderer/build.py --keep directory including vee7 provider and notices")
+    renderer.add_argument("--virgl-headers", type=Path,
+                          help="instead use matching headers with libraries supplied in --components")
     parser.add_argument("--guest-rustc", type=Path, help="rustc with aarch64-unknown-linux-musl installed")
     parser.add_argument("--aether-sdk", type=Path,
                         help="AetherLang 0.4.1 directory for LLVM kernels (otherwise portable C)")
     parser.add_argument("--engine-cache", type=Path, help="external Cargo/Swift cache directory")
     args = parser.parse_args()
     require((args.arch_kit is None) == (args.arch_sha256 is None), "supply both Arch kit and receipt digest")
-    require(not args.preview_app or args.virgl_headers, "paired preview requires --virgl-headers")
-    require(args.virgl_headers or not (args.aether_sdk or args.engine_cache or args.guest_rustc),
-            "engine options require --virgl-headers")
+    headers = args.renderer_kit or args.virgl_headers
+    require(not args.preview_app or headers, "paired preview requires renderer inputs")
+    require(headers or not (args.aether_sdk or args.engine_cache or args.guest_rustc),
+            "engine options require --renderer-kit or --virgl-headers")
     require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid()
             and os.getuid() == os.geteuid(), "use an unprivileged Apple Silicon Mac")
     os.umask(0o077)
@@ -316,7 +348,11 @@ def main():
     if args.arch_kit:
         components.use_arch(args.arch_kit, args.arch_sha256)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
-        if args.virgl_headers:
+        product = Path(work) / "product"
+        library = product / "Cocoa-Way Runtime" if args.preview_app else product
+        if args.renderer_kit:
+            components.use_renderer(args.renderer_kit, library)
+        if headers:
             import engine
 
             cache = args.engine_cache or dst.parent / ".cw-game-engine-cache"
@@ -324,15 +360,13 @@ def main():
             require(private_root(cache) == dst.parent.stat().st_dev and not cache.is_relative_to(dst),
                     "engine cache must be on the destination volume, outside the library")
             tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
-            pins = engine.build(Path(work), cache, args.virgl_headers, tools, components, args.guest_rustc)
+            pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc)
             for name, pin in pins.items():
                 components.engines[name] = Path(work) / name
                 group = components.pins["session" if name == "cw-pad" else "assets"]
                 targets = [p for p in group if Path(p).name == name]
                 require(len(targets) == 1, "missing or ambiguous engine target: " + name)
                 group[targets[0]] = pin
-        product = Path(work) / "product"
-        library = product / "Cocoa-Way Runtime" if args.preview_app else product
         components.generation(library, False, args.topology)
         if args.include_wow64:
             components.generation(library, True, False)
