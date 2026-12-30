@@ -13,7 +13,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(w: u32, h: u32, format: Format) -> Self {
-        let mut rx = Receiver::new(1, 4 << 20).unwrap();
+        let mut rx = Receiver::new(1, 10 << 20).unwrap();
         let surface = Key::new(1, 1).unwrap();
         rx.create(surface, Source::Wayland).unwrap();
         let size = Size { w, h };
@@ -348,6 +348,26 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
     check(&mut gpu, fifth, true);
     assert_eq!(first.bytes(), vec![1; len]);
     worker.join().unwrap();
+}
+
+#[test]
+fn decorated_1080p_has_bounded_game_only_headroom() {
+    let mut gpu = MetalReceiver::new().unwrap();
+    let mut f = Fixture::new(1936, 1119, Format::Xrgb8888);
+    let image = f.update(&Damage::Full, vec![41; 1936 * 1119 * 4]);
+    let frame = gpu.submit(image, &Damage::Full);
+    if cfg!(feature = "game-session") {
+        frame.unwrap();
+        check(&mut gpu, image, true);
+    } else {
+        assert_eq!(frame.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    let mut f = Fixture::new(2048, 1153, Format::Xrgb8888);
+    let oversized = f.update(&Damage::Full, vec![0; 2048 * 1153 * 4]);
+    let err = gpu.submit(oversized, &Damage::Full).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("2048x1153"));
 }
 
 #[test]

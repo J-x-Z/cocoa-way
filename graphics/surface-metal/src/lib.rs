@@ -2,7 +2,8 @@
 //! alone is never a presentation, release fence or scanout signal. The optional
 //! `present` feature renders a root and up to eight same-queue overlays
 //! into an application-supplied Metal drawable.
-//! Accepts packed XRGB/ARGB8888 up to 8 MiB and 4096 pixels per edge.
+//! Accepts packed XRGB/ARGB8888 up to 8 MiB (9 MiB for game sessions)
+//! and 4096 pixels per edge.
 
 use cocoa_way_core::{Buffer, Damage, Format, Key, MAX_DAMAGE, Rect, Size, Storage, raster::Image};
 use cocoa_way_kernels::{BufferDamage, DamagePlan, MAX_INPUTS, REGIONS};
@@ -41,8 +42,11 @@ mod present;
 #[cfg(feature = "present")]
 pub use present::{Overlay, Presentation, viewport as fitted_viewport};
 
-// Three outstanding uploads at most, each up to 1080p plus a little headroom.
-// A resize can also keep an old texture alive per outstanding command.
+// Wine can add the non-client area outside a 1920x1080 swapchain. Keep
+// receive slots and GPU uploads on the same bounded per-image budget.
+#[cfg(feature = "game-session")]
+const MAX_BYTES: usize = 2048 * 1152 * 4;
+#[cfg(not(feature = "game-session"))]
 const MAX_BYTES: usize = 8 << 20;
 const MAX_EDGE: u32 = 4096;
 const IN_FLIGHT: usize = 3;
@@ -153,7 +157,16 @@ fn validate(image: &Raster<'_>, damage: &Damage) -> Result<()> {
         || d.byte_len() != Ok(image.bytes.len())
         || image.bytes.len() > MAX_BYTES
     {
-        return Err(Error::new(ErrorKind::InvalidInput, "invalid raster image"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid raster image: {}x{}, stride {}, {} bytes (limit {MAX_BYTES})",
+                size.w,
+                size.h,
+                d.stride,
+                image.bytes.len()
+            ),
+        ));
     }
     if let Damage::Pixels(rects) = damage
         && (rects.len() > MAX_DAMAGE || rects.iter().any(|&r| r.clip(size) != Some(r)))
