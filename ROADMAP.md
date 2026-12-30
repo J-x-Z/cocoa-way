@@ -60,6 +60,9 @@ selecting another directory is not permission to run an arbitrary helper.
   notices beside the two DLLs when using `--topology`.
   The [32-bit Wayland import](native/guest/proton/wine32.py) also rebuilds
   from matching Valve Wine sources; matching bytes alone do not verify a game.
+  For the ARM64 driver, [stage the pinned Wayland inputs](native/guest/proton/wayland/inputs.py)
+  and pass the resulting `sysroot` and `aarch64-unix` directories to
+  [the builder](native/guest/proton/wayland/build.py) as `--sysroot` and `--wine-unix`.
 * To include Linux app windows, pass `--surface-kit` and
   `--surface-kit-sha256` for the generated kit and its reviewed `kit.json`.
   On an installed ARM64 Linux VM, choose **Start + App Windows**. Use the
