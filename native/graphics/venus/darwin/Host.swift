@@ -28,7 +28,10 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
     static let stopGraceSeconds = 8
     static func offlineCommandLine(networkCount: Int) throws -> String {
         guard networkCount == 0 else { throw HostFault.path }
-        return "console=hvc0 root=/dev/vda rw rootwait panic=0 pci=nomsi arm64.nosme g2.phase=venus-icd systemd.mask=systemd-networkd-wait-online.service"
+        // Each run gets a fresh machine ID. Never wait for a timezone prompt
+        // on hvc0, which is a read-only diagnostic stream for this profile.
+        return "console=hvc0 root=/dev/vda rw rootwait panic=0 pci=nomsi arm64.nosme g2.phase=venus-icd " +
+            "systemd.mask=systemd-firstboot.service systemd.mask=systemd-networkd-wait-online.service"
     }
     struct DiskIdentity: Decodable {
         let device: UInt64, inode: UInt64, size: Int64
