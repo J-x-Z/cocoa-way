@@ -458,8 +458,10 @@ impl FteKit {
     }
 }
 
-// Immutable per-API overlays share the read-only FTEPayload3 media. Do not
-// search the working directory, user profiles or PATH for a launcher.
+// These constants contain no build-machine paths. A configured route replaces
+// its stock binding, not just the first candidate in a runtime search.
+include!(concat!(env!("OUT_DIR"), "/app_pins.rs"));
+
 const LOCAL_PROTON: &str = "LocalProton-86968bb823487a40";
 
 pub(crate) fn local_app_pin(dx12: bool) -> FtePin {
@@ -479,6 +481,9 @@ pub(crate) fn local_app_pin(dx12: bool) -> FtePin {
 const LOCAL_SESSION: &str = "LocalSession-192bff20503ad67a";
 
 pub(crate) fn local_session_pin(dx12: bool) -> FtePin {
+    if let Some((_, [eleven, twelve])) = BUILT_SESSION {
+        return if dx12 { twelve } else { eleven };
+    }
     if dx12 {
         FtePin {
             executable: (148168, "80312db13a575385d2a500fcc42c8fdbfae7cf5461ac5412dad75c2e6ef3f87e"),
@@ -499,6 +504,9 @@ pub(crate) fn local_app_runner(dx12: bool) -> Option<PathBuf> {
 const LOCAL_WOW64: &str = "LocalWow64-2e8923abd3af2d40";
 
 pub(crate) fn wow64_pin() -> FtePin {
+    if let Some((_, [pin])) = BUILT_WOW64 {
+        return pin;
+    }
     FtePin {
         executable: (148168, "4abf26902578767c9f1412d2afb3d0d5d92f17407613fd56430e064450f943e8"),
         manifest: (17160, "dc100751fc9f3ea4fcefd15212961d75bc498b8566d6e9bc3c8410ed7bca5477"),
@@ -521,14 +529,32 @@ pub(crate) enum AppRoute {
 }
 
 impl AppRoute {
+    fn built_folder(self) -> Option<&'static str> {
+        match self {
+            Self::Preview => None,
+            Self::Session => BUILT_SESSION.map(|p| p.0),
+            Self::Wow64 => BUILT_WOW64.map(|p| p.0),
+        }
+    }
+
+    pub(crate) fn portable(self) -> bool {
+        self.built_folder().is_some()
+    }
+
     pub(crate) fn runner(self, bin: &Path, dx12: bool) -> Option<PathBuf> {
-        let folder = match self {
+        let stock = match self {
             Self::Preview => LOCAL_PROTON,
             Self::Session => LOCAL_SESSION,
             Self::Wow64 if !dx12 => LOCAL_WOW64,
             Self::Wow64 => return None,
         };
-        let entry = app_runner(bin, dx12, folder, self.pin(dx12))?;
+        let generation = bin.join(self.built_folder().unwrap_or(stock));
+        let entry = app_runner(&generation, dx12, self)?;
+        if self.portable() {
+            app_assets(&generation)?;
+            return Some(entry);
+        }
+        local_media(&bin.join("FTEPayload3/FTEReady/kit/cw-fte"), false)?;
         if self == Self::Preview { Some(entry) } else { window_runner(entry) }
     }
 
@@ -563,27 +589,60 @@ fn window_runner(entry: PathBuf) -> Option<PathBuf> {
     Some(entry)
 }
 
-fn app_runner(bin: &Path, dx12: bool, folder: &str, pin: FtePin) -> Option<PathBuf> {
+// Only inspect the fixed anchors. The pinned controller verifies the full
+// inventory and hashes under its lease, including the guest inputs and disk.
+fn app_assets(generation: &Path) -> Option<()> {
+    let uid = unsafe { libc::geteuid() };
+    let assets = generation.join("assets");
+    let runtime = assets.join("runtime");
+    for dir in [generation.parent()?, &assets, &runtime, &runtime.join("provider")] {
+        let m = fs::symlink_metadata(dir).ok()?;
+        if !m.is_dir() || m.uid() != uid || m.mode() & 0o7777 != 0o700 {
+            return None;
+        }
+    }
+    // Guest-visible input directories may also be readable by the guest.
+    let inputs = fs::symlink_metadata(runtime.join("guest-inputs")).ok()?;
+    if !inputs.is_dir() || inputs.uid() != uid || inputs.mode() & 0o7022 != 0 {
+        return None;
+    }
+    for (name, mode) in [
+        ("g2-host", 0o500),
+        ("cocoa-way-viewer", 0o500),
+        ("base.ext4", 0o400),
+        ("g0-initramfs.img", 0o400),
+        ("Image", 0o400),
+        ("libvirglrenderer.1.dylib", 0o500),
+        ("provider/libvulkan.dylib", 0o500),
+    ] {
+        let m = fs::symlink_metadata(runtime.join(name)).ok()?;
+        if !m.is_file() || m.uid() != uid || m.mode() & 0o7777 != mode
+            || m.nlink() != 1 || m.len() == 0
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<PathBuf> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return None;
     }
-    let generation = bin.join(folder);
     let api = if dx12 { "dx12" } else { "dx11" };
-    let runner = journal_entry(&generation.join(api), false, pin)?;
+    let runner = journal_entry(&generation.join(api), false, route.pin(dx12))?;
     let addons = runner.parent()?.parent()?.join("addons");
-    for dir in [&generation, &addons] {
+    for dir in [generation, &addons] {
         let m = fs::symlink_metadata(dir).ok()?;
         if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
             return None;
         }
     }
-    let donor = bin.join("FTEPayload3/FTEReady/kit/cw-fte");
-    local_media(&donor, false)?;
     for name in ["cold.sh", "env.sh", "observe.sh", "payload.py", "primary.sh", "umu.sh", "winewayland.so"]
         .into_iter()
         .chain(dx12.then_some(["d3d12.dll", "d3d12core.dll"]).into_iter().flatten())
-        .chain((matches!(folder, LOCAL_SESSION | LOCAL_WOW64)).then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"]).into_iter().flatten())
-        .chain((folder == LOCAL_WOW64).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
+        .chain((route != AppRoute::Preview).then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"]).into_iter().flatten())
+        .chain((route == AppRoute::Wow64).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
     {
         let m = fs::symlink_metadata(addons.join(name)).ok()?;
         if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o400

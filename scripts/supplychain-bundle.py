@@ -9,6 +9,7 @@ approved --surface-kit-sha256 of its kit.json to both creation and verification.
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -297,20 +298,23 @@ def main():
                 "Surface kits require Apple Silicon and macOS 14 or newer")
         kit = args.surface_kit.absolute()
         surface = load_surface_kit(kit, args.surface_kit_sha256)
-    if not args.check and kit is not None:
-        # Keep a rejected signature or failed worker probe out of the install path.
-        require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
-        app.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=app.parent, prefix=".surface-") as staging:
-            candidate = Path(staging) / app.name
-            create_bundle(candidate, version, kit, surface)
-            check_bundle(candidate, version, args.arch, surface)
-            require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
-            candidate.rename(app)
+    if args.check:
+        check_bundle(app, version, args.arch, surface)
         return
-    if not args.check:
-        create_bundle(app, version)
-    check_bundle(app, version, args.arch, surface)
+
+    require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
+    app.parent.mkdir(parents=True, exist_ok=True)
+    # Both bundle variants must pass the same checks before they become visible.
+    # RENAME_EXCL also protects a directory created by a competing build.
+    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".cw-bundle-") as staging:
+        candidate = Path(staging) / app.name
+        create_bundle(candidate, version, kit, surface)
+        check_bundle(candidate, version, args.arch, surface)
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        if rename(os.fsencode(candidate), os.fsencode(app), 0x00000004) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(app))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,294 @@
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+
+BACKEND = "d3d11-dxvk26"
+MAX_FILES = 2048
+MAX_BYTES = 512 << 20
+MAX_MANIFEST = 1 << 20
+SUM = "/usr/bin/sha256sum"
+# These belong to the checked UMU kit. They are never fields of a game profile.
+RUNNER = {
+    "proton": "ccb67e21ef0d81cc4142ee3af74a16702292623bad11ec7047dbd6c97be62eed",
+    "filelock.py": "c50e07ad2bc2245c30037034f940581ad18b15d084b0702b33242fff7015ee34",
+}
+DXVK = {
+    "d3d11.dll": "eda4d175dfdc5822380f1339b69894980c973539c50ade87a85082d412025636",
+    "dxgi.dll": "c971b1435e74d3a871dec12e08d6650ad67b209f72c48f731a960a40f11ebd92",
+}
+SDL = {'sdl2.dll': (1586176, 'b37740a72a7a9706216df9f0134894bb7a850b356fd149398c67d874cbcfacb4'), 'sdl3.dll': (2876416, '6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1')}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def relative(path):
+    require(isinstance(path, str) and 0 < len(path) <= 180, "relative name")
+    parts = path.split("/")
+    require(len(parts) <= 12, "path depth")
+    for part in parts:
+        require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_. ()+-]{0,95}", part)
+                and not part.endswith((" ", "."))
+                and not re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[0-9]", part.split(".")[0].rstrip().lower()),
+                "unsafe or ambiguous Windows path")
+
+
+def parents(files):
+    return {path[:i] for path in files for i, c in enumerate(path) if c == "/"}
+
+
+def pack(entry, argv, files, cwd="."):
+    """Consume reviewed pins, not a directory scan. No runner, environment or command text."""
+    relative(entry)
+    require(entry == "game.exe" and cwd == "." and type(files) is dict
+            and 1 <= len(files) <= MAX_FILES and entry in files, "missing entry or inventory")
+    require(type(argv) is list and len(argv) <= 64
+            and all(isinstance(a, str) and re.fullmatch(r"[ -~]{1,512}", a) for a in argv)
+            and sum(len(a) + 1 for a in argv) <= 8192, "fixed arguments")
+    total = 0
+    for path, item in files.items():
+        relative(path)
+        require(type(item) is dict and item.keys() == {"bytes", "sha256"}
+                and type(item["bytes"]) is int and 0 <= item["bytes"] <= MAX_BYTES
+                and isinstance(item["sha256"], str) and re.fullmatch("[0-9a-f]{64}", item["sha256"]),
+                "file pin")
+        total += item["bytes"]
+        if path.lower() in SDL:
+            require((item["bytes"], item["sha256"]) == SDL[path.lower()], "unapproved SDL")
+        elif path != entry:
+            for part in path.lower().split("/"):
+                require(not part.endswith((".exe", ".dll", ".com", ".bat", ".cmd", ".drv", ".sys",
+                                           ".py", ".pyd", ".pyc", ".scr", ".cpl", ".ocx", ".msi",
+                                           ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+                                           ".msix", ".msp", ".hta", ".sh", ".jar", ".dylib", ".asi", ".lnk",
+                                           ".pif", ".bash", ".zsh"))
+                        and not re.search(r"\.(?:so|dll|exe)(?:\.|$)", part)
+                        and part not in {"proton", "wine", "wine64", "wineserver", "dxvk.conf", "vkd3d.conf"},
+                        "runtime override")
+    require(total <= MAX_BYTES and files[entry]["bytes"] >= 256, "payload size")
+    dirs = parents(files)
+    require(len(dirs) <= MAX_FILES and (cwd is None or type(cwd) is str and (cwd == "." or cwd in dirs)),
+            "working directory")
+    names = [*dirs, *files, *(os.path.join(os.path.dirname(entry), dll) for dll in DXVK)]
+    require(len(set(name.lower() for name in names)) == len(names), "path collision")
+    doc = dict(version=1, backend=BACKEND, entry=entry, cwd=cwd, argv=argv, files=files)
+    raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    require(len(raw) <= MAX_MANIFEST, "manifest size")
+    return raw
+
+
+def decode(raw, pin):
+    require(len(raw) <= MAX_MANIFEST and re.fullmatch("[0-9a-f]{64}", pin), "manifest pin")
+    # This ramdisk provides coreutils; the trimmed Python need not have _hashlib.
+    digest = subprocess.check_output([SUM], input=raw, env={"LC_ALL": "C"})
+    require(digest == (pin + "  -\n").encode("ascii"), "manifest changed")
+    doc = json.loads(raw.decode("ascii"))
+    require(type(doc) is dict and doc.keys() == {"version", "backend", "entry", "cwd", "argv", "files"}
+            and pack(doc["entry"], doc["argv"], doc["files"], doc["cwd"]) == raw,
+            "noncanonical or unsupported manifest")
+    return doc
+
+
+def regular(path, limit):
+    st = os.lstat(path)
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit
+            and not st.st_mode & 0o7022, "unsafe file")
+    return st
+
+
+def tree(root, files):
+    """Both trees are closed sets: read-only host inputs or the private pre-launch app."""
+    dirs = parents(files)
+    seen = set()
+
+    def visit(folder, prefix):
+        require(stat.S_ISDIR(os.lstat(folder).st_mode), "expected relative directory")
+        with os.scandir(folder) as children:
+            for item in children:
+                rel = prefix + item.name
+                if rel in dirs:
+                    visit(item.path, rel + "/")
+                else:
+                    require(rel in files and rel not in seen, "unexpected file or directory")
+                    st = regular(item.path, files[rel]["bytes"])
+                    require(st.st_size == files[rel]["bytes"] and stat.S_IMODE(st.st_mode) == 0o444,
+                            "asset size or mode")
+                    seen.add(rel)
+    visit(root, "")
+    require(seen == files.keys(), "incomplete payload")
+
+
+def install(src, dst, size):
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        require(os.path.samestat(os.fstat(fd), regular(src, size)), "source changed")
+        with open(dst, "xb") as target:
+            left = size
+            while left:
+                data = source.read(min(left, 256 << 10))
+                require(data, "short read")
+                target.write(data)
+                left -= len(data)
+            require(not source.read(1), "source grew")
+            os.fchmod(target.fileno(), 0o444)
+
+
+def x64(path):
+    with open(path, "rb") as stream:
+        dos = stream.read(64)
+        offset = int.from_bytes(dos[60:64], "little")
+        require(dos[:2] == b"MZ" and 64 <= offset <= 1 << 20, "DOS header")
+        stream.seek(offset)
+        pe = stream.read(94)
+        sections = int.from_bytes(pe[6:8], "little")
+        optional = int.from_bytes(pe[20:22], "little")
+        require(len(pe) == 94 and pe[:6] == b"PE\0\0d\x86" and pe[24:26] == b"\x0b\x02"
+                and 1 <= sections <= 96 and optional >= 112
+                and offset + 24 + optional + sections * 40 <= os.fstat(stream.fileno()).st_size
+                and int.from_bytes(pe[22:24], "little") & 0x2002 == 2
+                and pe[92:94] in (b"\x02\0", b"\x03\0"), "expected x64 PE32+ application")
+
+
+CWA = "/host/Payload/files.cwa"
+ICD = "/host/.build/metal-vz-graphics-app-fte-ready-a1/icd-inputs.sha256"
+
+
+def archive_pin():
+    regular(ICD, 32768)
+    with open(ICD, "rb") as sums:
+        rows = sums.read(32769).splitlines()
+    pins = [line[:64] for line in rows if line[64:] == b"  Payload/files.cwa"]
+    require(len(pins) == 1 and re.fullmatch(b"[0-9a-f]{64}", pins[0]), "archive inventory")
+    return pins[0].decode("ascii")
+
+
+def application(kit, stage):
+    root = os.path.dirname(CWA)
+    require(os.path.realpath(CWA) == CWA and os.listdir(root) == ["files.cwa"]
+            and os.statvfs(root).f_flag & os.ST_RDONLY, "read-only application source")
+    st = regular(CWA, 72 + MAX_MANIFEST + MAX_BYTES)
+    require(stat.S_IMODE(st.st_mode) == 0o444, "archive mode")
+    fd = os.open(CWA, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        require(os.path.samestat(st, os.fstat(fd)), "archive changed")
+        head = source.read(72)
+        n = int.from_bytes(head[4:8], "little")
+        require(len(head) == 72 and head[:4] == b"CWA1" and 0 < n <= MAX_MANIFEST, "CWA1 header")
+        raw = source.read(n)
+        require(len(raw) == n, "short manifest")
+        doc = decode(raw, head[8:].decode("ascii"))
+        require(72 + n + sum(x["bytes"] for x in doc["files"].values()) == st.st_size,
+                "CWA1 length")
+        result = prepare(doc, source, kit, stage)
+        require(os.path.samestat(st, os.lstat(CWA)) and st.st_size == os.fstat(fd).st_size,
+                "archive replaced")
+        return result
+
+
+def unpack(source, app, files):
+    for name in sorted(files):
+        left = files[name]["bytes"]
+        with open(os.path.join(app, name), "xb") as target:
+            first = True
+            while left:
+                data = source.read(min(left, 256 << 10))
+                require(data, "short asset")
+                if first and name != "game.exe" and name.lower() not in SDL:
+                    require(not data.startswith((b"MZ", b"\x7fELF", b"#!")), "executable asset")
+                first = False
+                target.write(data)
+                left -= len(data)
+            os.fchmod(target.fileno(), 0o444)
+    require(not source.read(1), "CWA1 trailing data")
+
+
+def prepare(doc, source, kit, stage):
+    app = os.path.join(kit, "app")
+    files = doc["files"].copy()
+    require(os.path.realpath(app) == app and stat.S_IMODE(os.stat(app).st_mode) == 0o700
+            and os.stat(app).st_uid == os.getuid(), "private app directory")
+    if stage:
+        require(not os.listdir(app), "app directory already used")
+        space = os.statvfs(app)
+        require(space.f_bavail * space.f_frsize >= sum(f["bytes"] for f in files.values()) + (128 << 20),
+                "insufficient private scratch")
+        for name in sorted(parents(files)):
+            os.mkdir(os.path.join(app, name), 0o700)
+        unpack(source, app, files)
+    for dll, pin in DXVK.items():
+        name = os.path.join(os.path.dirname(doc["entry"]), dll)
+        src = os.path.join(kit, "dxvk26", dll)
+        size = regular(src, 32 << 20).st_size
+        if stage:
+            install(src, os.path.join(app, name), size)
+        files[name] = dict(bytes=size, sha256=pin)
+    tree(app, files)
+    for name in RUNNER:
+        regular(os.path.join(kit, name), 1 << 20)
+    compiler = {'files/lib/wine/aarch64-windows/d3dcompiler_47.dll': '56a38cd3420a958f4227aa256a4bbc6977eeaba96311b46df5be57f8c7b690c0', 'files/lib/wine/aarch64-windows/wined3d.dll': '50b73c8e12f7dd6e662d9f9636e36f002f454ff06c0f3b5fd9a7cff272f4db04'}
+    for name in compiler:
+        regular(os.path.join(kit, name), 128 << 20)
+    pins = {**RUNNER, **compiler, CWA: archive_pin(),
+            "files/lib/wine/aarch64-unix/winewayland.so": "19639b4f2b1f0640099f546fd57d7923a9773b116720e7b7e285196959f5afb7", **{"app/" + name: info["sha256"] for name, info in files.items()}}
+    checks = "".join(f"{pin}  {name}\n" for name, pin in pins.items()).encode("ascii")
+    result = subprocess.run([SUM, "--strict", "--quiet", "-c", "-"], cwd=kit, input=checks,
+                            env={"LC_ALL": "C"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    require(result.returncode == 0, "application or runtime digest mismatch")
+    entry = os.path.join(app, doc["entry"])
+    x64(entry)
+    cwd = app
+    command = [kit + "/python/bin/python3.12", "-B", "-E", "-s", "-S",
+               kit + "/proton", "runinprefix", entry, *doc["argv"]]
+    return cwd, command
+
+
+def main(phase):
+    require(phase in ("stage", "dispatch") and sys.platform == "linux" and sys.flags.isolated
+            and sys.flags.no_site and sys.dont_write_bytecode
+            and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 65534 and not os.getgroups(),
+            "expected unprivileged Ready guest")
+    app = os.getcwd()
+    require(re.fullmatch(r"/tmp/g2-proton\.[A-Za-z0-9]{8}/kit/app", app)
+            and os.statvfs("/host").f_flag & os.ST_RDONLY
+            and os.listdir("/sys/class/net") == ["lo"], "private offline staging only")
+    kit = os.path.dirname(app)
+    state = os.path.dirname(kit)
+    python = kit + "/python/bin/python3.12"
+    unix = kit + "/files/lib/wine/aarch64-unix"
+    require(sys.executable == python and os.path.realpath(python) == python
+            and os.environ.get("HOME") == state + "/home" and os.environ.get("PATH") == "/usr/bin:/bin"
+            and os.environ.get("LD_LIBRARY_PATH") == f"{unix}:{state}/addon/usr/lib:{kit}/arm-libs:/usr/lib",
+            "wrong UMU interpreter or environment")
+    cwd, command = application(kit, phase == "stage")
+    if phase == "stage":
+        return
+    env = os.environ
+    runtime = env.get("XDG_RUNTIME_DIR", "")
+    display = runtime + "/wayland-coast"
+    require(re.fullmatch(r"/run/g2-efte\.[A-Za-z0-9]{8}", runtime)
+            and env.get("WAYLAND_DISPLAY") == display and stat.S_ISSOCK(os.lstat(display).st_mode)
+            and os.lstat(display).st_uid == os.getuid()
+            and not {"DISPLAY", "WAYLAND_SOCKET", "CW_PRIMARY_FD", "LD_PRELOAD"} & env.keys()
+            and env.get("PROTON_USE_ARM64") == "1" and env.get("WINEPREFIX") == state + "/compat/pfx/"
+            and env.get("WINESERVER") == kit + "/files/bin-arm64/wineserver"
+            and env.get("WINELOADER") == unix + "/wine"
+            and env.get("WINEDLLOVERRIDES") == 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe,winex11.drv=;winewayland.drv=b;vulkan-1,winevulkan,d3dcompiler_47=b;dxgi,d3d11=n'
+            and env.get("VK_DRIVER_FILES") == "/usr/share/vulkan/icd.d/virtio_icd.json",
+            "expected private Ready display and UMU environment")
+    # Replace this interpreter, preserving timeout -> Python -> Wine parentage.
+    os.chdir(cwd)
+    os.execv(python, command)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("expected stage|dispatch")
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.CalledProcessError) as error:
+        sys.exit("CWA1 refused: " + type(error).__name__)

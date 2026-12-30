@@ -1,0 +1,139 @@
+--- a/meson.build
++++ b/meson.build
+@@ -199,7 +199,7 @@
+ )
+ 
+ dxvk_version = vcs_tag(
+-  command: ['git', 'describe', '--dirty=+'],
++  command: ['echo', 'v2.6-cwq1'],
+   input:  'version.h.in',
+   output: 'version.h',
+ )
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1280,6 +1280,15 @@
+ 
+     if (FAILED(hr))
+       return hr;
++
++    // Validate capability probes as well as real query creation.
++    if (pQueryDesc->Query == D3D11_QUERY_PIPELINE_STATISTICS
++     && !m_dxvkDevice->features().core.features.pipelineStatisticsQuery) {
++      static std::atomic_flag warned = ATOMIC_FLAG_INIT;
++      if (!warned.test_and_set(std::memory_order_relaxed))
++        Logger::warn("D3D11Device::CreateQuery: pipelineStatisticsQuery disabled (DXGI_ERROR_UNSUPPORTED)");
++      return DXGI_ERROR_UNSUPPORTED;
++    }
+     
+     if (!ppQuery)
+       return S_FALSE;
+--- a/src/dxvk/dxvk_gpu_query.h
++++ b/src/dxvk/dxvk_gpu_query.h
+@@ -249,6 +249,7 @@
+     VkQueryControlFlags m_flags = 0u;
+     uint32_t            m_index = 0u;
+     bool                m_ended = false;
++    bool                m_failed = false;
+ 
+     sync::Spinlock      m_mutex;
+     DxvkQueryData       m_queryData = { };
+--- a/src/dxvk/dxvk_gpu_query.cpp
++++ b/src/dxvk/dxvk_gpu_query.cpp
+@@ -38,6 +38,8 @@
+ 
+     if (!m_ended)
+       return DxvkGpuQueryStatus::Invalid;
++    if (m_failed)
++      return DxvkGpuQueryStatus::Failed;
+ 
+     // Accumulate query data from all available queries
+     DxvkGpuQueryStatus status = accumulateQueryDataLocked();
+@@ -63,6 +65,7 @@
+     m_queries.clear();
+     m_queryData = { };
+     m_ended = false;
++    m_failed = false;
+   }
+ 
+ 
+@@ -76,6 +79,12 @@
+     // Already accumulate available queries here in case
+     // we already allocated a large number of queries
+     std::lock_guard lock(m_mutex);
++
++    // A missing segment invalidates the entire interval, not just that draw.
++    if (!query || m_failed) {
++      m_failed = true;
++      return;
++    }
+ 
+     if (m_queries.size() >= m_queries.MinCapacity)
+       accumulateQueryDataLocked();
+@@ -197,6 +206,9 @@
+ 
+     if (!m_free)
+       createQueryPool();
++
++    if (unlikely(!m_free))
++      return nullptr;
+ 
+     return std::exchange(m_free, m_free->m_next);
+   }
+@@ -232,8 +244,9 @@
+ 
+     VkQueryPool queryPool = VK_NULL_HANDLE;
+ 
+-    if (vk->vkCreateQueryPool(vk->device(), &info, nullptr, &queryPool)) {
+-      Logger::err(str::format("DXVK: Failed to create query pool (", m_queryType, "; ", m_queryPoolSize, ")"));
++    VkResult vr = vk->vkCreateQueryPool(vk->device(), &info, nullptr, &queryPool);
++    if (vr != VK_SUCCESS || !queryPool) {
++      Logger::err(str::format("DXVK: Failed to create query pool (", m_queryType, "; ", m_queryPoolSize, "): ", vr));
+       return;
+     }
+ 
+@@ -344,6 +357,9 @@
+     query->addGpuQuery(q);
+     query->end();
+ 
++    if (unlikely(!q))
++      return;
++
+     std::pair<VkQueryPool, uint32_t> handle = q->getQuery();
+ 
+     cmd->resetQuery(handle.first, handle.second);
+@@ -406,6 +422,12 @@
+     // a new GPU query and assign it to all virtual queries.
+     if ((m_activeTypes & getQueryTypeBit(type)) && !array.queries.empty()) {
+       array.gpuQuery = m_pool->allocQuery(type);
++      if (unlikely(!array.gpuQuery)) {
++        for (const auto& q : array.queries)
++          q->addGpuQuery(nullptr);
++        return;
++      }
++
+       auto handle = array.gpuQuery->getQuery();
+ 
+       // If any active occlusion query has the precise flag set, we need
+--- a/src/dxvk/hud/dxvk_hud_item.cpp
++++ b/src/dxvk/hud/dxvk_hud_item.cpp
+@@ -250,6 +250,9 @@
+           HudPos              position) {
+     if (!m_gpuBuffer)
+       createResources(ctx);
++
++    if (unlikely(!m_query))
++      return position;
+ 
+     HudPos minPos = {  12, -128 };
+     HudPos maxPos = { 162, -128 };
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -443,7 +443,7 @@
+ 
+     auto iter = m_shaderLibraries.emplace(
+       std::piecewise_construct,
+-      std::tuple(),
++      std::tuple(key),
+       std::tuple(m_device, this, key, layout));
+     return &iter.first->second;
+   }

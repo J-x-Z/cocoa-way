@@ -1,0 +1,39 @@
+{
+  "assets": {
+    "runtime/Image": [50485760, "c0913c0aecc547cbb8040cc73b8ee0ad92a377b8d8f70a5f3d3f4f7747e552a1"],
+    "runtime/base.ext4": [8589934592, "53d2ad88d6eec2105e826d6a24b9b507f01bec7ea700049a2cf3c91f0c5c5081"],
+    "runtime/cocoa-way-viewer": [1915920, "96d61d21e0f34b74ab1cb0a675e71c06f3b3707fb6908a289db487d1bbd00c21"],
+    "runtime/g0-initramfs.img": [21501285, "86de2c15a1f7023c31442ff1838512cd6dd7bed5e66f4eb05e9fc1b763b24995"],
+    "runtime/g2-host": [961696, "42e2c70afd6a7bff8b9b117b56d98edba8a775edc14f75002ca0caacff81369b"],
+    "runtime/guest-inputs/.build/metal-vz-graphics-app-fte-ready-a1/cocoa-way-bridge": [7082160, "474a76fd329d455d4d297cfc3ed3bc46bc9d6f8a20f9f85acb7152f05c26c941"],
+    "runtime/guest-inputs/Arch/guest-run.sh": [1915, "91ff4b2ee817743eb50c1c0d9261dd8412ecac336cf9a6cda55b9ad43bcc444e"],
+    "runtime/guest-inputs/Games/fex/coast.sh": [4296, "9399da0247b52d2da2c1b0f52184db77aafecfaf0274c5782c5beaa8c97ec00e"],
+    "runtime/guest-inputs/Guest/venus-graphics-run.sh": [304, "0b6edc3e908b25f9b015e1b371c26469b529b943c2169e62109abf63b8c55340"],
+    "runtime/guest-inputs/Guest/venus-icd-run.sh": [1514, "0306a6f62d35f43d380322229c2d474606faf80c25a1f4c1fb5e22bddfc4c402"],
+    "runtime/guest-inputs/Notices/id1/COPYING": [1697, "c3426ae10fd52ab1a3c3d4de4f2fae60543403e3cfd09ae5dc2ec16ae4717d28"],
+    "runtime/guest-inputs/Notices/id1/CREDITS": [3254, "60b632851de3e5d02cb96ed158ff06700ced1c9fb6425f2d5d10509392021bd0"],
+    "runtime/guest-inputs/Notices/id1/README-IMPORTANT-LICENCE-INFO": [706, "121e4f2bbae888f442be76795c7e1b431bbfce9c7dd968407b4da969ccb50eae"],
+    "runtime/guest-inputs/Ready/cw-proton-aarch64.tar.zst": [46342130, "c59d7762b1cf6a4914e5fae2f6860cac629493a75dd3caeed009e6323c58b0ca"],
+    "runtime/libvirglrenderer.1.dylib": [2606808, "be1d75a8772080dcfc5b4c94b755a51653479fff56adb47d98d44d839b86acec"],
+    "runtime/provider/libvulkan.dylib": [10974064, "74c8b777f935ecafb87685bf1de37a95d4cf3cd0fc33a03e8cef3dd8f3ec2447"]
+  },
+  "session": {
+    "cw-pad": [416000, "1e8c61572094a43cd5c20853ca630b6a94752d1a738e0153e6ffc6bca61e14cb"],
+    "wayland-umu.sha256": [36657, "771d7588f365d18ad98a2a5b6f20c9be90b2f511d9c3cbd5ede83b48586056ef"],
+    "wayland-umu.tar.zst": [1460652, "1a18ecf3d8f2d175ccf6dd82e0a9db27cc4eafb89823096831a5dc50ed7646f2"],
+    "winewayland.so": [172736, "19639b4f2b1f0640099f546fd57d7923a9773b116720e7b7e285196959f5afb7"]
+  },
+  "dx12": {
+    "d3d12.dll": [135168, "a370f30e031ac325ad525d6f034a824ba1d9547674b046fa95c10643d987a0ce"],
+    "d3d12core.dll": [4968448, "e5a1847e81613127306d6513a81a2dce68cd7b2899231be07263735c6c6782bb"]
+  },
+  "topology": {
+    "d3d12core.dll": [4964352, "78c0b7d074a5ea41d62459ac2ee8a24e451a6d117219722ea93ae383b53d8e44"]
+  },
+  "wow64": {
+    "d3d11.dll": [3940352, "a048da238cfb41c5769eeb9cf2de8c2299ec29ac75c41a6dce445f76e6b6a0ce"],
+    "dxgi.dll": [2572288, "f9be3d063c6458805001d0a91084d306eb41f5867a759211d50ccc1e280d2532"],
+    "winewayland.drv": [8704, "c380a06f24a940ff85508d5478c92d8259b538b546434e1676455dac00c259c6"],
+    "wow64.tar.gz": [66995450, "de77d81ae14eabd0b73709760211365144beac508460adb49e53d7e95434eeb4"]
+  }
+}

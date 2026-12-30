@@ -99,11 +99,25 @@ pub(crate) const PROBE_TIMED_OUT: &str =
 pub(crate) const PROBE_STOPPED: &str =
     "The startup check stopped at a resource limit or lost its host connection.";
 
+fn check_session_space(end: &serde_json::Value) -> io::Result<()> {
+    let field = |k: &str| end[k].as_u64().ok_or_else(invalid);
+    let start = field("volume_free_start_bytes")?;
+    let low = field("volume_free_min_bytes")?;
+    if start.checked_sub(low) != Some(field("whole_volume_growth_peak")?) {
+        return Err(invalid());
+    }
+    if !storage_available(start, 0) || low <= EXTERNAL_FLOOR {
+        return Err(io::Error::other(SPACE_REQUIRED));
+    }
+    Ok(())
+}
+
 fn preflight_failure(end: &serde_json::Value) -> &'static str {
     // The supervisor measures volume-wide growth, not just the guest's writes.
     match end["provider_status"].as_u64() {
         Some(124) => PROBE_TIMED_OUT,
-        Some(125) if end["whole_volume_growth_peak"].as_u64().is_some_and(|b| b >= 16 << 20) => {
+        Some(125) if end.get("volume_free_min_bytes").is_none()
+            && end["whole_volume_growth_peak"].as_u64().is_some_and(|b| b >= 16 << 20) => {
             VOLUME_BUSY
         }
         Some(125) => PROBE_STOPPED,
@@ -115,10 +129,11 @@ fn invalid() -> io::Error {
     io::Error::other(BAD)
 }
 
-#[cfg(any(target_os = "macos", test))]
+const EXTERNAL_FLOOR: u64 = 300 << 30;
+
 fn storage_available(free: u64, remaining: u64) -> bool {
     // Keep the controller's full growth budget above the external volume floor.
-    const RESERVE: u64 = (300 << 30) + (120 << 20);
+    const RESERVE: u64 = EXTERNAL_FLOOR + (120 << 20);
     free.saturating_sub(remaining) > RESERVE
 }
 
@@ -237,7 +252,7 @@ impl GameSession {
             "-video_mode", "-1",
             "-video_width", "1920",
             "-video_height", "1080",
-            "-video_fullscreen", "0",
+            "-video_fullscreen", "1",
             "-video_multisample", "1",
         ].map(String::from);
         Self::prepare_package(false, Route::Wow64, &active, |root| {
@@ -374,12 +389,16 @@ pub(super) fn finish(
         run,
         bytes,
     )?;
-    if !fte::bounded_runtime(&end)
+    if end["runtime_reclaimed"] != true
+        || (!route.portable() && !fte::bounded_runtime(&end))
         || (end["host_status"].is_number() && end["clone_reclaimed"] != true)
     {
         return Err(io::Error::other(
             "The guest or runtime did not confirm cleanup. Check the local preview status.",
         ));
+    }
+    if route.portable() {
+        check_session_space(&end)?;
     }
     if matches!(code, 129 | 130 | 143) {
         if end["owned_child_reaped"] != true
@@ -518,6 +537,22 @@ mod tests {
             assert!(storage_available(reserve + remaining + 1, remaining));
         }
         assert!(!storage_available(reserve + 1, u64::MAX));
+    }
+
+    #[test]
+    fn concurrent_build_does_not_count_as_guest_disk_use() {
+        let mut end = json!({
+            "volume_free_start_bytes": EXTERNAL_FLOOR + (2_u64 << 30),
+            "volume_free_min_bytes": EXTERNAL_FLOOR + (1_u64 << 30),
+            "whole_volume_growth_peak": 1_u64 << 30,
+            "provider_status": 125
+        });
+        assert!(check_session_space(&end).is_ok());
+        assert_eq!(preflight_failure(&end), PROBE_STOPPED);
+        end["whole_volume_growth_peak"] = json!(2_u64 << 30);
+        assert_ne!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
+        end["volume_free_min_bytes"] = json!(EXTERNAL_FLOOR);
+        assert_eq!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
     }
 
     #[test]

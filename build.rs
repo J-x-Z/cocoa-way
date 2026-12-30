@@ -1,4 +1,9 @@
+#[path = "build_support/app_pins.rs"]
+mod app_pins;
+
 fn main() {
+    app_pins::generate();
+
     #[cfg(target_os = "macos")]
     {
         // Use pkg-config so Homebrew/Nix/other setups can resolve dependencies.
