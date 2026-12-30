@@ -28,6 +28,10 @@ INPUTS = {
 VIRGL = "libvirglrenderer.1.dylib"
 VIRGL_PIN = "f97c9801da38729a5652d0bce0323f8be2fed944d79da46ecceb00e3fe46a72e"
 FRAMEWORKS = "@executable_path/../Frameworks"
+# Separate offline build inputs. Neither package is an approved boot image.
+SOURCE_CLIENT = "f53fd1a557f8bbdccce9e270caf2757050d670edef71798d89b2ca9bcd727e41"
+SIGNED_CLIENT = "d9a5a5f1d45699de37208937fe557914f973f4b39363784dfe928f2574a9c02c"
+SOURCE_TPM = "7a73a74e09199ea4604de8985700e05fd3fe1c8adf2ba47895b9a492935af90d"
 FLOOR = 300 << 30
 SCRATCH = 2 << 30
 
@@ -101,15 +105,24 @@ def check_link(run, otool, path, *, helper):
         raise ValueError("unexpected CWNC runtime search path: " + path.name)
 
 
-def build(inputs, bundle, renderer, start_gate):
+def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
     paths, w, h, pins = inputs
     w.external_volume()
     reserve(w.TARGET, SCRATCH)
     paths.reference(w.BRIDGE, w.REV)
-    paths.target_directory(bundle)
     paths.target_directory(renderer.parent)
-    w.pinned(renderer, VIRGL, expected=VIRGL_PIN)
-    w.preflight(bundle)
+    if rebuilt_tpm is None:
+        paths.target_directory(bundle)
+        w.preflight(bundle)
+        tpm, tpm_pin = bundle / w.TPMS, w.PINS[w.TPMS]
+        raw_pin = client_pin = VIRGL_PIN
+    else:
+        w.require(start_gate and bundle is None, "source build requires a gate and no donor")
+        paths.target_directory(rebuilt_tpm.parent)
+        tpm, tpm_pin = rebuilt_tpm, SOURCE_TPM
+        raw_pin, client_pin = SOURCE_CLIENT, SIGNED_CLIENT
+    w.pinned(tpm, w.TPMS, expected=tpm_pin)
+    w.pinned(renderer, VIRGL, expected=raw_pin)
     scratch = paths.target_directory(w.TARGET / "tmp", create=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="winarm-cwnc-") as name:
         work = Path(name)
@@ -130,7 +143,12 @@ def build(inputs, bundle, renderer, start_gate):
         lib = work / "lib"
         lib.mkdir()
         w.copy_new(renderer, lib / VIRGL, 0o700)
-        w.pinned(lib / VIRGL, VIRGL, expected=VIRGL_PIN)
+        w.pinned(lib / VIRGL, VIRGL, expected=raw_pin)
+        if rebuilt_tpm is not None:
+            # Only sign the private copy. The renderer recipe pins its raw linker output.
+            run("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
+                "--identifier", "org.cocoaway.preview.virgl", lib / VIRGL)
+            w.pinned(lib / VIRGL, VIRGL, expected=client_pin)
         run("/usr/bin/codesign", "--verify", "--strict", lib / VIRGL)
         check_link(run, otool, lib / VIRGL, helper=False)
         (lib / "libvirglrenderer.dylib").symlink_to(VIRGL)
@@ -167,9 +185,17 @@ def build(inputs, bundle, renderer, start_gate):
         w.require(os.fsencode(work) not in exe.read_bytes(), "CWNC helper contains a temporary path")
         shipped = stage / "Frameworks" / VIRGL
         w.copy_new(lib / VIRGL, shipped, 0o700)
-        w.pinned(shipped, VIRGL, expected=VIRGL_PIN)
-        w.copy_new(bundle / w.TPMS, stage / w.TPMS)
-        w.pinned(stage / w.TPMS, w.TPMS)
+        w.pinned(shipped, VIRGL, expected=client_pin)
+        staged_tpm = stage / w.TPMS
+        w.copy_new(tpm, staged_tpm)
+        w.pinned(staged_tpm, w.TPMS, expected=tpm_pin)
+        for binary in (shipped, staged_tpm):
+            run("/usr/bin/codesign", "--verify", "--strict", binary)
+        if rebuilt_tpm is not None:
+            deps = [row.strip().split(" (compatibility version", 1)[0]
+                    for row in run(otool, "-L", staged_tpm).splitlines()[1:]]
+            w.require(deps == ["@rpath/" + staged_tpm.name, str(w.crypto_library()), "/usr/lib/libSystem.B.dylib"]
+                      and "LC_RPATH" not in run(otool, "-l", staged_tpm), "unexpected TPM dependencies")
         h["sign"](exe)
         digest = h["digest"](exe)
         reserve(w.TARGET)
@@ -182,12 +208,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("bundle", type=Path, nargs="?", help="local pinned Contents under target/")
     parser.add_argument("--neptune-close", type=Path, metavar="LIBVIRGL", help="pinned arm64 renderer under target/")
+    parser.add_argument("--rebuilt-tpm", type=Path, metavar="LIBTPMS",
+                        help="offline build with source-built TPM and raw virgl client instead of a donor")
     parser.add_argument("--start-gate", action="store_true", help="require PROBE/READY before allocation")
     parser.add_argument("--check-sources", action="store_true", help="check repository sources only; no build")
     args = parser.parse_args()
     if args.check_sources:
-        if args.bundle or args.neptune_close or args.start_gate:
+        if args.bundle or args.neptune_close or args.start_gate or args.rebuilt_tpm:
             parser.error("--check-sources takes no build options")
+    elif args.rebuilt_tpm is not None:
+        if args.bundle or not args.neptune_close or not args.start_gate:
+            parser.error("--rebuilt-tpm requires --neptune-close and --start-gate, without a bundle")
     elif not args.bundle or not args.neptune_close:
         parser.error("bundle and --neptune-close are required for a build")
     try:
@@ -196,7 +227,7 @@ def main():
             print(f"portable CWNC sources OK: {len(inputs[3])} pinned inputs")
         else:
             os.umask(0o077)
-            build(inputs, args.bundle, args.neptune_close, args.start_gate)
+            build(inputs, args.bundle, args.neptune_close, args.start_gate, args.rebuilt_tpm)
     except (OSError, ValueError, ImportError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
