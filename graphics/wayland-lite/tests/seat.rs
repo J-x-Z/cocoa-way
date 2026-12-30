@@ -108,7 +108,8 @@ impl Dispatch<WlRegistry, ()> for Client {
                 ("wp_cursor_shape_manager_v1", 1) => {
                     assert!(c.shape_global.replace((registry.clone(), name)).is_none());
                 }
-                ("wl_data_device_manager", 2) => {
+                ("wl_data_device_manager", 3) => {
+                    c.selection.global = Some((registry.clone(), name));
                     let manager = registry.bind(name, version, q, ());
                     assert!(c.selection.manager.replace(manager).is_none());
                 }

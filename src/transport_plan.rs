@@ -210,7 +210,7 @@ fn guest_bridge() -> Value {
         "binary":"cocoa-way-bridge", "capabilities":"cocoa-way-bridge --capabilities",
         "launch":"Unprivileged Linux, one WAYLAND_SOCKET client. Launcher supplies read-write VirtIO ports or stream sockets on FDs 3/4/5 (control, input, graphics).",
         "options":"run-fds: --keymap FILE for keyboard, --output W H SCALE MILLIHZ for virtual output.",
-        "selection":"Guest-local wl_data_device_manager v2 with keyboard focus. Manual UTF-8 and additional PNG exchange need the matched five-port kit and explicit opt-in on both sides. No drag and drop.",
+        "selection":"Guest-local wl_data_device_manager v3 with keyboard focus. Manual UTF-8 and additional PNG exchange need the matched five-port kit and explicit opt-in on both sides. No drag and drop.",
         "damage":"Baseline keeps full damage. Choose one: --row-diff skips unchanged outer rows, --row-reuse also recycles a snapshot, --rect-diff crops horizontally, --regions packs bounded groups of changed rows, --fused compares SHM in bands while reading from a full, acknowledged base.",
         "cursor":{
             "opt_in":"run-fds --pointer requires FD 6 and a mutually negotiated CWT1 cursor lane.",

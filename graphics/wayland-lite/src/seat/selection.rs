@@ -10,12 +10,15 @@ use std::{
 };
 use wayland_backend::server::{ClientId, ObjectId};
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     protocol::{
         wl_data_device::{Request as DeviceRequest, WlDataDevice as Device},
         wl_data_device_manager::{Request as Manage, WlDataDeviceManager as Manager},
-        wl_data_offer::{Request as OfferRequest, WlDataOffer as Offer},
-        wl_data_source::{Event as SourceEvent, Request as SourceRequest, WlDataSource as Source},
+        wl_data_offer::{Error as OfferError, Request as OfferRequest, WlDataOffer as Offer},
+        wl_data_source::{
+            Error as SourceError, Event as SourceEvent, Request as SourceRequest,
+            WlDataSource as Source,
+        },
     },
 };
 
@@ -34,6 +37,7 @@ enum Owner {
 struct Formats {
     types: Vec<String>,
     used: bool,
+    drag_only: bool,
 }
 
 #[derive(Default)]
@@ -48,7 +52,7 @@ pub(super) struct Selection {
 }
 
 impl Provider {
-    /// Advertise v2 guest-local clipboard before dispatch. Requires a keyboard.
+    /// Advertise v3 guest-local clipboard before dispatch. Requires a keyboard.
     /// This single-client provider declines drag-and-drop. No automatic sharing.
     pub fn enable_data_device(&mut self) -> io::Result<()> {
         let (seat, _) = self.input_seat()?;
@@ -60,7 +64,7 @@ impl Provider {
         seat.clipboard = Some(Selection::default());
         self.display
             .handle()
-            .create_global::<State, Manager, _>(2, ());
+            .create_global::<State, Manager, _>(3, ());
         Ok(())
     }
 
@@ -229,6 +233,9 @@ impl Selection {
             let Some(f) = self.sources.get_mut(&new.id()) else {
                 return;
             };
+            if f.drag_only {
+                return new.post_error(SourceError::InvalidSource, "drag source used as selection");
+            }
             if f.used {
                 return;
             }
@@ -353,16 +360,30 @@ impl Dispatch<Source, ()> for State {
         dh: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        if let SourceRequest::Offer { mime_type } = req
-            && let Some(f) = state.clipboard().sources.get_mut(&source.id())
-            && !f.used
-            && !mime_type.is_empty()
-            && !f.types.contains(&mime_type)
-        {
-            if f.types.len() >= 64 || mime_type.len() > 255 {
-                return state.limit(dh, c"too many or oversized clipboard formats");
+        let Some(f) = state.clipboard().sources.get_mut(&source.id()) else {
+            return;
+        };
+        match req {
+            SourceRequest::Offer { mime_type }
+                if !f.used && !mime_type.is_empty() && !f.types.contains(&mime_type) =>
+            {
+                if f.types.len() >= 64 || mime_type.len() > 255 {
+                    return state.limit(dh, c"too many or oversized clipboard formats");
+                }
+                f.types.push(mime_type);
             }
-            f.types.push(mime_type);
+            SourceRequest::SetActions { dnd_actions } => {
+                if f.used || f.drag_only {
+                    source.post_error(SourceError::InvalidSource, "source already configured");
+                } else if matches!(dnd_actions, WEnum::Unknown(_)) {
+                    source.post_error(SourceError::InvalidActionMask, "unknown drag actions");
+                } else {
+                    // Even an empty mask makes this a drag-only source. StartDrag
+                    // will cancel it, never publish it as a clipboard selection.
+                    f.drag_only = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -390,6 +411,16 @@ impl Dispatch<Offer, ()> for State {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        // Only selection offers are created. v3 reserves these requests for DnD.
+        match req {
+            OfferRequest::Finish => {
+                return offer.post_error(OfferError::InvalidFinish, "not a drag offer");
+            }
+            OfferRequest::SetActions { .. } => {
+                return offer.post_error(OfferError::InvalidOffer, "not a drag offer");
+            }
+            _ => {}
+        }
         if let OfferRequest::Receive { mime_type, fd } = req {
             let board = state.clipboard();
             if board

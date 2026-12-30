@@ -34,6 +34,7 @@ enum Notice {
 #[derive(Default)]
 pub(super) struct Selection {
     pub(super) manager: Option<Manager>,
+    pub(super) global: Option<(WlRegistry, u32)>,
     notices: Vec<Notice>,
 }
 
@@ -565,6 +566,65 @@ fn manager_requires_interactive_keyboard_before_dispatch() {
         p.provider.enable_data_device().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn v2_and_v3_devices_share_only_the_selection() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+    let (mut p, _, device, serial) = Pair::clipboard();
+    assert_eq!(device.version(), 3);
+    let (registry, name) = p.client.selection.global.as_ref().unwrap();
+    let manager: Manager = registry.bind(*name, 2, &p.q, ());
+    let legacy = manager.get_data_device(p.client.seat.as_ref().unwrap(), &p.q, ());
+    let drag = p.source(&[TEXT]);
+    drag.set_actions(DndAction::Copy);
+    device.start_drag(Some(&drag), &p.surface(), None, serial);
+    p.sync();
+    assert_eq!(
+        p.notices(),
+        [
+            Notice::Selected(legacy.clone(), None),
+            Notice::Cancelled(drag)
+        ]
+    );
+    let src = p.source(&[TEXT]);
+    device.release();
+    legacy.set_selection(Some(&src), serial);
+    p.sync();
+    let offer = p.published(&legacy, &[TEXT]);
+    assert_eq!(offer.version(), 2);
+    p.transfer(&offer, TEXT, Some(&src));
+}
+
+#[test]
+fn drag_actions_never_promote_a_clipboard_offer_or_source() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+    for finish in [false, true] {
+        let (mut p, _, device, serial) = Pair::clipboard();
+        let src = p.source(&[TEXT]);
+        device.set_selection(Some(&src), serial);
+        p.sync();
+        let offer = p.published(&device, &[TEXT]);
+        let code = if finish {
+            offer.finish();
+            wl_data_offer::Error::InvalidFinish
+        } else {
+            offer.set_actions(DndAction::Copy, DndAction::Copy);
+            wl_data_offer::Error::InvalidOffer
+        };
+        assert_eq!(p.dispatch(), Turn::ProtocolError);
+        let _ = p.conn.prepare_read().unwrap().read();
+        assert_eq!(p.conn.protocol_error().unwrap().code, code as u32);
+    }
+    let (mut p, _, device, serial) = Pair::clipboard();
+    let src = p.source(&[TEXT]);
+    src.set_actions(DndAction::empty());
+    device.set_selection(Some(&src), serial);
+    assert_eq!(p.dispatch(), Turn::ProtocolError);
+    let _ = p.conn.prepare_read().unwrap().read();
+    let error = p.conn.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_data_source");
+    assert_eq!(error.code, wl_data_source::Error::InvalidSource as u32);
 }
 
 #[test]
