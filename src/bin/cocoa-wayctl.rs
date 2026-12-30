@@ -243,14 +243,14 @@ fn run() -> Result<ControlResponse, String> {
 
 fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, String> {
     let value = match (command, args) {
-        ("app-preview", []) => runtime_guide::app_preview(
-            game_preview::local_app_runner(false).is_some(),
-            game_preview::local_app_runner(true).is_some(),
-            game_preview::local_session_runner(false).is_some(),
-            game_preview::local_session_runner(true).is_some(),
-            game_preview::wow64_runner().is_some(),
-            game_preview::library::selected(),
-        ),
+        ("app-preview", []) => {
+            use game_preview::library;
+            let library::Selection { root, selected } = library::selection();
+            let entries = library::Entries::scan(root.as_deref());
+            let storage = root.as_deref().filter(|_| entries.any())
+                .map(|dir| game_session::local_app::launch_storage(dir).map_err(|e| e.kind()));
+            runtime_guide::app_preview(entries, selected, storage)
+        }
         ("game-preview", []) => runtime_guide::game_preview(
             &game_preview::available(), game_preview::LibreKits::available(),
             runtime_guide::windows_qa::WindowsKits::available(),
@@ -360,7 +360,7 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
 fn print_help() {
     println!(
         "cocoa-wayctl [--json] [--socket PATH] [--limit N] COMMAND [ARGS...]\n\n\
-         Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching external APFS runtime without copying files)\n  app-preview (check installed entries only)\n  app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Trusted standalone x64 .exe and selected data (512 MiB, 2047 additional files). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline, temporary Linux VM with Proton; no saved changes. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
+         Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching external APFS runtime without copying files)\n  app-preview (check matching runtimes and temporary storage; no launch or download)\n  app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Trusted standalone x64 .exe and selected data (512 MiB, 2047 additional files). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline, temporary Linux VM with Proton; no saved changes. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
          Optional local game preview (macOS arm64):\n  game-preview (offline entry check)\n  game-run sopwith play|qa [portable|q2|gamepad] (boots a diskless guest; portable by default; Escape ends play; qa uses synthetic input)\n  In gamepad play, focus the window: P cycles controllers, Return selects, 0 returns to keyboard only.\n  game-run sopwith play|qa windows (private Windows ARM copy; manual console start and shutdown even in qa)\n  game-run sopwith play windows-ready (prewarm the game window; interactive Windows console only)\n  game-run sopwith play|qa windows-direct (local console approval required even in scripted qa)\n  game-run sopwith qa windows --owner-console (developer TTY; inspect frame before each fixed QA action)\n  game-run sopwith qa proton (x64 D3D12 via Proton 11 in a temporary Linux guest; automatic 301-frame check)\n  game-run scene12 play linux-x64-umu (local x64 D3D12 workload via Proton 11 in a temporary offline Linux guest)\n  game-run librequake play|qa (temporary Linux guest; WASD, mouse, Space; quit via the game menu; qa uses a separate scripted viewer)\n  game-run librequake play|qa x64 (FTE for Windows via Proton 11, FEX and DXVK in a temporary offline Linux guest; click and move inside the game, F8 captures the mouse, Esc releases it, F10 quits)\n  game-run librequake qa audio (muted 48 kHz focus/transport check; separate local kit, no playback or capture)\n  game-run librequake qa x64-sustain (dedicated offline 92-step movement and frame pacing check)\n  game-run librequake qa x64-audio (x64 game and muted PCM lane; QA only, no playback or capture)\n\n\
          Offline commands (no VM startup or installation):\n  machine-plan [PROFILE] (install media, GUI-only read-only data ISO and device limits)\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
          Commands:\n  status\n  debug-snapshot\n  performance\n  clipboard\n  applications\n  sessions (compatibility alias)\n  running\n  displays\n  machines\n  images\n  volumes\n  runtimes\n  tasks\n  environment\n  features\n  diagnostics [APPLICATION]\n  logs APPLICATION\n  open-panel [applications|displays|machines|diagnostics]\n  check APPLICATION\n  launch APPLICATION\n  stop APPLICATION\n  display-create [NAME]\n  display-close NAME\n\n\
@@ -686,6 +686,53 @@ fn local_app_options_are_separate_from_guest_argv() {
     }
     assert!(local("app-run", &["dx11".into(), "a.exe".into()]).is_err());
     assert!(local("app-preview", &["a.exe".into()]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn app_preview_keeps_entry_matches_separate_from_storage() {
+    use std::io::ErrorKind;
+
+    for (error, state) in [
+        (ErrorKind::StorageFull, "low_space"),
+        (ErrorKind::PermissionDenied, "storage_unavailable"),
+    ] {
+        let app = runtime_guide::app_preview(
+            game_preview::library::Entries { preview: [true, false], session: [false, true], heaven: true },
+            true, Some(Err(error)),
+        );
+        assert_eq!(app["library"]["readiness"], state);
+        assert_eq!(app["library"]["matching_entries"], true);
+        for route in [&app["dx11"], &app["session"]["dx12"], &app["catalog"]["heaven-4.0"]] {
+            assert_eq!(route["pinned_entry"], true);
+            assert!(route["launch"].is_null());
+        }
+        assert!(app["next"].as_str().unwrap().contains("cocoa-wayctl app-preview"));
+    }
+    let book = runtime_guide::app_preview(
+        game_preview::library::Entries { heaven: true, ..Default::default() },
+        false, Some(Ok(())),
+    );
+    assert_eq!(book["library"]["readiness"], "ready_for_validation");
+    assert_eq!(book["library"]["storage"], "sufficient");
+    assert_eq!(book["payload_verified"], false);
+    assert_eq!(book["vm_started"], false);
+    assert!(book["catalog"]["heaven-4.0"]["launch"].is_string());
+    assert!(book["dx11"]["launch"].is_null());
+
+    let absent = runtime_guide::app_preview(
+        Default::default(),
+        false, None,
+    );
+    let expected = if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "unsupported_host"
+    } else if game_preview::library::paired_dir().is_some() {
+        "paired_unavailable"
+    } else {
+        "no_entry"
+    };
+    assert_eq!(absent["library"]["readiness"], expected);
+    assert_eq!(absent["library"]["storage"], "not_checked");
 }
 
 #[cfg(test)]

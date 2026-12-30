@@ -225,11 +225,9 @@ pub(crate) struct LocalMode {
 
 impl LocalMode {
     fn installed(self) -> bool {
-        if self.continuous {
-            crate::game_preview::local_session_runner(self.dx12).is_some()
-        } else {
-            crate::game_preview::local_app_runner(self.dx12).is_some()
-        }
+        use crate::game_preview::{AppRoute, library};
+        let route = if self.continuous { AppRoute::Session } else { AppRoute::Preview };
+        library::selection().root.is_some_and(|dir| route.runner(&dir, self.dx12).is_some())
     }
 }
 
@@ -781,28 +779,24 @@ struct Owner {
 
 impl Owner {
     fn scan_local_apps(&mut self, replaced: bool) {
-        use crate::game_preview::{AppRoute, library};
-
-        let root = library::root();
-        let installed = |route: AppRoute, dx12| {
-            root.as_deref()
-                .is_some_and(|dir| route.runner(dir, dx12).is_some())
-        };
-        self.view.update_app_library(library::selected(), replaced);
-        self.view.set_heaven(installed(AppRoute::Wow64, false));
-        for dx12 in [false, true] {
+        use crate::game_preview::library;
+        let library::Selection { root, selected } = library::selection();
+        let entries = library::Entries::scan(root.as_deref());
+        self.view.update_app_library(selected, replaced);
+        self.view.set_heaven(entries.heaven);
+        for (i, dx12) in [false, true].into_iter().enumerate() {
             self.view.set_local_modes(
                 dx12,
                 LocalModes {
-                    preview: installed(AppRoute::Preview, dx12),
-                    session: installed(AppRoute::Session, dx12),
+                    preview: entries.preview[i],
+                    session: entries.session[i],
                 },
             );
         }
         // Keep installed routes and their receipts visible even when the
         // library is temporarily short of space. Never probe on AppKit.
         if let Some(root) = root
-            && (self.view.heaven.is_some() || self.view.local_apps.iter().any(Option::is_some))
+            && entries.any()
         {
             self.view.app_storage_error = crate::game_session::local_app::launch_storage(&root)
                 .err()
@@ -1645,7 +1639,11 @@ impl LocalSelection {
             Self::Heaven(install) => install,
         };
         let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
-        let runner = crate::game_preview::wow64_runner()
+        let selected_runner = || {
+            let root = crate::game_preview::library::selection().root?;
+            crate::game_preview::AppRoute::Wow64.runner(&root, false)
+        };
+        let runner = selected_runner()
             .ok_or_else(|| invalid(LOCAL_APP_UNAVAILABLE))?;
         if !active() || !install.unchanged() {
             return Err(invalid(HEAVEN_SELECTION));
@@ -1655,7 +1653,7 @@ impl LocalSelection {
         if !active() || !install.unchanged() {
             return Err(invalid(HEAVEN_SELECTION));
         }
-        if crate::game_preview::wow64_runner().as_ref() != Some(&runner) {
+        if selected_runner().as_ref() != Some(&runner) {
             return Err(invalid(LOCAL_APP_UNAVAILABLE));
         }
         Ok(prepared)

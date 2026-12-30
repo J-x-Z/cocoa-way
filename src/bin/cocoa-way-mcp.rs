@@ -345,7 +345,7 @@ fn tools(allow_control: bool) -> Vec<Value> {
         read_only_tool(
             "cocoa_way_app_preview",
             "Check local Direct3D previews and sessions and catalog entries",
-            "Check optional offline DX11 and DX12 entries via Proton and FEX (silent preview or session with audio output and optional gamepad, no microphone). The separate Heaven 4.0 Basic catalog checks runtime availability, not game compatibility. Does not take a path, inspect applications, install or launch anything.",
+            "Check optional offline DX11 and DX12 entries via Proton and FEX (silent preview or session with audio output and optional gamepad, no microphone). The separate Heaven 4.0 Basic catalog checks runtime availability, not game compatibility. Storage is not checked: run cocoa-wayctl app-preview locally. Does not take a path, inspect applications, install or launch anything.",
             empty_schema(),
         ),
         read_only_tool(
@@ -737,13 +737,11 @@ fn call_tool(params: &Value, socket: &Path, allow_control: bool) -> Result<Value
             )?);
         }
         "cocoa_way_app_preview" => {
+            use game_preview::library;
+            let library::Selection { root, selected } = library::selection();
             return guided_result(runtime_guide::app_preview(
-                game_preview::local_app_runner(false).is_some(),
-                game_preview::local_app_runner(true).is_some(),
-                game_preview::local_session_runner(false).is_some(),
-                game_preview::local_session_runner(true).is_some(),
-                game_preview::wow64_runner().is_some(),
-                game_preview::library::selected(),
+                library::Entries::scan(root.as_deref()), selected,
+                None, // Entry discovery only; no volume probe in MCP.
             ));
         }
         "cocoa_way_game_preview" => {
@@ -1380,15 +1378,23 @@ mod tests {
             .map(|v| v["structuredContent"].clone())
         };
         let app = query("cocoa_way_app_preview", json!({})).unwrap();
+        assert_eq!(app["library"]["storage"], "not_checked");
         for key in ["vm_started", "network", "mcp_can_launch", "payload_verified", "persistent_disk"] {
             assert_eq!(app[key], false);
         }
         for args in [json!({"path":"demo.exe"}), json!({"api":"dx12"}), json!({"launch":true}),
-                     json!({"asset_dir":"maps"})] {
+                     json!({"asset_dir":"maps"}), json!({"check_storage":true})] {
             assert!(query("cocoa_way_app_preview", args).is_err());
         }
-        let book = runtime_guide::app_preview(false, false, false, false, true, false);
-        let offline = runtime_guide::app_preview(false, false, false, false, false, true);
+        let book = runtime_guide::app_preview(
+            game_preview::library::Entries { heaven: true, ..Default::default() },
+            false, None,
+        );
+        let offline = runtime_guide::app_preview(
+            Default::default(),
+            true, None,
+        );
+        assert_eq!(offline["library"]["readiness"], "selected_unavailable");
         assert_eq!(offline["library"]["user_selected"], true);
         assert_eq!(offline["library"]["matching_entries"], false);
         assert_eq!(offline["library"]["mcp_can_change"], false);
@@ -1399,7 +1405,13 @@ mod tests {
         assert_eq!(heaven["performance_verified"], false);
         assert!(book["next"].as_str().unwrap().contains("Heaven"));
         assert!(book["session"]["dx11"]["launch"].is_null());
-        let optional = runtime_guide::app_preview(true, false, false, true, false, false);
+        let optional = runtime_guide::app_preview(
+            game_preview::library::Entries { preview: [true, false], session: [false, true], ..Default::default() },
+            false, None,
+        );
+        assert_eq!(optional["library"]["readiness"], "entry_matched");
+        assert_eq!(optional["library"]["storage"], "not_checked");
+        assert!(optional["next"].as_str().unwrap().contains("cocoa-wayctl app-preview"));
         assert!(optional["catalog"]["heaven-4.0"]["launch"].is_null());
         assert!(optional["next"].as_str().unwrap().contains("--asset-dir SUBFOLDER"));
         assert_eq!(optional["max_data_files"], 2047);
@@ -1428,7 +1440,10 @@ mod tests {
             assert_eq!(pad[key], false);
         }
         assert_eq!(pad["focus_only"], true);
-        let preview_only = runtime_guide::app_preview(true, true, false, false, false, false);
+        let preview_only = runtime_guide::app_preview(
+            game_preview::library::Entries { preview: [true, true], ..Default::default() },
+            false, None,
+        );
         assert_eq!(preview_only["session"]["audio"], false);
         assert_eq!(preview_only["session"]["controller"]["pinned_entry"], false);
         assert_eq!(preview_only["session"]["view"]["pinned_entry"], false);

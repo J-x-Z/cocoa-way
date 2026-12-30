@@ -21,15 +21,7 @@ pub(crate) fn select(folder: Option<&Path>) -> io::Result<()> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, INVALID))?;
         let _idle = PreviewLease::acquire(&root)?;
         local_app::storage(&root, 0)?;
-        use game_preview::AppRoute;
-        if ![AppRoute::Preview, AppRoute::Session, AppRoute::Wow64]
-            .iter()
-            .any(|route| {
-                [false, true]
-                    .iter()
-                    .any(|&dx12| route.runner(&root, dx12).is_some())
-            })
-        {
+        if !library::Entries::scan(Some(&root)).any() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, INVALID));
         }
         Some(root)
@@ -71,7 +63,7 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn acquire(bin: &Path) -> io::Result<Self> {
         let _settings = config_file::ConfigLock::acquire(&library::setting()?)?;
-        let root = library::root().ok_or_else(|| io::Error::other(OFFLINE))?;
+        let root = library::selection().root.ok_or_else(|| io::Error::other(OFFLINE))?;
         let _runtime = (root != bin)
             .then(|| PreviewLease::acquire(&root))
             .transpose()?;

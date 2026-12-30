@@ -54,10 +54,6 @@ pub(crate) fn valid_path(path: &Path) -> bool {
             .is_some_and(|s| !s.contains([':', '\0']) && !s.chars().any(char::is_control))
 }
 
-pub(crate) fn selected() -> bool {
-    !matches!(setting().and_then(|p| read_at(&p)), Ok(None))
-}
-
 pub(crate) fn checked(path: &Path) -> Option<PathBuf> {
     let m = fs::symlink_metadata(path).ok()?;
     (valid_path(path)
@@ -102,12 +98,52 @@ fn resolve(selection: Option<PathBuf>, bin: &Path, bound: Option<&str>) -> Optio
     Some(bin.to_owned())
 }
 
-pub(crate) fn root() -> Option<PathBuf> {
-    resolve(
-        read_at(&setting().ok()?).ok()?,
-        std::env::current_exe().ok()?.parent()?,
-        paired_dir(),
-    )
+pub(crate) struct Selection {
+    pub root: Option<PathBuf>,
+    pub selected: bool,
+}
+
+/// Read once for each discovery pass. A lost or malformed selection cannot
+/// silently activate the adjacent kit; launch still resolves under its lock.
+pub(crate) fn selection() -> Selection {
+    let Ok(choice) = setting().and_then(|path| read_at(&path)) else {
+        return Selection {
+            root: None,
+            selected: true,
+        };
+    };
+    let selected = choice.is_some();
+    let root = std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve(choice, exe.parent()?, paired_dir()));
+    Selection { root, selected }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Entries {
+    /// DX11, DX12 in that order for both x64 routes.
+    pub preview: [bool; 2],
+    pub session: [bool; 2],
+    pub heaven: bool,
+}
+
+impl Entries {
+    pub fn scan(root: Option<&Path>) -> Self {
+        use super::AppRoute;
+        let Some(root) = root else {
+            return Self::default();
+        };
+        let pair = |route: AppRoute| [false, true].map(|api| route.runner(root, api).is_some());
+        Self {
+            preview: pair(AppRoute::Preview),
+            session: pair(AppRoute::Session),
+            heaven: AppRoute::Wow64.runner(root, false).is_some(),
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.heaven || self.preview.contains(&true) || self.session.contains(&true)
+    }
 }
 
 #[cfg(test)]

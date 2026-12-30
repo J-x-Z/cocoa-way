@@ -18,6 +18,9 @@ owner may select the runtime root in Virtual Machines or run
 No files are copied; reconnect that drive before use. To use the runtime
 beside the app again choose Reset or `cocoa-wayctl app-library reset`.
 Reload and check `cocoa_way_app_preview` again. MCP cannot change this.
+A matching entry only identifies a candidate. When `library.storage` is
+`not_checked`, have the owner run `cocoa-wayctl app-preview` locally. Follow
+`library.readiness` and `next`; even `ready_for_validation` is not a verified boot.
 
 For Heaven 4.0 Basic, use `cocoa_way_app_preview` without arguments. Only
 when `catalog.heaven-4.0.pinned_entry` is true, offer the owner the local
@@ -59,6 +62,9 @@ change it, and the guest cannot move the Mac to another Space.
 When present in app-run results, `rx_to_presented` describes the host viewer
 only (nanoseconds). Check sample count and truncation. It cannot measure
 end-to-end input latency, and missing timing is not zero.
+Optional `observed_cadence` covers first presentations of distinct frames in
+one window, including startup. Divide millifps by 1,000. The 1% low needs
+at least 100 intervals. This is not a guest render rate or a benchmark score.
 
 For games call `cocoa_way_game_preview` with no arguments. Show only the
 available local commands. This is discovery, not a boot or a rendering test.

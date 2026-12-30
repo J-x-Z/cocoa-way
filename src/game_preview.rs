@@ -497,10 +497,6 @@ pub(crate) fn local_session_pin(dx12: bool) -> FtePin {
     }
 }
 
-pub(crate) fn local_app_runner(dx12: bool) -> Option<PathBuf> {
-    AppRoute::Preview.runner(&library::root()?, dx12)
-}
-
 const LOCAL_WOW64: &str = "LocalWow64-2e8923abd3af2d40";
 
 pub(crate) fn wow64_pin() -> FtePin {
@@ -511,14 +507,6 @@ pub(crate) fn wow64_pin() -> FtePin {
         executable: (148168, "4abf26902578767c9f1412d2afb3d0d5d92f17407613fd56430e064450f943e8"),
         manifest: (17160, "dc100751fc9f3ea4fcefd15212961d75bc498b8566d6e9bc3c8410ed7bca5477"),
     }
-}
-
-pub(crate) fn wow64_runner() -> Option<PathBuf> {
-    AppRoute::Wow64.runner(&library::root()?, false)
-}
-
-pub(crate) fn local_session_runner(dx12: bool) -> Option<PathBuf> {
-    AppRoute::Session.runner(&library::root()?, dx12)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -4,37 +4,75 @@ use serde_json::{Value, json};
 #[path = "game_preview/windows_qa.rs"]
 pub(crate) mod windows_qa;
 
-pub(crate) fn app_preview(dx11: bool, dx12: bool, session11: bool, session12: bool, heaven: bool, selected: bool) -> Value {
+pub(crate) fn app_preview(
+    entries: crate::game_preview::library::Entries,
+    selected: bool,
+    storage: Option<Result<(), std::io::ErrorKind>>,
+) -> Value {
+    let paired = crate::game_preview::library::paired_dir();
+    let [dx11, dx12] = entries.preview;
+    let [session11, session12] = entries.session;
+    let heaven = entries.heaven;
+    let x64 = dx11 || dx12 || session11 || session12;
+    let matched = entries.any();
+    // A pinned entry is not a storage check, and neither verifies the payload.
+    let storage = storage.filter(|_| matched);
+    let suggest = matched && !matches!(storage, Some(Err(_)));
+    let (readiness, space, advice) = match storage {
+        Some(Ok(())) => ("ready_for_validation", "sufficient",
+            "Storage check passed. Launch will recheck space and validate the runtime and selected files."),
+        Some(Err(std::io::ErrorKind::StorageFull)) => ("low_space", "low",
+            "Matching runtime found. Free space on its drive for the temporary session, then rerun cocoa-wayctl app-preview."),
+        Some(Err(_)) => ("storage_unavailable", "unavailable",
+            "Matching runtime found. Check the external APFS drive and rerun cocoa-wayctl app-preview."),
+        None if matched => ("entry_matched", "not_checked",
+            "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example."),
+        None if selected => ("selected_unavailable", "not_checked",
+            "Selected app runtime unavailable or incompatible. Reconnect the external drive or select a matching folder in Virtual Machines. Reset to check beside the app. No fallback was started."),
+        None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
+            "Local Windows x64 apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
+        None if paired.is_some() => ("paired_unavailable", "not_checked",
+            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on the original external APFS drive, or select it in Virtual Machines."),
+        None => ("no_entry", "not_checked",
+            "No matching offline Proton runtime. Select a prepared runtime folder on the external APFS drive in Virtual Machines or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
+    };
+    let mut next = advice.to_owned();
+    if suggest && x64 {
+        next.push_str(" Select the EXE locally in Virtual Machines. Add data files or subfolders (up to 2,047 files, 512 MiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
+    } else if suggest {
+        next.push_str(" Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Virtual Machines. The owner starts it locally.");
+    }
     let sdl: Value = serde_json::from_str(include_str!("../native/guest/proton/sdl_pins.json"))
         .expect("bundled SDL inventory");
     json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
-        "library":{"user_selected":selected, "matching_entries":dx11 || dx12 || session11 || session12 || heaven,
-                   "paired_directory":crate::game_preview::library::paired_dir(),
+        "library":{"user_selected":selected, "matching_entries":matched,
+                   "paired_directory":paired, "readiness":readiness, "storage":space,
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
         "dx11":{"pinned_entry":dx11,"driver":"DXVK",
-                "launch":dx11.then_some("cocoa-wayctl app-run dx11 FILE.exe")},
+                "launch":(suggest && dx11).then_some("cocoa-wayctl app-run dx11 FILE.exe")},
         "dx12":{"pinned_entry":dx12,"driver":"VKD3D-Proton",
-                "launch":dx12.then_some("cocoa-wayctl app-run dx12 FILE.exe")},
+                "launch":(suggest && dx12).then_some("cocoa-wayctl app-run dx12 FILE.exe")},
         "catalog":{
             "heaven-4.0":{
                 "pinned_entry":heaven,"arch":"i386","api":"dx11","driver":"DXVK","guest":"WoW64",
                 "install_checked":false,"performance_verified":false,"experimental":true,
-                "launch":heaven.then_some("cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY"),
+                "launch":(suggest && heaven).then_some("cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY"),
                 "scope":"Select the original Windows Heaven 4.0 Basic folder with bin and data. Exact inventory only. No installer, unrestricted 32-bit EXEs, scripted scoring or persisted changes."
             }
         },
         "vm_started":false, "payload_verified":false, "mcp_can_launch":false,
         "network":false, "persistent_disk":false, "audio":false, "max_seconds":78,
         "rx_to_presented":"Optional app-run result: host receipt to reported presentation of distinct frames in ns (P50/P95/P99). Not input latency. Check samples and truncated; missing means unavailable.",
+        "observed_cadence":"Optional session result for a single root: first positive presentation of each distinct source frame, including startup. Average and 1% low are in millifps (divide by 1000). Low uses the slowest 1% of intervals, with at least 100 intervals. Not guest FPS or a benchmark score.",
         "max_data_files":2047, "max_total_bytes":512 << 20,
         "panel_stop":"Stop also cancels file preparation in Virtual Machines, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,
         "limits":"Trusted standalone x64 EXE, up to 512 MiB with data. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
         "session":{
-            "dx11":{"pinned_entry":session11, "launch":session11.then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
-            "dx12":{"pinned_entry":session12, "launch":session12.then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
+            "dx11":{"pinned_entry":session11, "launch":(suggest && session11).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
+            "dx12":{"pinned_entry":session12, "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
             "max_seconds":null, "startup_limit_seconds":140, "persistent_disk":false,
             "audio":session11 || session12, "microphone":false,
             "view":{
@@ -52,17 +90,7 @@ pub(crate) fn app_preview(dx11: bool, dx12: bool, session11: bool, session12: bo
             "pointer":"When the focused app requests capture, press F8. Check the window title for confirmation, failure or timeout. Esc, F8 or loss of focus releases the pointer.",
             "stop":"Quit the app, use Stop in its panel or Ctrl-C in its launching terminal. The 78 s limit is for previews only. Disk, log and startup limits still apply."
         },
-        "next":if dx11 || dx12 || session11 || session12 {
-            "Select the EXE locally in Virtual Machines. Add data files or subfolders (up to 2,047 files, 512 MiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. No folder is shared. A missing presentation timestamp is not proof of a visible frame."
-        } else if heaven {
-            "Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Virtual Machines. The owner starts it locally."
-        } else if selected {
-            "Selected app runtime not found or incompatible. Reconnect the external drive or select a matching folder in Virtual Machines. Reset to check beside the app. No fallback was started."
-        } else if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            "Local Windows x64 apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."
-        } else {
-            "No matching offline Proton runtime. On Apple silicon, select the matching runtime folder on the external APFS drive in Virtual Machines or with cocoa-wayctl app-library use DIRECTORY. Reset the selection to restore side-by-side discovery. No automatic download."
-        }
+        "next":next
     })
 }
 
