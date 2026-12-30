@@ -1,6 +1,6 @@
 # Cocoa-Way 3.0 development map
 
-**2026-12-27 · [dev/3.0](https://github.com/J-x-Z/cocoa-way/tree/dev/3.0) · not a release.**
+**2026-12-30 · Developer Preview source snapshot · not a release.**
 For everyday use, stay on [main](https://github.com/J-x-Z/cocoa-way/tree/main).
 The default renderer is still Metal. Nothing here enables a new graphics
 driver in existing containers or replaces the Waypipe SSH path.
@@ -9,14 +9,14 @@ driver in existing containers or replaces the Waypipe SSH path.
 
 | Area | Highest verified step | Work still open |
 | --- | --- | --- |
-| [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Integrated in the development build. The [native helper](native/machines/) has Linux and macOS profiles. The panel's QEMU Windows profiles are separate from the ARM lab below. | Clean-host installer coverage, recovery and device checks. A profile is not a boot or acceleration test. |
-| [CLI](src/bin/cocoa-wayctl.rs) and [MCP](src/bin/cocoa-way-mcp.rs) | Machine inventory, panel entry and offline setup, transport, application and acceleration plans. | Keep diagnostics and capability checks in sync with the runtime. A plan does not install software or start a VM. |
-| [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | Opt-in source kit with native app windows, input and bounded frame delivery. [Guest Tools](guest-tools/) can publish an application catalog. | Broader app, popup, HiDPI, focus, clipboard, audio and reconnect coverage. Keep Smithay and Waypipe as baselines. |
-| [Linux graphics](experiments/gpu-vz-probe/G2/) | ARM64, virtio-gpu/Venus, Metal and a real Linux Vulkan game. DXVK and Veneer drew Coast offscreen. FEX/Wine + DXVK also reached a visible x64 D3D11 window in the lab. | Repeat with real x64 games, Proton, D3D12, sound, controllers and capture. No Steam compatibility claim. |
+| [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Installed and booted Arch Linux ARM on a disposable offline disk on M4. Paused, resumed and shut down from the native panel. Shared NAT is a separate choice. | Clean-machine coverage, installation and recovery on other guests. Windows profiles in the panel are separate from the ARM lab. |
+| [CLI](src/bin/cocoa-wayctl.rs) and [MCP](src/bin/cocoa-way-mcp.rs) | Machine inventory, panel entry, runtime discovery and offline setup guides. | A plan does not install software, approve guest input or run a game. |
+| [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | On the same VM, granted one window request, ran Weston Terminal, resized during live updates, selected text, scrolled and exited back to a running VM. [Guest Tools](guest-tools/) also has a separate read-only catalog. | More clients, popup, HiDPI and reconnect coverage. No clipboard or audio on this one-shot panel route. Keep Smithay and Waypipe as baselines. |
+| [Linux graphics](native/graphics/venus/) and [Proton](native/guest/proton/) | ARM64, FEX, virtio-gpu/Venus and Metal. D3D11 via DXVK including an interactive Heaven 4.0 Basic session; x64 D3D12 via VKD3D-Proton including the indexed scene below. | Broader game coverage, physical controllers, input-to-display timing and power. No Steam, anti-cheat or general compatibility claim. |
 | [Windows ARM lab](tests/hvf/windows/) | WinPE and a persistent Windows 11 ARM64 test system booted with [BridgeVM](https://github.com/Ketchio-dev/bridgevm/tree/e505c35acb14c782d678617199ea2156289d93dd) and [local HVF patches](native/hvf/patches/). WARP is a software control, not the only path tested. | Driver recovery, reliable default adapter selection, networking, audio and guest integration. Not the panel's QEMU path. |
 | [Neptune / DXMT](experiments/windows-graphics/neptune/coast/) | Beyond local replay: the lab ran ARM64 and x64 D3D11 on VirtIO 1af4:1050 and tracked a visible x64 guest swapchain to Mac Metal presentation. | Diagnose time in Present and DWM. The custom driver setup and temporary primary-display switch are not shipped features. |
 | [DMA-BUF and shared resources](experiments/dmabuf/README.md) | Real PRIME slot, host Vulkan buffer and Metal texture verified across a VM. Direct DMA-BUF image import blocked on the tested stock driver. | A compatible ICD, producer fences, multiple in-flight resources, reset tests and actual window pacing. |
-| [AetherLang](native/aether-pins.json) | Optional SDK checks, workload comparisons and [D9 scheduling replay](scripts/aether-d9.py). No SDK needed for the normal application. | Compare against native code with the same queue limits. A replay with impossible completion times must stop, not manufacture timestamps. |
+| [AetherLang](native/aether-pins.json) | [Venus batch decoder](native/graphics/venus/dispatch.aeth), [guest topology](native/graphics/core/topology.aeth) and [indexed draw planner](native/graphics/core/mdi_plan.aeth) exercised in the preview. The normal application does not require the SDK. | Compare backends at equal queue limits on representative applications. Keep native fallbacks when there is no measured win. |
 
 ## How to try the source
 
@@ -43,7 +43,49 @@ The Windows deployment scripts partition a **disposable virtual disk**.
 Do not run them on physical machines or existing disks. The source tree
 does not ship VM images, firmware, SDKs, signing material, game data or user logs.
 
+### Build or use a paired preview
+
+The [preparation entry point](native/guest/proton/prepare.py) builds a local
+pair, not a public installer. Run `python3 -IBS native/guest/proton/prepare.py --help`
+for its input contract. Keep build outputs on external APFS with 300 GiB free
+**after** staging. With `--preview-app`, keep **Cocoa-Way.app** and **Cocoa-Way
+Runtime** side by side. The app pins its compatible runtime at build time;
+selecting another directory is not permission to run an arbitrary helper.
+
+* The offline game runtime uses a [provisioned Arch kit](native/guest/arch/provision.py),
+  a [renderer and matching provider](native/guest/proton/renderer/build.py) and
+  [verified component files](native/guest/proton/components.json). The
+  [D3D12 rebuild](native/guest/proton/vkd3d/build.py) consumes the pinned
+  [upstream archives](native/guest/proton/vkd3d/source-lock.json). Keep its
+  notices beside the two DLLs when using `--topology`.
+* To include Linux app windows, pass `--surface-kit` and
+  `--surface-kit-sha256` for the generated kit and its reviewed `kit.json`.
+  On an installed ARM64 Linux VM, choose **Start + App Windows**. Use the
+  bridge from the read-only **COCOA_WAY** disk, not a host directory share.
+* In **Virtual Machines**, select an application and review its files before
+  launching. The guest is offline and session changes are discarded. Use the
+  bundled `cocoa-wayctl --json app-preview` to check the local runtime and
+  storage. `cocoa_way_app_preview` provides read-only guidance, not execution.
+
 ## What was measured
+
+### D3D12 on Linux, not a Windows driver test
+
+The [Microsoft multithreading scene](native/guest/d3d12/multithreading/)
+ran at 1920 × 1080 on an M4 with an approximately 75 Hz host presentation
+cadence. Three alternating pairs matched after the GPU fence. Both subsequent
+runs submitted 480 guest surfaces. The table counts **distinct source frames with
+positive Core Animation presentation timestamps**, not guest FPS or physical scanout.
+
+| Draw calls per frame | Observed frames | Average FPS / 1% low | Host receive to presentation P50 / P95 / P99 (ms) |
+| --- | ---: | ---: | ---: |
+| 2,050 direct | 414 | 74.79 / 62.48 | 31.29 / 36.64 / 37.45 |
+| 252 batched | 420 | 74.62 / 53.55 | 31.43 / 36.97 / 37.42 |
+
+Fewer calls did not improve observed cadence. Each sample was about 5.5 s;
+the slowest five intervals dominate each 1% low. This is not a sustained
+throughput comparison. The separate 1080p High, 2× AA, tessellation-off
+Heaven DX11 session verified display, **not** a completed benchmark score.
 
 **Linux ARM64, Apple M4.** [vkQuake 1.38.0 with LibreQuake lite v0.09-beta](experiments/gpu-vz-probe/G2/Games/)
 on the start map, three repeated turns in each direction. Venus / MoltenVK,
