@@ -7,6 +7,11 @@ description: Guide virtual machine, Apple Container, application and SSH/local W
 
 Keep setup local, reviewable, and reversible.
 
+If `cocoa_way_app_preview.library.paired_directory` is set, keep that
+directory beside Cocoa-Way.app on the original external APFS volume. The
+Developer Preview checks that one location when no folder was selected. A
+matching entry is not a validation of the game or permission to launch it.
+
 For a matching offline application runtime on an external APFS drive, the
 owner may select the runtime root in Virtual Machines or run
 `cocoa-wayctl app-library use DIRECTORY`. This is not a game directory.

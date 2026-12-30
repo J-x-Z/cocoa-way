@@ -241,7 +241,8 @@ def check_bundle(app, version, arch, surface=None):
     print(f"Verified {len(binaries)} executables, {len(libraries)} transitive dylibs, resources and ad-hoc signatures")
 
 
-def create_bundle(app, version, kit=None, surface=None):
+def create_bundle(app, version, kit=None, surface=None, release=None):
+    release = release or ROOT / "target/release"
     require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
     binaries = app / "Contents/MacOS"
     resources = app / "Contents/Resources"
@@ -249,7 +250,7 @@ def create_bundle(app, version, kit=None, surface=None):
     resources.mkdir()
     for name in EXECUTABLES:
         if name != VM_HELPER:
-            shutil.copy2(ROOT / "target/release" / name, binaries / name)
+            shutil.copy2(release / name, binaries / name)
     if kit is None:
         run("bash", "scripts/build-vm-helper.sh", str(binaries / VM_HELPER))
     else:
@@ -282,6 +283,7 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--version")
     parser.add_argument("--arch", default=platform.machine())
+    parser.add_argument("--cargo-release", type=Path, help="explicit local Cargo release directory")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--surface-kit", type=Path, help="explicit trusted local build-surface-kit.py directory")
     parser.add_argument("--surface-kit-sha256", help="approved SHA-256 of the staged kit.json")
@@ -308,7 +310,7 @@ def main():
     # RENAME_EXCL also protects a directory created by a competing build.
     with tempfile.TemporaryDirectory(dir=app.parent, prefix=".cw-bundle-") as staging:
         candidate = Path(staging) / app.name
-        create_bundle(candidate, version, kit, surface)
+        create_bundle(candidate, version, kit, surface, args.cargo_release)
         check_bundle(candidate, version, args.arch, surface)
         rename = ctypes.CDLL(None, use_errno=True).renamex_np
         rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an offline app library on an external APFS volume, without booting it.
+"""Build an offline library or paired Developer Preview on an external APFS volume, without booting it.
 
 Components are owner-supplied files, named by the basenames in components.json.
 No old runner or manifest is read. Pass the resulting session.pins (optionally
@@ -95,6 +95,36 @@ class Components:
         self.verified = {}
         self.engines = {}
         LIBC.fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+
+    def use_arch(self, root, expected):
+        # A developer opts in to their own provision.py result explicitly.
+        # The manifest, controller and CLI still pin every final file.
+        require(private_root(root) == self.root.stat().st_dev,
+                "Arch kit must be on the component volume")
+        receipt = root / "arch.json"
+        with os.fdopen(os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= 4096
+                    and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o400,
+                    "invalid local Arch receipt")
+            body = f.read(4097)
+        require(sha(body) == expected, "local Arch receipt digest")
+        doc = json.loads(body)
+        lock = sha((HERE.parent / "arch/packages.lock.json").read_bytes())
+        assets = self.pins["assets"]
+        files = doc["files"]
+        require(doc["schema"] == 1 and doc["packages"] == lock and isinstance(files, dict)
+                and set(files) == {"base.ext4", "Image", "g0-initramfs.img"}
+                and files["Image"] == assets["runtime/Image"], "incorrect Arch profile")
+        for name, pin in files.items():
+            require(isinstance(pin, list) and len(pin) == 2 and type(pin[0]) is int
+                    and isinstance(pin[1], str) and len(pin[1]) == 64
+                    and all(c in "0123456789abcdef" for c in pin[1]), "invalid Arch member")
+        require(files["base.ext4"][0] == 8 << 30 and 0 < files["g0-initramfs.img"][0] <= 128 << 20,
+                "guest disk or initramfs out of range")
+        for name, pin in files.items():
+            self.engines[name] = root / name
+            assets["runtime/" + name] = pin
 
     def stage(self, path, pin, mode=0o400):
         # Borrow one immutable descriptor from validation through cloning. Reuse
@@ -223,11 +253,46 @@ def build_controller(kit, spec, sources, count, dx12, wow):
     return exe.read_bytes()
 
 
+def preview(work, library, cache, wow):
+    """Build a private, movable folder, never a public release or global installation."""
+    root = HERE.parents[2]
+    target = cache / "preview"
+    target.mkdir(mode=0o700, exist_ok=True)
+    private_root(target)
+    env = dict(os.environ, TMPDIR=str(work), CARGO_TARGET_DIR=str(target),
+               CARGO_INCREMENTAL="0", CLANG_MODULE_CACHE_PATH=str(target / "clang-cache"),
+               SWIFT_MODULE_CACHE_PATH=str(target / "swift-cache"),
+               COCOA_WAY_SESSION_PINFILE=str(library / "session.pins"))
+    env.pop("COCOA_WAY_WOW64_PINFILE", None)
+    if wow:
+        env["COCOA_WAY_WOW64_PINFILE"] = str(library / "wow64.pins")
+    subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--bins", "-j", "3"],
+                   env=env, cwd=root, check=True, timeout=1800)
+    app = library.parent / "Cocoa-Way.app"
+    subprocess.run([sys.executable, "-IBS", "scripts/supplychain-bundle.py", "--cargo-release",
+                    target / "release", app], cwd=root, env=env, check=True, timeout=600)
+    # Use a private empty home: an existing selection would hide a packaging error.
+    home = work / "check"
+    home.mkdir(mode=0o700)
+    ctl = app / "Contents/MacOS/cocoa-wayctl"
+    raw = subprocess.check_output([ctl, "--json", "app-preview"], cwd="/", timeout=30,
+                                  env=dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin"))
+    state = json.loads(raw)["data"]
+    require(not state["vm_started"] and not state["library"]["user_selected"]
+            and state["library"]["paired_directory"] == library.name
+            and all(state["session"][api]["pinned_entry"] for api in ("dx11", "dx12"))
+            and state["catalog"]["heaven-4.0"]["pinned_entry"] == wow, "unpaired app or runtime")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--components", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
     parser.add_argument("--include-wow64", action="store_true", help="also bind the PE32 catalog session")
+    parser.add_argument("--arch-kit", type=Path, help="local provision.py output instead of the older fixed disk")
+    parser.add_argument("--arch-sha256", help="approved SHA-256 of your provision.py arch.json")
+    parser.add_argument("--preview-app", action="store_true",
+                        help="also build the bound Cocoa-Way.app beside Cocoa-Way Runtime")
     parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
     parser.add_argument("--virgl-headers", type=Path,
                         help="build VZ host, viewer and Linux bridge with matching renderer headers")
@@ -236,6 +301,8 @@ def main():
                         help="AetherLang 0.4.1 directory for LLVM kernels (otherwise portable C)")
     parser.add_argument("--engine-cache", type=Path, help="external Cargo/Swift cache directory")
     args = parser.parse_args()
+    require((args.arch_kit is None) == (args.arch_sha256 is None), "supply both Arch kit and receipt digest")
+    require(not args.preview_app or args.virgl_headers, "paired preview requires --virgl-headers")
     require(args.virgl_headers or not (args.aether_sdk or args.engine_cache or args.guest_rustc),
             "engine options require --virgl-headers")
     require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid()
@@ -246,6 +313,8 @@ def main():
     require(dst.name not in ("", ".", "..") and not os.path.lexists(dst), "choose a new destination")
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
     components = Components(args.components)
+    if args.arch_kit:
+        components.use_arch(args.arch_kit, args.arch_sha256)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
         if args.virgl_headers:
             import engine
@@ -262,16 +331,20 @@ def main():
                 targets = [p for p in group if Path(p).name == name]
                 require(len(targets) == 1, "missing or ambiguous engine target: " + name)
                 group[targets[0]] = pin
-        library = Path(work) / "library"
+        product = Path(work) / "product"
+        library = product / "Cocoa-Way Runtime" if args.preview_app else product
         components.generation(library, False, args.topology)
         if args.include_wow64:
             components.generation(library, True, False)
-        budget(library)
+        if args.preview_app:
+            preview(Path(work), library, cache, args.include_wow64)
+        budget(product)
         rename = LIBC.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-        if rename(bytes(library), bytes(dst), 4):  # RENAME_EXCL
+        if rename(bytes(product), bytes(dst), 4):  # RENAME_EXCL
             raise OSError(ctypes.get_errno(), "exclusive library publication failed")
-    print(json.dumps({"library": str(dst), "boot": False, "session": "session.pins",
+    runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
+    print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
                       "wow64": "wow64.pins" if args.include_wow64 else None}))
 
 

@@ -68,18 +68,74 @@ pub(crate) fn checked(path: &Path) -> Option<PathBuf> {
         .then(|| path.to_owned())
 }
 
-pub(crate) fn root() -> Option<PathBuf> {
-    // An unavailable user selection must not silently launch a different kit.
-    match read_at(&setting().ok()?).ok()? {
-        Some(folder) => checked(&folder),
-        None => Some(std::env::current_exe().ok()?.parent()?.to_owned()),
+pub(crate) fn paired_dir() -> Option<&'static str> {
+    use super::AppRoute;
+    (AppRoute::Session.portable() || AppRoute::Wow64.portable()).then_some("Cocoa-Way Runtime")
+}
+
+fn sibling(bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
+    if bin.file_name()? != "MacOS" {
+        return None;
     }
+    let contents = bin.parent()?;
+    let app = contents.parent()?;
+    if contents.file_name()? != "Contents" || app.extension()? != "app" {
+        return None;
+    }
+    let path = app.parent()?.join(bound?);
+    valid_path(&path).then_some(path)
+}
+
+fn resolve(selection: Option<PathBuf>, bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
+    if let Some(folder) = selection {
+        return checked(&folder);
+    }
+    // Only builds with a paired manifest inspect this one adjacent location.
+    // A detached or replaced selection must never activate a different kit.
+    if let Some(folder) = sibling(bin, bound) {
+        match fs::symlink_metadata(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return None,
+            Ok(_) => return checked(&folder),
+        }
+    }
+    Some(bin.to_owned())
+}
+
+pub(crate) fn root() -> Option<PathBuf> {
+    resolve(
+        read_at(&setting().ok()?).ok()?,
+        std::env::current_exe().ok()?.parent()?,
+        paired_dir(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn default_preview_only_checks_one_bound_external_sibling() {
+        let name = Some("Cocoa-Way Runtime");
+        let bin = Path::new("/Volumes/A/Preview/Cocoa-Way.app/Contents/MacOS");
+        assert_eq!(
+            sibling(bin, name).as_deref(),
+            Some(Path::new("/Volumes/A/Preview/Cocoa-Way Runtime"))
+        );
+        assert!(sibling(bin, None).is_none());
+        assert!(
+            sibling(
+                Path::new("/Applications/Cocoa-Way.app/Contents/MacOS"),
+                name
+            )
+            .is_none()
+        );
+        assert!(sibling(Path::new("/Volumes/A/Preview/bin"), name).is_none());
+        assert!(sibling(Path::new("/Volumes/A/Preview/foo/Contents/MacOS"), name).is_none());
+        assert_eq!(resolve(None, bin, None).as_deref(), Some(bin));
+        assert!(resolve(Some(PathBuf::from("/missing")), bin, name).is_none());
+    }
 
     #[test]
     fn missing_is_default_but_invalid_is_not() {

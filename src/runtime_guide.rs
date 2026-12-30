@@ -10,6 +10,7 @@ pub(crate) fn app_preview(dx11: bool, dx12: bool, session11: bool, session12: bo
     json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
         "library":{"user_selected":selected, "matching_entries":dx11 || dx12 || session11 || session12 || heaven,
+                   "paired_directory":crate::game_preview::library::paired_dir(),
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
         "dx11":{"pinned_entry":dx11,"driver":"DXVK",
