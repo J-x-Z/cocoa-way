@@ -3,20 +3,22 @@
 use super::*;
 use cocoa_way_core::raster::ImageLease;
 
-struct Pending {
-    lease: ImageLease,
+struct Pending<P> {
+    lease: ImageLease<P>,
     damage: Damage,
     retry: UploadRetry,
 }
 
 #[derive(Default)]
-pub struct FrameLatch {
-    latest: Option<Pending>,
+pub struct FrameLatch<P = Vec<u8>> {
+    latest: Option<Pending<P>>,
     pub offered: u64,
     pub incoming_bytes: u64,
     pub coalesced: u64,
     pub uploaded: u64,
     pub staged_bytes: u64,
+    pub shared_bytes: u64,
+    pub shared_frames: u64,
     pub expired: u64,
     pub rebased: u64,
     pub abandoned: u64,
@@ -29,13 +31,13 @@ pub enum LatchPoll {
     AwaitUpdate,
 }
 
-impl FrameLatch {
+impl<P: UploadSource> FrameLatch<P> {
     /// Return true to release transport credit without staging. Otherwise
     /// the caller must submit this image immediately with the returned damage.
     pub fn offer(
         &mut self,
         gpu: &MetalReceiver,
-        image: &Image,
+        image: &Image<P>,
         damage: &mut Damage,
         eligible: bool,
     ) -> Result<bool> {
@@ -97,6 +99,8 @@ impl FrameLatch {
         };
         self.uploaded += 1;
         self.staged_bytes += submission.uploaded_bytes as u64;
+        self.shared_bytes += submission.shared_bytes as u64;
+        self.shared_frames += u64::from(submission.shared_bytes != 0);
         self.latest = None;
         Ok(LatchPoll::Ready)
     }

@@ -1,11 +1,8 @@
 //! A selected wl_surface uses the same admitted SHM copy as any other surface.
 //! Never borrow a Receiver across the image credit boundary or treat a guest
 //! object ID as a native handle. The cursor lane can arrive before the image.
-use cocoa_way_core::{
-    Format, Key, Size,
-    raster::{Change, Receiver},
-    wire::Commit,
-};
+use crate::door::Receiver;
+use cocoa_way_core::{Format, Key, Size, raster::Change, wire::Commit};
 use std::{collections::VecDeque, sync::Arc};
 use winit::window::CustomCursor;
 

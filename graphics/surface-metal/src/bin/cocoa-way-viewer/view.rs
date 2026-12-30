@@ -112,7 +112,7 @@ pub struct View {
     pub received: Option<std::rc::Rc<crate::receipt::Frame>>,
     pending: Option<(Update, UploadRetry)>,
     #[cfg(feature = "late-latch")]
-    latch: cocoa_way_surface_metal::FrameLatch,
+    latch: cocoa_way_surface_metal::FrameLatch<crate::door::FrameBytes>,
     dirty: bool,
     ready: bool,
     retry: Retry,
@@ -688,6 +688,13 @@ impl Drop for View {
                 l.rebased,
                 l.abandoned,
                 cocoa_way_kernels::damage_calls()
+            );
+            #[cfg(feature = "game-session")]
+            let _ = writeln!(
+                io::stdout(),
+                "CW_DIRECT frames={} bytes={}",
+                l.shared_frames,
+                l.shared_bytes
             );
         }
     }

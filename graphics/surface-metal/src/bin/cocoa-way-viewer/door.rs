@@ -4,7 +4,7 @@ use cocoa_way_core::{
     Damage, Key, Source,
     cursor::State,
     input::{Event, RelativePair, Sample, WindowAction, WindowRequest},
-    raster::{Change, Channel, Receiver},
+    raster::{Change, Channel},
     transport::{
         DEVICE_READY, Device, Hello, LIVE, Lane, Link, START_OFFER, START_UNSUPPORTED, Stream,
         TOPLEVELS, WINDOW_ACTIONS,
@@ -70,6 +70,12 @@ pub(super) fn check_gamepad() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "game-session")]
+pub type FrameBytes = cocoa_way_surface_metal::ReceivePixels;
+#[cfg(not(feature = "game-session"))]
+pub type FrameBytes = Vec<u8>;
+pub type Receiver = cocoa_way_core::raster::FrameReceiver<FrameBytes>;
 
 /// The Receiver holds one authoritative raster. Ownership moves, never the pixels.
 pub struct Update {
@@ -319,7 +325,15 @@ impl Ports {
         };
         let progress = shared.clone();
         spawn(proxy, "cw-images", move |p| {
-            frames(surface, &p, &progress, link.cursor_images(), counter)
+            frames(
+                surface,
+                &p,
+                &progress,
+                link.cursor_images(),
+                counter,
+                #[cfg(feature = "game-session")]
+                link.managed_game(),
+            )
         })?;
         Ok(Sender(shared))
     }
@@ -345,13 +359,24 @@ fn frames(
     progress: &Pipe,
     pointer: bool,
     counter: Option<crate::receipt::Counter>,
+    #[cfg(feature = "game-session")] managed: bool,
 ) -> io::Result<()> {
+    #[cfg(feature = "game-session")]
+    let mut pool = cocoa_way_surface_metal::ReceivePool::new(managed);
     let mut rx = Box::new(Receiver::new(lane.session(), 32 << 20).map_err(|_| fail())?);
     let (credit, returns) = sync_channel(1);
     let mut mapped = BTreeSet::new();
     let mut traffic = metrics::Traffic::default();
     let mut last = None::<Instant>;
     loop {
+        #[cfg(feature = "game-session")]
+        let change = lane.receive_into(
+            &mut rx,
+            Source::Wayland,
+            |len, replaces| pool.allocate(len, replaces),
+            |c, _| Ok(c),
+        )?;
+        #[cfg(not(feature = "game-session"))]
         let change = lane.receive(&mut rx, Source::Wayland, |c, _| Ok(c))?;
         traffic.seen = traffic.seen.checked_add(1).ok_or_else(fail)?;
         let [(_, meta), (_, pixels)] = lane.counts();

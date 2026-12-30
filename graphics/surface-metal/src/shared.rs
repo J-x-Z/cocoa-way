@@ -1,0 +1,163 @@
+//! Receive full game frames directly into bounded, unified-memory input slots.
+//! Never import a guest handle or publish an incomplete receive.
+use super::*;
+use std::ops::{Deref, DerefMut};
+
+const SLOTS: usize = IN_FLIGHT + 2; // GPU readers, retained CPU base and next receive
+const MIN_DIRECT: usize = 128 << 10;
+
+struct Allocation(Metal<dyn MTLBuffer>);
+
+// Only contents() is accessed on both threads. The lane writes an exclusive
+// allocation, then hands it to immutable CPU/GPU readers. The pool cannot
+// republish it until the last Image and command-completion hold are gone.
+unsafe impl Send for Allocation {}
+unsafe impl Sync for Allocation {}
+
+pub struct ReceivePool {
+    device: Option<Metal<dyn MTLDevice>>,
+    slots: [Option<Arc<Allocation>>; SLOTS],
+}
+
+impl ReceivePool {
+    pub fn new(enabled: bool) -> Self {
+        let device = if enabled {
+            autoreleasepool(|_| {
+                // Create returns an owned reference.
+                unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
+                    .filter(|d| d.hasUnifiedMemory())
+            })
+        } else {
+            None
+        };
+        Self {
+            device,
+            slots: Default::default(),
+        }
+    }
+
+    pub fn allocate(&mut self, len: usize, replaces: bool) -> ReceivePixels {
+        if replaces
+            && (MIN_DIRECT..=MAX_BYTES).contains(&len)
+            && let Some(slot) = self.take(len)
+        {
+            return ReceivePixels(Backing::Slot(slot));
+        }
+        ReceivePixels(Backing::Cpu(vec![0; len]))
+    }
+
+    fn take(&mut self, len: usize) -> Option<Arc<Allocation>> {
+        let device = self.device.as_ref()?;
+        let mut free = None;
+        for (i, entry) in self.slots.iter_mut().enumerate() {
+            if let Some(slot) = entry {
+                if Arc::get_mut(slot).is_none() {
+                    continue;
+                }
+                if slot.0.length() == len {
+                    return Some(slot.clone());
+                }
+            }
+            free.get_or_insert(i);
+        }
+        let entry = &mut self.slots[free?];
+        *entry = None;
+        let buffer = autoreleasepool(|_| {
+            device
+                .newBufferWithLength_options(len, MTLResourceOptions::MTLResourceStorageModeShared)
+        })?;
+        if buffer.length() != len {
+            return None;
+        }
+        // A Read implementation may inspect its target before initializing it.
+        unsafe { buffer.contents().cast::<u8>().as_ptr().write_bytes(0, len) };
+        let slot = Arc::new(Allocation(buffer));
+        *entry = Some(slot.clone());
+        Some(slot)
+    }
+}
+
+enum Backing {
+    Slot(Arc<Allocation>),
+    Cpu(Vec<u8>),
+}
+
+pub struct ReceivePixels(Backing);
+
+impl Default for ReceivePixels {
+    fn default() -> Self {
+        Self(Backing::Cpu(Vec::new()))
+    }
+}
+
+impl Deref for ReceivePixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Backing::Cpu(data) => data,
+            // An Image lease keeps the slot out of circulation.
+            Backing::Slot(s) => unsafe {
+                std::slice::from_raw_parts(s.0.contents().cast::<u8>().as_ptr(), s.0.length())
+            },
+        }
+    }
+}
+
+impl DerefMut for ReceivePixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.0 {
+            Backing::Cpu(data) => data,
+            // Only the receive thread has &mut. In-flight reads retain the outer
+            // Arc, so Arc::make_mut makes a private CPU copy before a delta.
+            Backing::Slot(s) => unsafe {
+                std::slice::from_raw_parts_mut(s.0.contents().cast::<u8>().as_ptr(), s.0.length())
+            },
+        }
+    }
+}
+
+impl Clone for ReceivePixels {
+    fn clone(&self) -> Self {
+        Self(Backing::Cpu(self.to_vec()))
+    }
+}
+
+impl UploadSource for ReceivePixels {
+    fn direct(image: &Image<Self>) -> Option<&Arc<ReceivePixels>> {
+        matches!(image.backing().0, Backing::Slot(_)).then_some(image.backing())
+    }
+}
+
+impl ReceivePixels {
+    pub(super) fn input<'a>(
+        owner: &'a Arc<Self>,
+        device: &ProtocolObject<dyn MTLDevice>,
+        image: &Raster<'_>,
+        rects: &[Rect],
+    ) -> Option<&'a ProtocolObject<dyn MTLBuffer>> {
+        let Backing::Slot(slot) = &owner.0 else {
+            return None;
+        };
+        if rects != [image.desc.pixels.rect()]
+            || !std::ptr::eq::<[u8]>(&***owner, image.bytes)
+            || !std::ptr::eq(&*slot.0.device(), device)
+        {
+            return None;
+        }
+        Some(&slot.0)
+    }
+
+    pub(super) fn pin(owner: &Arc<Self>, command: &ProtocolObject<dyn MTLCommandBuffer>) {
+        // The command can outlive the window. Retain CPU ownership too, not
+        // just Metal's buffer reference, until the GPU has stopped reading.
+        let hold = std::sync::Mutex::new(Some(owner.clone()));
+        let completed =
+            block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Ok(mut held) = hold.lock() {
+                    held.take();
+                }
+            });
+        unsafe { command.addCompletedHandler(NonNull::from(&*completed).as_ptr()) };
+    }
+}

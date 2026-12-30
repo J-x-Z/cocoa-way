@@ -241,6 +241,19 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
         source: Source,
         consume: impl FnOnce(Change, &mut Receiver) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.receive_into(rx, source, |len, _| vec![0; len], consume)
+    }
+
+    /// Supply private writable storage after checking format, serial, base,
+    /// resident budget and payload size. Only a complete image can replace
+    /// the retained pixels. A short read drops the uncommitted storage.
+    pub fn receive_into<T, B: std::ops::DerefMut<Target = [u8]> + Clone>(
+        &mut self,
+        rx: &mut super::FrameReceiver<B>,
+        source: Source,
+        allocate: impl FnOnce(usize, bool) -> B,
+        consume: impl FnOnce(Change, &mut super::FrameReceiver<B>) -> io::Result<T>,
+    ) -> io::Result<T> {
         self.start()?;
         if self.session != rx.scene.session() {
             return Err(invalid());
@@ -299,9 +312,12 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
                     return Err(invalid());
                 }
                 let commit = offer.decoded.commit;
-                let mut data = vec![0; len];
+                let mut data = allocate(len, offer.replaces);
+                if data.len() != len {
+                    return Err(invalid());
+                }
                 self.receive_pixels(commit.serial, &mut data)?;
-                offer.accept(data).map_err(|_| invalid())?;
+                offer.accept_pixels(data).map_err(|_| invalid())?;
                 Change::Updated(commit)
             }
             _ => return Err(invalid()),

@@ -192,7 +192,13 @@ fn ordered_retry_replacement_forces_full() {
             token = UploadRetry::default();
         }
         let done = target
-            .try_upload(image, &damage, Some(&mut token))
+            .try_upload(
+                image,
+                &damage,
+                Some(&mut token),
+                #[cfg(feature = "game-session")]
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(done.uploaded_bytes, image.bytes.len());

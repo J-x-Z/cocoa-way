@@ -47,6 +47,46 @@ fn init() -> Receiver {
 }
 
 #[test]
+fn whole_image_delta_swaps_storage_but_overlapping_patches_do_not() {
+    let mut rx = init();
+    let mut c = full(2);
+    c.full = false;
+    let wire = encode(c, &[DIM.rect()]);
+    assert_eq!(rx.offer(&wire, 0, Some(Xrgb8888)).err(), Some(Error::Stale));
+    #[cfg(feature = "frame-lease")]
+    let old = rx.image(A).unwrap().lease().acquire().unwrap();
+    let bytes = vec![2; 32];
+    let p = bytes.as_ptr();
+    rx.offer(&wire, 1, Some(Xrgb8888))
+        .unwrap()
+        .accept(bytes)
+        .unwrap();
+    assert_eq!(rx.image(A).unwrap().bytes().as_ptr(), p);
+    #[cfg(feature = "frame-lease")]
+    assert_eq!(old.bytes(), &[1; 32]);
+
+    // Same wire byte count, but both packets touch the first row.
+    c.serial += 1;
+    let row = Rect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 1,
+    };
+    let wire = encode(c, &[row, row]);
+    let bytes = [vec![3; 16], vec![4; 16]].concat();
+    rx.offer(&wire, 2, Some(Xrgb8888))
+        .unwrap()
+        .accept(bytes)
+        .unwrap();
+    assert_eq!(
+        rx.image(A).unwrap().bytes(),
+        [vec![4; 16], vec![2; 16]].concat()
+    );
+    assert_eq!(rx.resident_bytes(), 32);
+}
+
+#[test]
 fn valid_updates_chain_across_geometry_but_not_across_failures() {
     let mut rx = init();
     let first = rx.image(A).unwrap().bytes().as_ptr();

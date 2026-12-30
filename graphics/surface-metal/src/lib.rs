@@ -16,6 +16,21 @@ use std::{mem::size_of_val, ptr::NonNull, sync::Arc};
 
 pub use std::io::{Error, ErrorKind, Result};
 
+#[cfg(feature = "game-session")]
+mod shared;
+#[cfg(feature = "game-session")]
+pub use shared::{ReceivePixels, ReceivePool};
+
+/// Static dispatch: the ordinary viewer never allocates shared receive slots.
+pub trait UploadSource: std::ops::Deref<Target = [u8]> + Sized {
+    #[cfg(feature = "game-session")]
+    #[doc(hidden)]
+    fn direct(_image: &Image<Self>) -> Option<&Arc<ReceivePixels>> {
+        None
+    }
+}
+impl UploadSource for Vec<u8> {}
+
 #[cfg(feature = "late-latch")]
 mod latch;
 #[cfg(feature = "late-latch")]
@@ -52,6 +67,8 @@ pub struct Submission {
     pub serial: u64,
     /// Pixel bytes copied into Metal staging, not command metadata or readback.
     pub uploaded_bytes: usize,
+    /// Pixel bytes read by Metal directly from a completed host receive.
+    pub shared_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -113,8 +130,8 @@ pub struct Raster<'a> {
     pub bytes: &'a [u8],
 }
 
-impl<'a> From<&'a Image> for Raster<'a> {
-    fn from(image: &'a Image) -> Self {
+impl<'a, P: UploadSource> From<&'a Image<P>> for Raster<'a> {
+    fn from(image: &'a Image<P>) -> Self {
         Self {
             key: image.key,
             serial: image.serial,
@@ -270,20 +287,32 @@ impl MetalReceiver {
 
     /// Same serial, format, size and damage contract as `submit`.
     pub fn submit_raster(&mut self, image: Raster<'_>, damage: &Damage) -> Result<Submission> {
-        self.try_upload(image, damage, None)?
-            .ok_or_else(|| ErrorKind::WouldBlock.into())
+        self.try_upload(
+            image,
+            damage,
+            None,
+            #[cfg(feature = "game-session")]
+            None,
+        )?
+        .ok_or_else(|| ErrorKind::WouldBlock.into())
     }
 
     /// Like `submit`, but Ok(None) reserves the last texture for an exact
     /// retry. Hold receiver credit and retry with the same image, damage
     /// and token. Abandoning or replacing a blocked update forces Full.
-    pub fn poll_ordered(
+    pub fn poll_ordered<P: UploadSource>(
         &mut self,
-        image: &Image,
+        image: &Image<P>,
         damage: &Damage,
         retry: &mut UploadRetry,
     ) -> Result<Option<Submission>> {
-        self.try_upload(image.into(), damage, Some(retry))
+        self.try_upload(
+            image.into(),
+            damage,
+            Some(retry),
+            #[cfg(feature = "game-session")]
+            P::direct(image),
+        )
     }
 
     fn try_upload(
@@ -291,6 +320,7 @@ impl MetalReceiver {
         image: Raster<'_>,
         damage: &Damage,
         mut ordered: Option<&mut UploadRetry>,
+        #[cfg(feature = "game-session")] source: Option<&Arc<ReceivePixels>>,
     ) -> Result<Option<Submission>> {
         autoreleasepool(|_| {
             let retry = ordered.as_mut().and_then(|r| r.0.take());
@@ -362,8 +392,20 @@ impl MetalReceiver {
                 Some(old) if old.desc.pixels == size => old.texture,
                 _ => self.texture(size)?,
             };
+            let mut shared_bytes = 0;
             if let Some(i) = slot {
-                self.encode(i, &image, rects, uploaded_bytes, &texture)?;
+                let direct = self.encode(
+                    i,
+                    &image,
+                    rects,
+                    uploaded_bytes,
+                    &texture,
+                    #[cfg(feature = "game-session")]
+                    source,
+                )?;
+                if direct {
+                    shared_bytes = uploaded_bytes;
+                }
             }
             self.frame = Some(Frame {
                 key: image.key,
@@ -375,7 +417,8 @@ impl MetalReceiver {
             self.serial = image.serial;
             Ok(Some(Submission {
                 serial: self.serial,
-                uploaded_bytes,
+                uploaded_bytes: uploaded_bytes - shared_bytes,
+                shared_bytes,
             }))
         })
     }
@@ -387,10 +430,66 @@ impl MetalReceiver {
         rects: &[Rect],
         bytes: usize,
         texture: &ProtocolObject<dyn MTLTexture>,
-    ) -> Result<()> {
+        #[cfg(feature = "game-session")] source: Option<&Arc<ReceivePixels>>,
+    ) -> Result<bool> {
         let slot = &mut self.slots[index];
+        #[cfg(feature = "game-session")]
+        let direct =
+            source.and_then(|owner| ReceivePixels::input(owner, &self.device, image, rects));
+        #[cfg(not(feature = "game-session"))]
+        let direct: Option<&ProtocolObject<dyn MTLBuffer>> = None;
+        let upload = match direct {
+            Some(buffer) => buffer,
+            None => Self::stage(&self.device, slot, bytes, image, rects)?,
+        };
+        let command = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| Error::other("Metal command"))?;
+        let encoder = command
+            .computeCommandEncoder()
+            .ok_or_else(|| Error::other("Metal encoder"))?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // The retained command keeps both resources alive. Only this serial
+        // queue writes the tracked texture; the CPU never updates it in place.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(upload), 0, 0);
+            encoder.setTexture_atIndex(Some(texture), 0);
+        }
+        let opaque = u32::from(image.desc.format == Format::Xrgb8888);
+        let mut first = 0;
+        for r in rects {
+            let patch = [r.x as u32, r.y as u32, r.w, first, opaque];
+            // setBytes copies the five uint fields of Patch before returning.
+            unsafe {
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(&patch).cast(),
+                    size_of_val(&patch),
+                    1,
+                );
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(grid(r.w, r.h), grid(16, 8));
+            first += r.w * r.h;
+        }
+        encoder.endEncoding();
+        #[cfg(feature = "game-session")]
+        if let Some(owner) = source.filter(|_| direct.is_some()) {
+            ReceivePixels::pin(owner, &command);
+        }
+        command.commit();
+        slot.command = Some(command);
+        Ok(direct.is_some())
+    }
+
+    fn stage<'a>(
+        device: &ProtocolObject<dyn MTLDevice>,
+        slot: &'a mut Slot,
+        bytes: usize,
+        image: &Raster<'_>,
+        rects: &[Rect],
+    ) -> Result<&'a ProtocolObject<dyn MTLBuffer>> {
         if slot.upload.as_ref().is_none_or(|b| b.length() < bytes) {
-            slot.upload = self.device.newBufferWithLength_options(
+            slot.upload = device.newBufferWithLength_options(
                 bytes,
                 MTLResourceOptions::MTLResourceStorageModeShared,
             );
@@ -422,39 +521,7 @@ impl MetalReceiver {
             next = end;
         }
 
-        let command = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Error::other("Metal command"))?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| Error::other("Metal encoder"))?;
-        encoder.setComputePipelineState(&self.pipeline);
-        // The retained command keeps both resources alive. Only this serial
-        // queue writes the tracked texture; the CPU never updates it in place.
-        unsafe {
-            encoder.setBuffer_offset_atIndex(Some(upload), 0, 0);
-            encoder.setTexture_atIndex(Some(texture), 0);
-        }
-        let opaque = u32::from(image.desc.format == Format::Xrgb8888);
-        let mut first = 0;
-        for r in rects {
-            let patch = [r.x as u32, r.y as u32, r.w, first, opaque];
-            // setBytes copies the five uint fields of Patch before returning.
-            unsafe {
-                encoder.setBytes_length_atIndex(
-                    NonNull::from(&patch).cast(),
-                    size_of_val(&patch),
-                    1,
-                );
-            }
-            encoder.dispatchThreads_threadsPerThreadgroup(grid(r.w, r.h), grid(16, 8));
-            first += r.w * r.h;
-        }
-        encoder.endEncoding();
-        command.commit();
-        slot.command = Some(command);
-        Ok(())
+        Ok(upload)
     }
 
     /// Test only. Wait for every outstanding writer and read the latest

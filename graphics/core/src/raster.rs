@@ -51,19 +51,26 @@ impl Popup {
 // Shared only by consumers that want to select a full snapshot *after*
 // obtaining output credit. A lease pins this allocation, not the Receiver.
 #[cfg(feature = "frame-lease")]
-type Pixels = alloc::sync::Arc<Vec<u8>>;
+type Pixels<P> = alloc::sync::Arc<P>;
 #[cfg(not(feature = "frame-lease"))]
-type Pixels = Vec<u8>;
+type Pixels<P> = P;
 
 #[derive(Debug)]
-pub struct Image {
+pub struct Image<P = Vec<u8>> {
     pub key: Key,
     pub desc: Buffer,
     pub serial: u64,
-    bytes: Pixels,
+    bytes: Pixels<P>,
 }
 
-impl Image {
+impl<P: core::ops::Deref<Target = [u8]>> Image<P> {
+    /// Retain only for actual async readers. A subsequent patch then copies
+    /// on write rather than modifying a still in-flight allocation.
+    #[cfg(feature = "frame-lease")]
+    pub fn backing(&self) -> &alloc::sync::Arc<P> {
+        &self.bytes
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -71,7 +78,7 @@ impl Image {
     /// Keep an admission ticket, not a second owner of the pixel storage.
     /// The transport can replace this frame or patch its storage in place.
     #[cfg(feature = "frame-lease")]
-    pub fn lease(&self) -> ImageLease {
+    pub fn lease(&self) -> ImageLease<P> {
         ImageLease {
             key: self.key,
             desc: self.desc,
@@ -82,18 +89,18 @@ impl Image {
 }
 
 #[cfg(feature = "frame-lease")]
-pub struct ImageLease {
+pub struct ImageLease<P = Vec<u8>> {
     pub key: Key,
     pub desc: Buffer,
     pub serial: u64,
-    bytes: alloc::sync::Weak<Vec<u8>>,
+    bytes: alloc::sync::Weak<P>,
 }
 
 #[cfg(feature = "frame-lease")]
-impl ImageLease {
+impl<P> ImageLease<P> {
     /// Call only for the duration of synchronous staging. None means a newer
     /// commit or removal is in transit; wait for that notice, not a timer.
-    pub fn acquire(&self) -> Option<Image> {
+    pub fn acquire(&self) -> Option<Image<P>> {
         Some(Image {
             key: self.key,
             desc: self.desc,
@@ -103,10 +110,14 @@ impl ImageLease {
     }
 }
 
-pub struct Receiver {
+pub type Receiver = FrameReceiver<Vec<u8>>;
+
+/// One locally selected storage type per channel. The wire format never
+/// contains native pointers, device identifiers or allocation requests.
+pub struct FrameReceiver<P> {
     scene: Scene,
     stream: Stream,
-    images: BTreeMap<Key, Image>,
+    images: BTreeMap<Key, Image<P>>,
     toplevels: BTreeSet<Key>,
     popups: BTreeMap<Key, Popup>,
     used: usize,
@@ -115,8 +126,9 @@ pub struct Receiver {
 
 /// A validated offer, kept separate from the payload. Dropping before upload
 /// (including a short read) leaves the previous state and serial unchanged.
-pub struct Offer<'a> {
-    receiver: &'a mut Receiver,
+pub struct Offer<'a, P = Vec<u8>> {
+    receiver: &'a mut FrameReceiver<P>,
+    replaces: bool,
     wire: &'a [u8],
     decoded: Decoded<'a>,
     desc: Option<Buffer>,
@@ -124,7 +136,7 @@ pub struct Offer<'a> {
     next_used: usize,
 }
 
-impl Receiver {
+impl<P: core::ops::Deref<Target = [u8]>> FrameReceiver<P> {
     pub fn new(session: u64, budget: usize) -> Result<Self> {
         let scene = Scene::new(session, 1)?;
         Ok(Self {
@@ -206,7 +218,7 @@ impl Receiver {
         self.used
     }
 
-    pub fn image(&self, key: Key) -> Option<&Image> {
+    pub fn image(&self, key: Key) -> Option<&Image<P>> {
         self.images.get(&key)
     }
 
@@ -221,7 +233,7 @@ impl Receiver {
         wire: &'a [u8],
         base: u64,
         format: Option<Format>,
-    ) -> Result<Offer<'a>> {
+    ) -> Result<Offer<'a, P>> {
         let decoded = Commit::decode(wire)?;
         let c = decoded.commit;
         if c.session != self.scene.session()
@@ -275,8 +287,12 @@ impl Receiver {
             }
             _ => return Err(Error::Invalid),
         };
+        // Full-coverage deltas may take ownership as well. Equal byte count
+        // alone is not sufficient: patches may overlap or be out of order.
+        let replaces = c.full || (desc.is_some() && decoded.damage().eq([c.pixels.rect()]));
         Ok(Offer {
             receiver: self,
+            replaces,
             wire,
             decoded,
             desc,
@@ -305,13 +321,26 @@ impl Receiver {
 }
 
 impl Offer<'_> {
+    /// Packed rows in damage order. Never retain an oversized allocation.
+    pub fn accept(self, bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() != self.expected {
+            return Err(Error::Invalid);
+        }
+        let bytes = if self.replaces {
+            bytes.into_boxed_slice().into_vec()
+        } else {
+            bytes
+        };
+        self.accept_pixels(bytes)
+    }
+}
+
+impl<P: core::ops::DerefMut<Target = [u8]> + Clone> Offer<'_, P> {
     pub fn payload_len(&self) -> usize {
         self.expected
     }
 
-    /// Packed rows in damage order. Full frames transfer ownership without
-    /// copying. Never retain a small packet backed by an oversized allocation.
-    pub fn accept(self, bytes: Vec<u8>) -> Result<()> {
+    fn accept_pixels(self, bytes: P) -> Result<()> {
         if bytes.len() != self.expected {
             return Err(Error::Invalid);
         }
@@ -330,29 +359,29 @@ impl Offer<'_> {
             rx.retire(c.surface)?;
         }
         if let (Some(key), Some(desc)) = (c.buffer, self.desc) {
-            if c.full {
+            if self.replaces {
                 rx.images.insert(
                     c.surface,
                     Image {
                         key,
                         desc,
                         serial: c.serial,
-                        bytes: Pixels::from(bytes.into_boxed_slice().into_vec()),
+                        bytes: bytes.into(),
                     },
                 );
             } else {
                 let image = rx.images.get_mut(&c.surface).ok_or(Error::Stale)?;
-                let mut payload = bytes.as_slice();
+                let mut payload = &bytes[..];
                 // Dissociate waiting weak tickets without copying the Vec's
                 // backing store. Only an active staging read requires COW.
                 #[cfg(feature = "frame-lease")]
                 let pixels = if payload.is_empty() {
                     &mut [][..]
                 } else {
-                    alloc::sync::Arc::make_mut(&mut image.bytes).as_mut_slice()
+                    &mut alloc::sync::Arc::make_mut(&mut image.bytes)[..]
                 };
                 #[cfg(not(feature = "frame-lease"))]
-                let pixels = &mut image.bytes;
+                let pixels = &mut image.bytes[..];
                 for r in self.decoded.damage() {
                     let stride = desc.stride as usize;
                     let mut start = r.y as usize * stride + r.x as usize * 4;

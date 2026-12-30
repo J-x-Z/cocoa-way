@@ -49,7 +49,7 @@ impl Fixture {
     }
 }
 
-fn check(gpu: &mut MetalReceiver, image: &Image, work: bool) {
+fn check<P: std::ops::Deref<Target = [u8]>>(gpu: &mut MetalReceiver, image: &Image<P>, work: bool) {
     let out = gpu.readback_blocking().unwrap();
     let size = image.desc.pixels;
     assert_eq!(
@@ -216,6 +216,101 @@ fn sibling_windows_keep_independent_rasters_without_display_ticks() {
     drop(b);
     assert!(a.can_present());
     check(&mut a, surface_a, true);
+}
+
+#[cfg(feature = "game-session")]
+#[test]
+fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
+    use cocoa_way_core::{
+        raster::{Channel, FrameReceiver},
+        transport::{Hello, LIVE},
+    };
+    use cocoa_way_surface_metal::{ReceivePool, UploadRetry};
+    use std::os::unix::net::UnixStream;
+    let hello = Hello {
+        session: 1,
+        lanes: LIVE,
+        required: LIVE,
+        max_chunk: 4096,
+    };
+    let link = hello.agree(hello).unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    let (c, d) = UnixStream::pair().unwrap();
+    let mut tx = Channel::new(link, a, c).unwrap();
+    let mut rx = Channel::new(link, b, d).unwrap();
+    let mut commit = Fixture::new(320, 180, Format::Argb8888).commit;
+    let key = commit.surface;
+    let full = commit.pixels.rect();
+    let patch = Rect {
+        x: 7,
+        y: 5,
+        w: 1,
+        h: 1,
+    };
+    let len = 320 * 180 * 4;
+    let worker = std::thread::spawn(move || {
+        tx.create(key).unwrap();
+        for (id, rects, n) in [
+            (1, &[][..], len),
+            (2, &[patch][..], 4),
+            (3, &[full][..], len),
+        ] {
+            let mut wire = [0; MAX_LEN];
+            commit.serial = id;
+            commit.full = id == 1;
+            let size = commit.encode(rects, &mut wire).unwrap();
+            tx.transfer(
+                &wire[..size],
+                id - 1,
+                Some(Format::Argb8888),
+                &vec![id as u8; n],
+            )
+            .unwrap();
+        }
+    });
+
+    let mut pool = ReceivePool::new(true);
+    let mut scene = FrameReceiver::new(1, len).unwrap();
+    let mut receive = |scene: &mut FrameReceiver<_>| {
+        rx.receive_into(
+            scene,
+            Source::Wayland,
+            |n, full| pool.allocate(n, full),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        scene.copy_frame(|_, _| Ok(())).unwrap();
+    };
+    receive(&mut scene); // create
+    receive(&mut scene);
+    let mut gpu = MetalReceiver::new().unwrap();
+    let mut retry = UploadRetry::default();
+    let first = scene.image(key).unwrap().lease().acquire().unwrap();
+    let sub = gpu
+        .poll_ordered(&first, &Damage::Full, &mut retry)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
+    receive(&mut scene); // one pixel while the previous reader holds a lease
+    assert_eq!(first.bytes(), vec![1; len]);
+    check(&mut gpu, &first, true);
+    let second = scene.image(key).unwrap();
+    let sub = gpu
+        .poll_ordered(second, &Damage::Pixels(vec![patch]), &mut retry)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (4, 0));
+    check(&mut gpu, second, true);
+    receive(&mut scene); // a full rectangle, still a delta on the wire
+    let third = scene.image(key).unwrap();
+    let sub = gpu
+        .poll_ordered(third, &Damage::Pixels(vec![full]), &mut retry)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
+    check(&mut gpu, third, true);
+    assert_eq!(first.bytes(), vec![1; len]);
+    worker.join().unwrap();
 }
 
 #[test]
