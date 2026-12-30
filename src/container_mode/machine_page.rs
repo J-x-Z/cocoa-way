@@ -32,6 +32,7 @@ enum Action {
     DataIso(Entry),
     InstallerOnce(Entry),
     ViewerOptions(Entry),
+    ViewerGuide { media: bool, clipboard: bool, playback: bool },
     EditSetup,
     Import,
     Locate(Entry),
@@ -1010,8 +1011,8 @@ impl Cards<'_> {
         }
         if row.viewer_playback() {
             self.label(&body, app_text(
-                "VM-wide audio output on this Mac · No microphone",
-                "整台虚拟机共享 Mac 播放输出 · 无麦克风",
+                "VM audio output requested · Requires Linux support · No microphone",
+                "已请求虚拟机声音输出 · 需 Linux 支持 · 无麦克风",
             ), TextStyle::Caption);
         }
         if let Some(phase) = row.viewer_phase() {
@@ -1056,21 +1057,29 @@ impl Cards<'_> {
             return;
         }
         let (hint, choices): (&str, &[(&str, ViewerAction)]) = match phase {
-            Waiting if clipboard => (
-                app_text(
-                    "Open Console. Copy the bridge from the COCOA_WAY disk in Linux. Include --clipboard to allow manual transfers:\n./cocoa-way-bridge app --clipboard /usr/bin/foot",
-                    "打开控制台，在 Linux 中从 COCOA_WAY 只读盘复制桥接程序。要手动传递剪贴板，请加 --clipboard：\n./cocoa-way-bridge app --clipboard /usr/bin/foot",
-                ),
-                &[],
-            ),
-            Waiting if media => (
-                "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
-                &[],
-            ),
-            Waiting => (
-                "Open Console. In Linux, use the kit bridge with an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
-                &[],
-            ),
+            Waiting => {
+                let hint = app_text(
+                    "Run an installed app in the Linux console as a regular user, e.g.:",
+                    "在 Linux 控制台用普通用户启动已安装的应用，例如：",
+                );
+                let label = self.content.label(hint, TextStyle::Body, self.mtm);
+                let guide = self.button(
+                    app_text("Setup & Troubleshooting…", "准备与排查…"),
+                    Action::ViewerGuide { media, clipboard, playback: row.viewer_playback() },
+                    enabled,
+                );
+                ui::arranged(body, &ui::toolbar(&label, &guide, self.mtm), true);
+                let flag = if clipboard { " --clipboard" } else { "" };
+                self.label(body, &format!("./cocoa-way-bridge app{flag} /usr/bin/foot"), TextStyle::Mono);
+                if caps.is_some_and(|caps| caps.viewer_choices) {
+                    let tip = app_text(
+                        "Or choose one on this Mac (up to 8 apps, no arguments):",
+                        "也可在 Mac 上选一个（最多 8 个应用，不带参数）：",
+                    );
+                    self.label(body, &format!("{tip}\n./cocoa-way-bridge offer{flag} /usr/bin/foot /usr/bin/firefox"), TextStyle::Caption);
+                }
+                return;
+            }
             Offered => (
                 "Allow this Linux app to open windows and receive input while focused? Only accept a request you started.",
                 &[("Allow Once", Accept), ("Skip Request", Skip)],
@@ -1080,14 +1089,6 @@ impl Cards<'_> {
             Released => ("App disconnected. Linux is still running.", &[("Receive Next App", Rearm)]),
         };
         self.label(body, &tr(hint), TextStyle::Body);
-        if phase == Waiting && caps.is_some_and(|caps| caps.viewer_choices) {
-            let tip = app_text(
-                "To choose on this Mac, offer installed programs from Linux (up to 8, no arguments):",
-                "也可以在 Linux 中列出已安装的程序，回到 Mac 选择一个（最多 8 个，不带参数）：",
-            );
-            let flag = if clipboard { " --clipboard" } else { "" };
-            self.label(body, &format!("{tip}\n./cocoa-way-bridge offer{flag} /usr/bin/foot /usr/bin/firefox"), TextStyle::Caption);
-        }
         let buttons = choices.iter().filter_map(|&(caption, decision)| {
             row.viewer_request(decision).map(|req| (caption, Action::Send(req)))
         }).collect();
@@ -1337,6 +1338,86 @@ fn app_text(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
 }
 
+fn viewer_guide_rows(media: bool, clipboard: bool, playback: bool) -> Vec<(&'static str, TextStyle)> {
+    use TextStyle::{Body, Mono, Section};
+    let source = if media {
+        app_text(
+            "Use the read-only COCOA_WAY disk. If it didn't mount automatically, select it in the Linux file manager to mount it.",
+            "使用 COCOA_WAY 只读盘。若未自动挂载，请在 Linux 文件管理器中选中该盘挂载。",
+        )
+    } else {
+        app_text(
+            "Use cocoa-way-bridge from the kit matched to this version of Cocoa-Way. No tools disk is required.",
+            "使用与当前 Cocoa-Way 版本配套的工具包中的 cocoa-way-bridge，无需工具盘。",
+        )
+    };
+    let mut rows = vec![
+        (app_text("1. Prepare the bridge in Linux", "1. 在 Linux 中准备桥接程序"), Section),
+        (source, Body),
+        (app_text(
+            "Copy cocoa-way-bridge to a local folder you own that allows execution. Open a terminal there as a regular user, never root. If needed, make the copy executable:",
+            "将 cocoa-way-bridge 复制到自己拥有且允许执行程序的本地目录。在该目录用普通用户打开终端，切勿用 root 运行。仅在副本不可执行时使用：",
+        ), Body),
+        ("chmod u+x ./cocoa-way-bridge", Mono),
+        (app_text("2. Check access without launching", "2. 检查权限，不启动应用"), Section),
+        (app_text(
+            "Replace /absolute/program with the full path to an installed Wayland app. This checks local access, not app compatibility.",
+            "将 /absolute/program 换成已安装的 Wayland 应用的绝对路径。此检查只核对本地访问权限，不验证应用兼容性。",
+        ), Body),
+        ("./cocoa-way-bridge check /absolute/program", Mono),
+    ];
+    if clipboard {
+        // The bridge in Linux, not the Mac's clipboard toggle, determines check support.
+        rows.push((app_text(
+            "For manual clipboard, use the five-port check below only if ./cocoa-way-bridge --capabilities shows \"panel_clipboard_check\":true. Older bridges only check four ports with the command above.",
+            "需要手动剪贴板时，仅当 ./cocoa-way-bridge --capabilities 显示 \"panel_clipboard_check\":true 才用下方命令检查五个端口。旧版只用上方命令检查四个端口。",
+        ), Body));
+        rows.push(("./cocoa-way-bridge check --clipboard /absolute/program", Mono));
+    }
+    rows.extend([
+        (app_text("3. If access is denied", "3. 如果权限不足"), Section),
+        (app_text(
+            "Ask the Linux administrator for read/write access for this boot only. Limit it to /dev nodes whose names in /sys/class/virtio-ports match these port names exactly:",
+            "请 Linux 管理员仅为本次启动授予当前用户读写权限。只限 /sys/class/virtio-ports 中端口名与下列名称完全匹配的 /dev 设备节点：",
+        ), Body),
+        ("org.cocoaway.surface.control.v1\norg.cocoaway.surface.input.v1\norg.cocoaway.surface.graphics.v1\norg.cocoaway.surface.cursor.v1", Mono),
+    ]);
+    if clipboard {
+        rows.push((app_text("Only with --clipboard:", "仅使用 --clipboard 时另需："), Body));
+        rows.push(("org.cocoaway.surface.clipboard.v1", Mono));
+    }
+    if playback {
+        rows.push((app_text("Audio output", "声音输出"), Section));
+        rows.push((app_text(
+            "Linux needs the virtio_snd driver. Look for playback in /proc/asound/pcm. Requesting output on the Mac does not guarantee sound.",
+            "Linux 需要 virtio_snd 驱动。请检查 /proc/asound/pcm 中是否有 playback。Mac 端请求输出不代表一定有声音。",
+        ), Body));
+    }
+    rows
+}
+
+fn show_viewer_guide(media: bool, clipboard: bool, playback: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let mut list = ScrollStack::new(6., mtm);
+    unsafe {
+        list.scroll.setFrame(rect(0., 0., 440., 306.));
+        list.body.setSpacing(7.);
+        for (text, style) in viewer_guide_rows(media, clipboard, playback) {
+            let label = list.label(text, style, mtm);
+            ui::arranged(&list.body, &label, true);
+        }
+        let alert = NSAlert::new(mtm);
+        let title = app_text("Linux App Windows · Setup & Troubleshooting", "Linux 应用窗口 · 准备与排查");
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setAccessoryView(Some(&list.scroll));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Close")));
+        let _: () = msg_send![&*alert, layout];
+        list.reflow();
+        list.restore(0.);
+        alert.runModal();
+    }
+}
+
 fn viewer_boot(audio: bool, clipboard: bool) -> Boot {
     match (audio, clipboard) {
         (true, clipboard) => Boot::ViewerAudio { clipboard },
@@ -1382,8 +1463,8 @@ fn start_viewer_options(entry: Entry) {
         let audio = option(
             app_text("Audio Output", "声音输出"),
             app_text(
-                "Play all audio from this VM on your Mac until shutdown. No microphone access.",
-                "整台虚拟机的声音由 Mac 播放，直到关机。不使用麦克风。",
+                "Request audio output for the whole VM until shutdown. Requires Linux support. No microphone access.",
+                "为整台虚拟机请求声音输出，直到关机。需 Linux 支持，不使用麦克风。",
             ),
         );
         let clipboard = offer_clipboard.then(|| option(
@@ -2015,6 +2096,7 @@ pub(super) fn dispatch(tag: usize) {
         Action::ChooseLocalApp => choose_local_app(),
         Action::ChooseHeaven => choose_heaven(),
         Action::ViewerOptions(entry) => start_viewer_options(entry),
+        Action::ViewerGuide { media, clipboard, playback } => show_viewer_guide(media, clipboard, playback),
         Action::StopLocal(token) => {
             if confirm(
                 app_text("Stop this app?", "停止此应用？"),
@@ -2586,6 +2668,22 @@ mod setup_tests {
         LAST_SETUP.set(None);
         assert!(retry.offline);
         assert_eq!(checked_setup(&view, &retry, "Linux", fields).unwrap_err(), OFFLINE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn viewer_guide_matches_the_tools_disk_and_requested_devices() {
+        for (media, clipboard, playback) in [
+            (false, false, false), (true, false, true), (true, true, false), (true, true, true),
+        ] {
+            let text = viewer_guide_rows(media, clipboard, playback)
+                .into_iter().map(|(line, _)| line).collect::<Vec<_>>().join("\n");
+            assert_eq!(text.contains("COCOA_WAY"), media);
+            assert!(text.contains("./cocoa-way-bridge check /absolute/program"));
+            assert_eq!(text.contains("panel_clipboard_check"), clipboard);
+            assert_eq!(text.contains("check --clipboard /absolute/program"), clipboard);
+            assert_eq!(text.matches("org.cocoaway.surface.").count(), if clipboard { 5 } else { 4 });
+            assert_eq!(text.contains("virtio_snd"), playback);
+        }
     }
 
     #[test]

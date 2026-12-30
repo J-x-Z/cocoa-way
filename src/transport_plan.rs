@@ -270,8 +270,8 @@ fn viewer_kit() -> Value {
         "panel_repeat_policy":"OUT1 only. After two consecutive verified repeats of an unchanged top-level image, defer its next frame callback to a display tick. A changed image or geometry restores immediate credit. No timer without a pending callback.",
         "panel_pacing":"Optional in the matched OUT1 kit. Throttle Wayland frame callbacks to the main display rate negotiated at launch. Does not delay input or SHM release, force vsync on the client, or import GPU buffers. Leave off for browsers and terminals.",
         "panel_check":"./cocoa-way-bridge check /absolute/program",
-        "panel_check_scope":"Local executable, embedded keymap and four VirtIO port permissions. Does not open ports, start the app or test the host. If a lane is denied, ask the Linux administrator for read/write access to only the named devices, not the entire /dev tree. Do not run the bridge as root.",
-        "panel_setup":"Copy cocoa-way-bridge from the COCOA_WAY disk (or the matching kit) to a user directory in Linux. Use chmod +x if needed. Run as a regular user with access to the control, input, graphics and cursor ports and the absolute path of an installed Wayland app. US by default, cursor images, clipped menus and SHM subsurfaces. No host clipboard.",
+        "panel_check_scope":crate::runtime_guide::PANEL_CHECK_SCOPE,
+        "panel_setup":crate::runtime_guide::PANEL_SETUP,
         "panel_keyboard":{
             "default":"us",
             "capabilities":"./cocoa-way-bridge --capabilities",

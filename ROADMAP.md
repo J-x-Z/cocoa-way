@@ -67,6 +67,12 @@ selecting another directory is not permission to run an arbitrary helper.
   `--surface-kit-sha256` for the generated kit and its reviewed `kit.json`.
   On an installed ARM64 Linux VM, choose **Start + App Windows**. Use the
   bridge from the read-only **COCOA_WAY** disk, not a host directory share.
+  In Linux, mount the disk if needed, copy `cocoa-way-bridge` into an
+  executable directory you own and run `chmod u+x cocoa-way-bridge` there.
+  First try `./cocoa-way-bridge check /absolute/program`; add `--clipboard`
+  after `check` for the fifth port if `--capabilities` lists
+  `panel_clipboard_check: true`. If denied, request access only to the named
+  ports in Linux. Do not run the bridge as root.
   Run `./cocoa-way-bridge app /absolute/program` as a regular user in Linux.
   To choose one of several programs on the Mac, use
   `./cocoa-way-bridge offer /absolute/first /absolute/second` instead.

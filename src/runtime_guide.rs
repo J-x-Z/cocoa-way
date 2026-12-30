@@ -20,9 +20,14 @@ pub(crate) fn panel_choices() -> Value {
     })
 }
 
+pub(crate) const PANEL_SETUP: &str = "In Linux, mount the read-only COCOA_WAY disk if needed. Copy cocoa-way-bridge from it (or the matching kit) into a user directory that allows execution. Run chmod u+x cocoa-way-bridge there if needed. Use a regular user and the absolute path of an installed Wayland executable. No host folders are shared.";
+pub(crate) const PANEL_CHECK_SCOPE: &str = "Checks the local executable, keymap and read/write access to four VirtIO ports without opening them, contacting the Mac or launching an application. For permission errors ask the Linux administrator for access only to the named devices for this boot. Never run the bridge as root.";
+
 pub(crate) fn panel_clipboard() -> Value {
     json!({
         "require":"Only with limits.viewer_clipboard and bridge panel_clipboard. For a trusted VM use More > App Windows Startup Options > Manual Clipboard (older kits: More > Start + Manual Clipboard).",
+        "check":"./cocoa-way-bridge check --clipboard /absolute/program",
+        "check_scope":"Use only if ./cocoa-way-bridge --capabilities reports panel_clipboard_check. Checks all five ports locally without reading clipboard data. Older kits only check the four regular ports.",
         "guest":"./cocoa-way-bridge app --clipboard /absolute/program",
         "choices":"./cocoa-way-bridge offer --clipboard /absolute/first /absolute/second",
         "transfer":"With the app window focused, Cmd+Shift+V sends text to Linux. Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG. Paste separately in the destination. No automatic sync.",
@@ -353,6 +358,8 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                     "panel_window":"Optional: ./cocoa-way-bridge app --window-state /absolute/program on a matching kit. Use the Mac window controls to zoom, enter fullscreen or restore. This does not let Linux change Spaces.",
                     "panel_check":"./cocoa-way-bridge check /absolute/program",
                     "panel_media":"Copy cocoa-way-bridge from the read-only COCOA_WAY disk if available. No host folders are shared.",
+                    "panel_setup":PANEL_SETUP,
+                    "panel_check_scope":PANEL_CHECK_SCOPE,
                     "panel_keyboard":"US by default. In Linux check ./cocoa-way-bridge --capabilities. Use --layout only for a listed panel_layouts entry; see comparison.viewer_kit.panel_keyboard in transport-plan vm rootless native.",
                     "panel_scaling":"The paired app preset supports wp_viewporter and fractional scale v1. It advertises the main display's integer backing scale at connection time, not per-monitor updates.",
                     "requires_local_confirmation":true, "mcp_can_approve":false,

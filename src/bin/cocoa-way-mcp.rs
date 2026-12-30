@@ -1621,6 +1621,8 @@ mod tests {
             assert_eq!(viewer["panel_choices"]["mcp_launch"], false);
             assert_eq!(viewer["panel_decorations"]["crop_client_frame"], false);
             assert_eq!(viewer["panel_clipboard"]["mcp_transfer"], false);
+            assert_eq!(viewer["panel_clipboard"]["check"], "./cocoa-way-bridge check --clipboard /absolute/program");
+            assert!(viewer["panel_check_scope"].as_str().unwrap().contains("four VirtIO ports"));
             assert!(viewer["panel_clipboard"]["require"].as_str().unwrap().contains("limits.viewer_clipboard"));
             assert_eq!(viewer["panel_playback"]["mcp_enable"], false);
             assert_eq!(viewer["panel_playback"]["microphone"], false);
