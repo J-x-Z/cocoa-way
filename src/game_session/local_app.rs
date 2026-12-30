@@ -21,6 +21,8 @@ pub(crate) struct Stats {
     pub(crate) playback: Option<Playback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rx_to_presented: Option<Presentation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observed_cadence: Option<super::cadence::Rate>,
 }
 
 // Viewer rx and Core Animation presentedTime share the host clock. This
@@ -32,6 +34,22 @@ pub(crate) struct Presentation {
     pub(crate) p50_ns: u64,
     pub(crate) p95_ns: u64,
     pub(crate) p99_ns: u64,
+}
+
+fn observed_cadence(video: &serde_json::Value, unique: u64) -> Option<super::cadence::Rate> {
+    if video["rx_to_presented_samples"] != unique || video["rx_to_presented_truncated"] != false {
+        return None;
+    }
+    let gaps = &video["cadence_ns"];
+    super::cadence::Rate::from_intervals(unique, cocoa_way_core::cadence::Intervals {
+        span: gaps["span"].as_u64()?,
+        p50: gaps["p50"].as_u64()?,
+        p95: gaps["p95"].as_u64()?,
+        p99: gaps["p99"].as_u64()?,
+        longest: gaps["longest"].as_u64()?,
+        slow_1: gaps["slow_1"].as_u64()?,
+        slow_01: gaps["slow_01"].as_u64()?,
+    })
 }
 
 impl Presentation {
@@ -520,6 +538,7 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
         presented_frames,
         playback: if continuous { Playback::read(&end["playback"]) } else { None },
         rx_to_presented: Presentation::read(video, unique),
+        observed_cadence: observed_cadence(video, unique),
         pointer_protocols_advertised: end["pointer_protocols_advertised"]
             .as_bool()
             .ok_or_else(invalid)?,
@@ -611,6 +630,24 @@ mod tests {
         assert!(Presentation::read(&video, 70_000).is_none());
         video["rx_to_presented_p95_ns"] = serde_json::Value::Null;
         assert!(Presentation::read(&video, 70_000).is_none());
+    }
+
+    #[test]
+    fn only_complete_observed_intervals_have_a_presentation_rate() {
+        let mut video = json!({
+            "rx_to_presented_samples": 101, "rx_to_presented_truncated": false,
+            "cadence_ns": {"span": 2_020_000_000_u64, "p50": 20_000_000, "p95": 20_000_000,
+                "p99": 20_000_000, "longest": 40_000_000, "slow_1": 40_000_000, "slow_01": 0}
+        });
+        let rate = observed_cadence(&video, 101).unwrap();
+        assert_eq!(rate.average_millifps, 49_505);
+        assert_eq!(rate.low_1pct_millifps, Some(25_000));
+        assert!(observed_cadence(&video, 102).is_none());
+        video["rx_to_presented_truncated"] = json!(true);
+        assert!(observed_cadence(&video, 101).is_none());
+        video["rx_to_presented_truncated"] = json!(false);
+        video["cadence_ns"]["slow_1"] = json!(0);
+        assert!(observed_cadence(&video, 101).is_none());
     }
 
     #[test]

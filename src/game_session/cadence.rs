@@ -1,5 +1,6 @@
 //! Statistics over *observed* presentation times, never submit counts.
 //! A partial or missing optional trace must not turn a successful run into a failure.
+use cocoa_way_core::cadence::Intervals;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -37,35 +38,56 @@ fn rank(sorted: &[u64], pct: usize) -> u64 {
 }
 
 fn rate(mut times: Vec<u64>) -> Option<Rate> {
-    fn millifps(intervals: usize, span: u64) -> u64 {
-        // At most 65536 intervals, rounded once after summing the slower tail.
-        ((intervals as u128 * 1_000_000_000_000 + u128::from(span / 2)) / u128::from(span)) as u64
+    let gaps = Intervals::finish(&mut times)?;
+    Rate::from_intervals(times.len() as u64, gaps)
+}
+
+impl Rate {
+    pub(super) fn from_intervals(frames: u64, gaps: Intervals) -> Option<Self> {
+        fn millifps(n: u64, span: u64) -> u64 {
+            (n * 1_000_000_000_000 + span / 2) / span
+        }
+        if !(2..=65_536).contains(&frames) {
+            return None;
+        }
+        let n = frames - 1;
+        // The viewer sends only aggregate durations, never a raw frame trace.
+        let valid_tail = |div, total| {
+            if n < div {
+                total == 0
+            } else {
+                total >= gaps.longest
+                    && total <= gaps.span
+                    && total <= gaps.longest.saturating_mul(n.div_ceil(div))
+                    && millifps(n.div_ceil(div), total) <= millifps(n, gaps.span)
+            }
+        };
+        if gaps.span < n
+            || gaps.p50 == 0
+            || gaps.p50 > gaps.p95
+            || gaps.p95 > gaps.p99
+            || gaps.p99 > gaps.longest
+            || gaps.longest > gaps.span
+            || gaps.span > gaps.longest.saturating_mul(n)
+            || !valid_tail(100, gaps.slow_1)
+            || !valid_tail(1000, gaps.slow_01)
+            || gaps.slow_01 > gaps.slow_1
+        {
+            return None;
+        }
+        Some(Self {
+            frames,
+            span_ns: gaps.span,
+            average_millifps: millifps(n, gaps.span),
+            low_1pct_millifps: (n >= 100).then(|| millifps(n.div_ceil(100), gaps.slow_1)),
+            low_01pct_millifps: (n >= 1000).then(|| millifps(n.div_ceil(1000), gaps.slow_01)),
+            gap_p50_ns: gaps.p50,
+            gap_p95_ns: gaps.p95,
+            gap_p99_ns: gaps.p99,
+            longest_gap_ns: gaps.longest,
+            longest_gap_endpoints: None,
+        })
     }
-    if !(2..=65536).contains(&times.len()) {
-        return None;
-    }
-    times.sort_unstable(); // Callback order is not necessarily presentation order.
-    let span_ns = times.last()? - times[0];
-    let mut gaps: Vec<_> = times.windows(2).map(|v| v[1] - v[0]).collect();
-    gaps.sort_unstable();
-    if gaps[0] == 0 || times[0] == 0 {
-        return None;
-    }
-    let n = gaps.len();
-    let tail = n.div_ceil(100);
-    Some(Rate {
-        frames: times.len() as u64,
-        span_ns,
-        average_millifps: millifps(n, span_ns),
-        low_1pct_millifps: (n >= 100).then(|| millifps(tail, gaps[n - tail..].iter().sum())),
-        low_01pct_millifps: (n >= 1000)
-            .then(|| millifps(n.div_ceil(1000), gaps[n - n.div_ceil(1000)..].iter().sum())),
-        gap_p50_ns: rank(&gaps, 50),
-        gap_p95_ns: rank(&gaps, 95),
-        gap_p99_ns: rank(&gaps, 99),
-        longest_gap_ns: *gaps.last()?,
-        longest_gap_endpoints: None,
-    })
 }
 
 /// A gap has two endpoints on the same host clock. Presentation spacing

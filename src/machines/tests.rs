@@ -149,6 +149,7 @@ fn session_stats(dx12: bool) -> crate::game_session::local_app::Stats {
         primitive_restart_warnings: 0,
         playback: None,
         rx_to_presented: None,
+        observed_cadence: None,
     }
 }
 

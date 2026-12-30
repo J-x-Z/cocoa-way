@@ -390,6 +390,15 @@ impl Cards<'_> {
             stats.gpu_frames
         );
         self.label(body, &counts, TextStyle::Caption);
+        if let Some(rate) = stats.observed_cadence {
+            let avg = rate.average_millifps as f64 / 1000.;
+            let label = app_text("Observed presentation", "实际呈现");
+            let mut line = format!("{label}: {avg:.1} FPS");
+            if let Some(low) = rate.low_1pct_millifps {
+                line.push_str(&format!("   1% low: {:.1} FPS", low as f64 / 1000.));
+            }
+            self.label(body, &line, TextStyle::Caption);
+        }
         if let Some(time) = stats.rx_to_presented {
             let label = app_text("Mac frame receipt to presentation", "Mac 收帧到呈现");
             let sample = if time.truncated {

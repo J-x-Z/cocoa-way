@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod cadence;
 pub mod clipboard;
 pub mod cursor;
 pub mod frame_clock;

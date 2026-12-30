@@ -704,7 +704,7 @@ impl Viewer {
                     }
                     qa.live_resize(v)?;
                 } else if let (Some(report), Some(receipt)) = (&mut self.receipt, receipt) {
-                    report.submitted(receipt, v.received.as_ref());
+                    report.submitted(receipt, v.received.as_ref(), c.surface);
                 }
             }
             _ => {}

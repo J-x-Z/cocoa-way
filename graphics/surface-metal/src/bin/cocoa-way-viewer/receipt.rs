@@ -120,7 +120,16 @@ impl Report {
         marker.receive(image.desc, image.bytes(), update.received?)
     }
 
-    pub fn submitted(&mut self, receipt: Presentation, source: Option<&Rc<Frame>>) {
+    pub fn submitted(
+        &mut self,
+        receipt: Presentation,
+        source: Option<&Rc<Frame>>,
+        _root: cocoa_way_core::Key,
+    ) {
+        #[cfg(feature = "game-session")]
+        if source.is_some() && self.stats.root.get_or_insert(_root) != &_root {
+            self.stats.mixed_roots = true;
+        }
         self.stats.submitted += 1;
         self.collect();
         if self.pending.len() == MAX_PENDING {
@@ -182,6 +191,12 @@ struct Stats {
     unique: u64,
     overflow: u64,
     samples: Vec<u64>,
+    #[cfg(feature = "game-session")]
+    root: Option<cocoa_way_core::Key>,
+    #[cfg(feature = "game-session")]
+    mixed_roots: bool,
+    #[cfg(feature = "game-session")]
+    presented: Vec<u64>,
     truncated: bool,
 }
 
@@ -220,18 +235,54 @@ impl Stats {
         let Ok(ns) = u64::try_from(delta.as_nanos()) else {
             return;
         };
+        #[cfg(feature = "game-session")]
+        let stamp = Duration::try_from_secs_f64(time)
+            .ok()
+            .and_then(|t| u64::try_from(t.as_nanos()).ok())
+            .unwrap_or(0);
         if let Some(i) = frame.sample.get() {
             // Completion order need not be presentation order.
             self.samples[i] = self.samples[i].min(ns);
+            #[cfg(feature = "game-session")]
+            {
+                self.presented[i] = self.presented[i].min(stamp);
+            }
         } else if self.samples.len() < MAX_SAMPLES {
             frame.sample.set(Some(self.samples.len()));
             self.samples.push(ns);
+            #[cfg(feature = "game-session")]
+            self.presented.push(stamp);
         } else {
             self.truncated = true;
         }
     }
 
+    #[cfg(feature = "game-session")]
+    fn cadence(&mut self, pending: usize) -> Option<String> {
+        // Do not mix windows or present a partial trace as a whole run.
+        if pending != 0
+            || self.overflow != 0
+            || self.truncated
+            || self.mixed_roots
+            || self.presented.len() as u64 != self.unique
+        {
+            return None;
+        }
+        let t = cocoa_way_core::cadence::Intervals::finish(&mut self.presented)?;
+        Some(format!(
+            concat!(
+                r#""cadence_ns":{{"span":{},"p50":{},"p95":{},"p99":{},"#,
+                r#""longest":{},"slow_1":{},"slow_01":{}}},"#,
+            ),
+            t.span, t.p50, t.p95, t.p99, t.longest, t.slow_1, t.slow_01
+        ))
+    }
+
     fn json(mut self, received: u64, pending: usize) -> String {
+        #[cfg(feature = "game-session")]
+        let cadence = self.cadence(pending).unwrap_or_default();
+        #[cfg(not(feature = "game-session"))]
+        let cadence = "";
         self.samples.sort_unstable();
         let n = self.samples.len();
         let rank = |p: usize| {
@@ -246,7 +297,7 @@ impl Stats {
                 r#"{{"event":"g2_app_presented","surface_frames":{},"mtl_submitted":{},"#,
                 r#""presented_nonzero":{},"presented_missing":{},"unique_presented":{},"#,
                 r#""receipt_pending":{},"receipt_overflow":{},"rx_to_presented_samples":{},"#,
-                r#""rx_to_presented_truncated":{},"rx_to_presented_p50_ns":{},"#,
+                r#"{}"rx_to_presented_truncated":{},"rx_to_presented_p50_ns":{},"#,
                 r#""rx_to_presented_p95_ns":{},"rx_to_presented_p99_ns":{}}}"#
             ),
             received,
@@ -257,6 +308,7 @@ impl Stats {
             pending,
             self.overflow,
             n,
+            cadence,
             self.truncated,
             rank(50),
             rank(95),
@@ -366,6 +418,26 @@ mod tests {
         stats.returned(None, Some(8.));
         assert_eq!((stats.nonzero, stats.unique), (6, 3));
         assert_eq!(stats.samples, [10_000_000, 20_000_000]);
+    }
+
+    #[cfg(feature = "game-session")]
+    #[test]
+    fn cadence_is_single_root_ordered_and_uses_the_first_display_per_source() {
+        let mut stats = Stats::default();
+        let a = Frame::new(1, 1., None);
+        stats.returned(Some(&a), Some(1.050));
+        stats.returned(Some(&Frame::new(2, 1., None)), Some(1.020));
+        stats.returned(Some(&a), Some(1.010));
+        assert!(stats.cadence(1).is_none());
+        stats.mixed_roots = true;
+        assert!(stats.cadence(0).is_none());
+        stats.mixed_roots = false;
+        assert!(
+            stats
+                .cadence(0)
+                .unwrap()
+                .contains(r#""span":10000000,"p50":10000000"#)
+        );
     }
 
     #[test]
