@@ -6,12 +6,22 @@
 #include <stdint.h>
 
 typedef struct {
-    bool active, terminal, finalSync, pendingDevice;
+    bool active, terminal, finalSync, pendingDevice, frameSlot;
     uint32_t id, created, attached, detached;
     uint64_t submits, fences, setupFences, deviceBlobs;
 } cw_venus_context;
 
-enum cw_venus_role { CW_VENUS_INVALID, CW_VENUS_PROBE, CW_VENUS_RENDER };
+enum cw_venus_role { CW_VENUS_INVALID, CW_VENUS_PROBE, CW_VENUS_RENDER, CW_VENUS_FRAME };
+
+#define CW_VENUS_FRAME_BYTES (9u << 20)
+
+// The boot-time display allocation is neither a Vulkan command pool nor
+// evidence of rendering. It has one host-backed blob and never submits work.
+static inline bool cw_venus_frame_create(const cw_venus_context *c, uint64_t bytes,
+                                         bool device, bool initial) {
+    return initial && c->active && !c->created && !c->attached && !c->frameSlot &&
+           !c->submits && !device && bytes == CW_VENUS_FRAME_BYTES;
+}
 
 // After UNMAP_BLOB, a context may detach or finish teardown before the
 // global RESOURCE_UNREF arrives. The caller still checks the exact context,
@@ -41,7 +51,7 @@ static inline bool cw_venus_submit_order(const cw_venus_context *c, uint64_t pen
 static inline bool cw_venus_submit(cw_venus_context *c, uint64_t ring,
                                    uint64_t request, uint64_t payload,
                                    bool mappedDevice) {
-    if (!c->active || c->terminal || !c->attached || c->submits == UINT64_MAX ||
+    if (!c->active || c->frameSlot || c->terminal || !c->attached || c->submits == UINT64_MAX ||
         ring > 1 || payload > UINT32_MAX || request != payload + 32 ||
         (!payload && !ring) || (c->submits < 2 && (ring || request != (c->submits ? 56 : 172))) ||
         (c->finalSync && (ring || (request != 56 && request != 48))))
@@ -72,6 +82,9 @@ static inline enum cw_venus_role cw_venus_closed_role(const cw_venus_context *c)
     if (!c->active || c->created != c->attached || c->attached != c->detached ||
         c->pendingDevice || c->fences < c->setupFences || c->submits < c->fences)
         return CW_VENUS_INVALID;
+    if (c->frameSlot)
+        return c->created == 1 && !c->deviceBlobs && !c->submits &&
+               !c->terminal && !c->finalSync ? CW_VENUS_FRAME : CW_VENUS_INVALID;
     if (c->deviceBlobs)
         return c->fences > c->setupFences ? CW_VENUS_RENDER : CW_VENUS_INVALID;
     if (c->fences)

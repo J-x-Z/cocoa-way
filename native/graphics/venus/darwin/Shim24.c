@@ -9,6 +9,15 @@
 #include <unistd.h>
 #include <virglrenderer.h>
 #include <venus_hw.h>
+#if defined(CW_GAME_SLOT) && CW_GAME_SLOT == 1
+#include <fcntl.h>
+#include <libproc.h>
+#include <sys/stat.h>
+#define G2_GAME_SLOT 1
+enum { GAME_SLOT_BYTES = 9 << 20 };
+#else
+#define G2_GAME_SLOT 0
+#endif
 #ifdef G2_TIMELINE
 #include "Timeline.h"
 #else
@@ -57,6 +66,9 @@ struct G2Renderer {
     uint32_t gpu_context;
     uint64_t gpu_next, gpu_completed;
     bool poisoned, gpu_pending;
+#if G2_GAME_SLOT
+    enum { SLOT_FRESH, SLOT_BOUND, SLOT_SPENT } slot;
+#endif
     G2RendererCounts counts;
 };
 /* virglrenderer's public API is process-global. Never take over another owner. */
@@ -202,6 +214,9 @@ int g2_renderer_context_destroy(G2Renderer *r, uint32_t id)
     for (unsigned i = 0; i < (r->budget == game_budget ? GAME_RESOURCES : MAX_RESOURCES); ++i)
         if (r->resources[i].id && r->resources[i].context == id) return EBUSY;
     virgl_renderer_context_destroy(id);
+#if G2_GAME_SLOT
+    r->slot = SLOT_SPENT;
+#endif
     for (unsigned i = 0; i < MAX_CONTEXTS; ++i)
         if (r->contexts[i] == id) r->contexts[i] = 0;
     r->counts.contexts--;
@@ -266,8 +281,17 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
     if (!id || !bytes || bytes % (uint64_t)getpagesize()) return EINVAL;
     if (flags != VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) return ENOTSUP;
     if (lookup(r, id)) return EEXIST;
-    const uint64_t per_blob = r->budget == game_budget && blob ? 64 * budget :
-                              graphics_profile(r->budget) ? 8 * budget : budget;
+    uint64_t per_blob = r->budget == game_budget && blob ? 64 * budget :
+                        graphics_profile(r->budget) ? 8 * budget : budget;
+#if G2_GAME_SLOT
+    const bool slot = r->budget == game_budget && !blob && bytes == GAME_SLOT_BYTES;
+    if (slot) {
+        if (r->slot != SLOT_FRESH || r->counts.contexts != 1 || r->counts.resources ||
+            r->counts.bytes || r->counts.maps || r->counts.pins || r->counts.submissions ||
+            r->gpu_pending) return ENOSPC;
+        per_blob = GAME_SLOT_BYTES;
+    }
+#endif
     if (bytes > per_blob || r->counts.bytes > r->budget - bytes) return ENOSPC;
     /* Mesa replaces the command pool before dropping the previous mapping.
      * Reserve only that one full-size zero-id allocation, not extra images. */
@@ -284,6 +308,10 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
         };
         int ret = virgl_renderer_resource_create_blob(&args);
         if (ret) return ret;
+#if G2_GAME_SLOT
+        /* Only the first allocation, never a reused resource number. */
+        r->slot = slot ? SLOT_BOUND : SLOT_SPENT;
+#endif
         r->resources[i] = (struct resource){.id = id, .context = context, .size = bytes, .blob = blob};
         r->counts.resources++;
         r->counts.bytes += bytes;
@@ -321,6 +349,9 @@ int g2_renderer_blob_unmap(G2Renderer *r, uint32_t id)
     if (!res) return ENOENT;
     if (!res->mapped) return EINVAL;
     if (res->pins) return EBUSY;
+#if G2_GAME_SLOT
+    r->slot = SLOT_SPENT;
+#endif
     int ret = virgl_renderer_resource_unmap(id);
     if (!ret) { res->mapped = false; r->counts.maps--; }
     return ret;
@@ -343,11 +374,45 @@ int g2_renderer_blob_references(G2Renderer *r, uint32_t context, uint64_t blob)
         if (r->resources[i].id && r->resources[i].context == context && r->resources[i].blob == blob) return 1;
     return 0;
 }
+#if G2_GAME_SLOT
+static bool game_slot_fd(int fd)
+{
+    struct stat info;
+    if (fd <= STDERR_FILENO || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return false;
+    int flags = fcntl(fd, F_GETFD), mode = fcntl(fd, F_GETFL);
+    if (flags < 0 || !(flags & FD_CLOEXEC) || mode < 0 || (mode & O_ACCMODE) == O_WRONLY ||
+        fstat(fd, &info) || info.st_size != GAME_SLOT_BYTES) return false;
+    if (S_ISREG(info.st_mode)) return true;
+    /* Darwin POSIX shared memory can lack S_IFREG. Verify this fd, not a path. */
+    struct pshm_fdinfo shm;
+    return proc_pidfdinfo(getpid(), fd, PROC_PIDFDPSHMINFO, &shm, sizeof(shm)) == (int)sizeof(shm);
+}
+#endif
 int g2_renderer_blob_export_fd(G2Renderer *r, uint32_t id, uint32_t *type, int *fd)
 {
     if (!type || !fd) return EINVAL;
     *type = 0; *fd = -1;
-    if (!lookup(r, id)) return ENOENT;
+    struct resource *res = lookup(r, id);
+    if (!res) return ENOENT;
+#if G2_GAME_SLOT
+    if (r->budget == game_budget) {
+        if (r->slot != SLOT_BOUND || r->poisoned || r->gpu_pending ||
+            r->counts.contexts != 1 || !has_context(r, res->context) ||
+            r->counts.resources != 1 || r->counts.bytes != GAME_SLOT_BYTES ||
+            r->counts.maps != 1 || r->counts.pins || r->counts.submissions ||
+            res->blob || res->size != GAME_SLOT_BYTES || !res->mapped || res->pins) return EINVAL;
+        r->slot = SLOT_SPENT;
+        uint32_t kind = 0;
+        int copy = -1;
+        int ret = virgl_renderer_resource_export_blob(id, &kind, &copy);
+        if (ret || kind != 3 || !game_slot_fd(copy)) {
+            if (copy >= 0) close(copy);
+            return ret ? ret : EIO;
+        }
+        *type = kind; *fd = copy;
+        return 0;
+    }
+#endif
     return virgl_renderer_resource_export_blob(id, type, fd);
 }
 int g2_renderer_blob_pin(G2Renderer *r, uint32_t id, uint32_t context, uint64_t blob)

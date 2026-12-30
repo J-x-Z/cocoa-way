@@ -21,6 +21,9 @@ final class BlobAllocationCounts {
 }
 
 final class OwnedBlobBacking {
+#if CW_GAME_SLOT
+    static let gameSlotBytes = 9 << 20
+#endif
     let pointer: UnsafeMutableRawPointer
     let size: Int
     let metalBuffer: MTLBuffer?
@@ -46,7 +49,13 @@ final class OwnedBlobBacking {
     // must not munmap its storage or synthesize another Metal allocation.
     init(borrowing pointer: UnsafeMutableRawPointer, size: Int, counts: BlobAllocationCounts, maximumSize: Int = 1024 * 1024,
          release: @escaping () -> Bool) throws {
-        guard maximumSize == 1024 * 1024 || maximumSize == 8 * 1024 * 1024 || maximumSize == 64 * 1024 * 1024,
+        let standard = maximumSize == 1024 * 1024 || maximumSize == 8 * 1024 * 1024 || maximumSize == 64 * 1024 * 1024
+#if CW_GAME_SLOT
+        let allowed = standard || (maximumSize == Self.gameSlotBytes && size == Self.gameSlotBytes)
+#else
+        let allowed = standard
+#endif
+        guard allowed,
               size > 0, size <= maximumSize, size % Int(getpagesize()) == 0,
               UInt(bitPattern: pointer) % UInt(getpagesize()) == 0 else { throw GPUCode.invalidParameter }
         self.pointer = pointer; self.size = size; self.counts = counts

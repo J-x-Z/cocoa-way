@@ -45,11 +45,12 @@ private func check(_ code: Int32) throws {
 }
 
 /// No environment inheritance, arbitrary guest arguments, or VM owner pipe
-/// in the viewer. The optional local metrics socket has no VZ attachment.
+/// in the viewer. FD 8 is reserved for one local extension: a metrics
+/// socket or the private managed-game staging file, never both.
 func spawnDisplay(_ path: String, channels: [GuestChannel], arguments: [String],
-                  metrics: Int32? = nil) throws -> pid_t {
+                  auxiliary: Int32? = nil) throws -> pid_t {
     let pid = try spawnDisplay(path, descriptors: channels.map { $0.host.fileDescriptor },
-                               arguments: arguments, metrics: metrics)
+                               arguments: arguments, auxiliary: auxiliary)
     for channel in channels { try? channel.host.close() }
     return pid
 }
@@ -57,7 +58,7 @@ func spawnDisplay(_ path: String, channels: [GuestChannel], arguments: [String],
 // Borrow only the ordered data descriptors. Their owners keep the VZ
 // attachments/connections alive for the duration of the session.
 func spawnDisplay(_ path: String, descriptors: [Int32], arguments: [String],
-                  metrics: Int32? = nil) throws -> pid_t {
+                  auxiliary: Int32? = nil) throws -> pid_t {
     guard path.hasPrefix("/"), (3...5).contains(descriptors.count),
           Set(descriptors).count == descriptors.count else { throw POSIXError(.EINVAL) }
     var actions: posix_spawn_file_actions_t?
@@ -87,9 +88,9 @@ func spawnDisplay(_ path: String, descriptors: [Int32], arguments: [String],
     var sources = [Int32]()
     defer { for fd in sources { close(fd) } }
     var ports = descriptors.enumerated().map { (Int32($0.offset + 3), $0.element) }
-    if let metrics {
-        guard metrics >= 3, !descriptors.contains(metrics) else { throw POSIXError(.EINVAL) }
-        ports.append((8, metrics))
+    if let auxiliary {
+        guard auxiliary >= 3, !descriptors.contains(auxiliary) else { throw POSIXError(.EINVAL) }
+        ports.append((8, auxiliary))
     }
     for (target, descriptor) in ports {
         let source = fcntl(descriptor, F_DUPFD_CLOEXEC, 9)

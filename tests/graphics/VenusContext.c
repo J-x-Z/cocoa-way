@@ -72,6 +72,21 @@ int main(void) {
     assert(!cw_venus_reply_order(258, 515, 0, 2));
     assert(!cw_venus_reply_order(258, 519, 16384, 2));
     assert(!cw_venus_reply_order(521, 515, 16384, 2));
+    cw_venus_context shared = {.active = true};
+    assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, true, true));
+    assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, false, false));
+    assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES - 16384, false, true));
+    assert(cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, false, true));
+    shared.frameSlot = true;
+    shared.created = shared.attached = 1;
+    assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, false, true));
+    assert(!cw_venus_submit(&shared, 0, 172, 140, false));
+    assert(cw_venus_closed_role(&shared) == CW_VENUS_INVALID);
+    shared.detached = 1;
+    assert(cw_venus_closed_role(&shared) == CW_VENUS_FRAME);
+    shared.submits = 1;
+    assert(cw_venus_closed_role(&shared) == CW_VENUS_INVALID);
+
     cw_venus_context setup = {.active = true, .created = 2, .attached = 2};
     assert(!cw_venus_submit(&setup, 1, 32, 0, false));
     assert(cw_venus_submit(&setup, 0, 172, 140, false));

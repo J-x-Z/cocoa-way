@@ -998,6 +998,12 @@ fn main() -> io::Result<()> {
     if slot.is_some() {
         return Err(Error::other("incompatible private input ports"));
     }
+    // Never reinterpret a lab argument as a managed export. Only this
+    // paired build expects staging on fd 8 and a dedicated greeting.
+    #[cfg(feature = "game-slot")]
+    let snapshots = std::sync::Arc::new(app_slot::Snapshots::default());
+    #[cfg(feature = "game-slot")]
+    let slot = Some(app_slot::Host::Managed(snapshots.clone()));
     let outlet = metrics.then(metrics::Outlet::inherit).transpose()?;
     let mut ports = Ports::inherit(
         args[0] != "run-fds",
@@ -1090,6 +1096,11 @@ fn main() -> io::Result<()> {
     let result = el.run_app(&mut viewer);
     #[cfg(feature = "game-session")]
     drop(viewer.session.take());
+    #[cfg(feature = "game-slot")]
+    {
+        let (frames, bytes) = snapshots.totals();
+        println!(r#"{{"event":"g2_shared_frames","frames":{frames},"bytes":{bytes}}}"#);
+    }
     if let Some(report) = viewer.receipt.take() {
         report.emit();
     }

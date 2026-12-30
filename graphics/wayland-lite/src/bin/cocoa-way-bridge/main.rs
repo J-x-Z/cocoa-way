@@ -660,6 +660,18 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
     unprivileged()?;
     #[cfg(feature = "game-session")]
     game::offline()?;
+    // Allocate before the start offer. Only the matched in-VM launcher
+    // supplies this slot, never an application or a descriptor from argv.
+    #[cfg(all(feature = "game-slot", target_os = "linux"))]
+    {
+        if options.device != Device::ManagedGame || options.source != Source::Virtio {
+            return Err(invalid("expected a managed game"));
+        }
+        options.slot.set(Some(
+            app_slot::managed_guest().map_err(stage("create the shared game frame"))?,
+        ));
+        options.device = Device::ManagedSlot;
+    }
     let single_panel = matches!(options.keymap, Some(Keymap::Panel(_)));
     #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
     let single_panel = single_panel && options.offer.is_none();

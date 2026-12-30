@@ -18,6 +18,7 @@ app-slot = ["cocoa-way-core/app-slot"]
 late-latch = ["cocoa-way-core/frame-lease", "present"]
 display-credit = ["late-latch"]
 game-session = ["viewer", "late-latch", "display-credit", "cocoa-way-kernels/game-session"]
+game-slot = ["game-session", "app-slot"]
 viewer = [
     "present", "dep:objc2-app-kit", "dep:winit", "dep:raw-window-handle", "dep:libc",
     "dep:png", "objc2-foundation/NSData", "objc2-foundation/NSNotification",

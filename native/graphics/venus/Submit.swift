@@ -95,6 +95,16 @@ final class VenusWireOwner {
                 counts: BlobAllocationCounts) throws -> OwnedBlobBacking {
         guard contexts.contains(context), closing[context] == nil, resources[resource] == nil,
               let native else { throw GPUCode.invalidContext }
+#if CW_GAME_SLOT
+        let gameSlot = blob == 0 && size == UInt64(OwnedBlobBacking.gameSlotBytes)
+        if gameSlot {
+            // A native renderer can be reopened after retirement. That is not a new boot.
+            guard maximumBytes == VenusGraphicsProfile.game.budget, nativeOpens == 1, nativeCloses == 0,
+                  !stopping, closing.isEmpty, contexts.count == 1, resources.isEmpty, peakBytes == 0,
+                  failures == 0, submissions == 0, asyncToken == 0, asyncPins.isEmpty
+            else { throw GPUCode.invalidResource }
+        }
+#endif
         try require(g2_renderer_blob_create(native, context, resource, blob, size, 1), "stream-backed CREATE_BLOB")
         peakBytes = max(peakBytes, g2_renderer_counts(native).bytes)
         var pointer: UnsafeMutableRawPointer?, bytes: UInt64 = 0, cache: UInt32 = 0
@@ -108,7 +118,12 @@ final class VenusWireOwner {
         do {
             let graphics = VenusGraphicsProfile(rawValue: maximumBytes >> 20)?.budget == maximumBytes
             let gameAllocation = maximumBytes == VenusGraphicsProfile.game.budget && blob != 0
-            let maximumSize = (gameAllocation ? 64 : (graphics ? 8 : 1)) * 1024 * 1024
+            let limit = (gameAllocation ? 64 : (graphics ? 8 : 1)) * 1024 * 1024
+#if CW_GAME_SLOT
+            let maximumSize = gameSlot ? OwnedBlobBacking.gameSlotBytes : limit
+#else
+            let maximumSize = limit
+#endif
             return try OwnedBlobBacking(borrowing: pointer, size: Int(size), counts: counts, maximumSize: maximumSize) { [self] in
                 guard let native = self.native, g2_renderer_blob_unmap(native, resource) == 0,
                       g2_renderer_blob_destroy(native, resource) == 0 else { failures += 1; return false }
@@ -120,6 +135,24 @@ final class VenusWireOwner {
             resources.removeValue(forKey: resource); throw error
         }
     }
+#if CW_GAME_SLOT
+    fileprivate func exportGameSlot(context: UInt32, mapped: UInt32) throws -> (resource: UInt32, file: FileHandle) {
+        guard maximumBytes == VenusGraphicsProfile.game.budget, let native, !stopping,
+              nativeOpens == 1, nativeCloses == 0, failures == 0, submissions == 0,
+              asyncToken == 0, asyncPins.isEmpty, closing.isEmpty,
+              contexts.count == 1, contexts.contains(context),
+              resources.count == 1, let (id, entry) = resources.first,
+              entry.context == context, entry.blob == 0, id == mapped,
+              peakBytes == UInt64(OwnedBlobBacking.gameSlotBytes)
+        else { throw GPUCode.invalidResource }
+        var type: UInt32 = 0, fd: Int32 = -1
+        try require(g2_renderer_blob_export_fd(native, id, &type, &fd), "game slot export")
+        guard fd >= 0 else { throw GPUCode.invalidResource }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard type == 3 else { try? file.close(); throw GPUCode.invalidResource }
+        return (id, file)
+    }
+#endif
     func attach(context: UInt32, resource: UInt32, attach: Bool) throws {
         guard contexts.contains(context), let native else { throw GPUCode.invalidContext }
         try require(g2_renderer_attach(native, context, resource, attach ? 1 : 0), "real context resource attachment")
@@ -221,6 +254,19 @@ final class VenusGuestBoundary {
     var trace: (String, [String: Any]) -> Void = { _, _ in }
     var gpuPending: Bool { flight != nil }
     var acceptingWork: Bool { !stopped }
+#if CW_GAME_SLOT
+    private var mappedBootBlob: UInt32?
+    func exportGameSlot() throws -> (resource: UInt32, file: FileHandle) {
+        guard lifecycle == .active, !stopped, !resetting, !terminalStop, !gpuPending,
+              generation == 0, blobs.generation == 0, !blobs.stopped,
+              contexts.count == 1, let (context, bound) = contexts.first, bound.live,
+              let mappedBootBlob, blobs.owns(mappedBootBlob), blobs.pendingCount == 0,
+              blobs.resourceCount == 1, blobs.allocatedBytes == UInt64(OwnedBlobBacking.gameSlotBytes),
+              core.allocatedBytes == blobs.allocatedBytes
+        else { throw GPUCode.invalidResource }
+        return try owner.exportGameSlot(context: context, mapped: mappedBootBlob)
+    }
+#endif
     init(addressSpace: BlobAddressSpace, maximumBytes: UInt64 = 1024 * 1024, asynchronousGPU: Bool = false) throws {
         self.maximumBytes = maximumBytes
         self.asynchronousGPU = asynchronousGPU
@@ -293,6 +339,14 @@ final class VenusGuestBoundary {
                 normalized[20] = 0
                 core.process(normalized, queue: queue, outputCapacity: capacity, readMemory: readMemory) { result in
                     guard epoch == self.generation, !self.stopped, let result else { completion(nil); return }
+#if CW_GAME_SLOT
+                    // A quarantined alias can survive a failed UNMAP. Only a settled MAP is evidence.
+                    if command == 0x208, result.code == .mapInfo, request.count == 40 {
+                        self.mappedBootBlob = GPUWire.u32(request, 24)
+                    } else if command == 0x209 || command == 0x102 {
+                        self.mappedBootBlob = nil
+                    }
+#endif
                     var data = result.response
                     if data.count >= 24 { data.replaceSubrange(4..<8, with: request[4..<8]); data[20] = request[20] }
                     completion(GPUCompletion(code: result.code, response: data, command: result.command, fenced: result.fenced))

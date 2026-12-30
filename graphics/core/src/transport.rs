@@ -55,6 +55,9 @@ pub enum Device {
     PanelClipboard,
     PanelMotion,
     ManagedGame,
+    /// Same private session controls, with a locally bound staging slot.
+    #[cfg(feature = "app-slot")]
+    ManagedSlot,
     PanelWindow {
         paired: bool,
     },
@@ -78,6 +81,8 @@ impl Device {
             Self::PanelClipboard => DEVICE_PANEL_CLIPBOARD,
             Self::PanelMotion => DEVICE_MOTION,
             Self::ManagedGame => MANAGED_GAME,
+            #[cfg(feature = "app-slot")]
+            Self::ManagedSlot => b"CWT1_GSHM1\n",
             Self::PanelWindow { paired: false } => b"CWT1_WINS1\n",
             Self::PanelWindow { paired: true } => b"CWT1_WMOT1\n",
             #[cfg(feature = "app-slot")]
@@ -100,6 +105,8 @@ impl Device {
             Self::PanelClipboard,
             Self::PanelMotion,
             Self::ManagedGame,
+            #[cfg(feature = "app-slot")]
+            Self::ManagedSlot,
             Self::PanelWindow { paired: false },
             Self::PanelWindow { paired: true },
             #[cfg(feature = "app-slot")]
@@ -110,6 +117,15 @@ impl Device {
         .into_iter()
         .find(|mode| mode.greeting() == bytes)
         .ok_or(Error::Unsupported)
+    }
+
+    pub fn managed_game(self) -> bool {
+        match self {
+            Self::ManagedGame => true,
+            #[cfg(feature = "app-slot")]
+            Self::ManagedSlot => true,
+            _ => false,
+        }
     }
 
     pub fn text(self) -> bool {
@@ -144,7 +160,7 @@ impl Device {
             #[cfg(feature = "app-slot")]
             Self::PanelSlot => Self::Panel.required(),
             #[cfg(feature = "app-slot")]
-            Self::GameSlot => Self::PanelWindow { paired: true }.required(),
+            Self::GameSlot | Self::ManagedSlot => Self::PanelWindow { paired: true }.required(),
         }
     }
 }
@@ -276,11 +292,11 @@ impl Hello {
             return Err(Error::Unsupported);
         }
         Ok(Link {
-            managed_game: device == Device::ManagedGame,
+            managed_game: device.managed_game(),
             window_state: match device {
                 Device::PanelWindow { .. } | Device::ManagedGame => true,
                 #[cfg(feature = "app-slot")]
-                Device::GameSlot => true,
+                Device::GameSlot | Device::ManagedSlot => true,
                 _ => false,
             },
             session: self.session,

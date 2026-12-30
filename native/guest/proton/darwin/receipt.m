@@ -397,12 +397,19 @@ static BOOL counters(NSDictionary *p) {
         (boolean(trunc, NO) || (boolean(trunc, YES) && n == 65536 && n < unique));
 }
 
+#include "../../../graphics/core/venus_context.h"
+
+#ifndef CW_GAME_SLOT
+#define CW_GAME_SLOT 0
+#endif
+
 static BOOL replyValid(NSDictionary *e, uint64_t *submissions, uint64_t *fences, BOOL *staging) {
     uint64_t cmd = number(e[@"command"]), code = number(e[@"code"]);
     if (code < 0x1100 || code >= 0x1200 || cmd > UINT32_MAX) return NO;
     if (cmd == 0x10c) {
         uint64_t size = number(e[@"blob_size"]), ident = number(e[@"blob_id"]);
-        if (ident == UINT64_MAX || !size || size > (ident ? 64 : 8)*MIB) return NO;
+        BOOL frame = CW_GAME_SLOT && !ident && size == CW_VENUS_FRAME_BYTES;
+        if (ident == UINT64_MAX || !size || (!frame && size > (ident ? 64 : 8)*MIB)) return NO;
         if (ident && size == 32*MIB) *staging = YES;
     }
     if (cmd == 0x207) {
@@ -445,11 +452,10 @@ static BOOL actionClosed(NSDictionary *e, BOOL quiet, unsigned n) {
 
 // The renderer can outlive a context. CTX_CREATE/DESTROY delimit generations;
 // only a balanced zero-resource notification closes a renderer epoch.
-#include "venus_context.h"
 typedef cw_venus_context Context;
 typedef struct { uint64_t size; BOOL device; } Blob;
 typedef struct {
-    unsigned opens, closes, pending, begins, ends, active, probes, games, concurrent;
+    unsigned opens, closes, pending, begins, ends, active, probes, games, concurrent, frameContexts;
     unsigned waiting, attachDue, resources;
     Context context[32];
     Blob queue[32];
@@ -540,7 +546,12 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
             BOOL device=number(e[@"blob_id"])!=0;
             if (bytes!=56 || number(e[@"blob_flags"])!=1 || number(e[@"blob_mem"])!=2 ||
                 p->waiting>=sizeof p->queue/sizeof *p->queue || c->created!=c->attached || !n || n%16384) return NO;
-            if (c->created<2 && (device || n!=(c->created==0 ? 147456 : MIB))) return NO;
+            if (!device && n==CW_VENUS_FRAME_BYTES) {
+                if (!CW_GAME_SLOT || !cw_venus_frame_create(c,n,device,
+                    p->begins==1 && p->active==1 && !p->resources)) return NO;
+                c->frameSlot=true;
+            } else if (c->frameSlot || (c->created<2 &&
+                       (device || n!=(c->created==0 ? 147456 : MIB)))) return NO;
             if (n>192*MIB-p->bytesLive) return NO;
             p->bytesLive+=n;
             p->peakBytes=MAX(p->peakBytes,p->bytesLive);
@@ -569,6 +580,7 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
             if (bytes!=24 || !p->active) return NO;
             switch (cw_venus_closed_role(c)) {
                 case CW_VENUS_RENDER: ++p->games; break;
+                case CW_VENUS_FRAME: ++p->frameContexts; break;
                 case CW_VENUS_PROBE: ++p->probes; break;
                 default: return NO;
             }
@@ -635,7 +647,7 @@ static BOOL actionMap(Epoch *p,NSDictionary *e,BOOL opening,BOOL begin,
 }
 
 static BOOL actionClose(Epoch *p,NSDictionary *e,uint64_t submissions,uint64_t fences) {
-    if (p->active || p->begins!=p->ends || p->begins!=p->games+p->probes ||
+    if (p->active || p->begins!=p->ends || p->begins!=p->games+p->probes+p->frameContexts ||
         p->opens!=p->closes+1 || p->finalUnref || p->pending!=258 || p->resources!=1 ||
         p->mappedDevice || p->waiting || p->attachDue || !p->maps || p->mapReplies!=p->maps ||
         p->unmaps!=p->maps || !actionClosed(e,YES,p->opens)) return NO;
@@ -765,6 +777,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     NSArray *app = words(@"g2_app_accepted g2_app_presented g2_app_exit g2_app_released");
     NSSet *errors = [NSSet setWithArray:words(@"g2_guest_error g2_deadline g2_forced_stop g2_stop_callbacks_unsettled g2_present_window g2_venus_cleanup_debt g2_venus_map_rejected g2_venus_queue_failed g2_venus_actual_live_reset g2_venus_driver_rejected g2_host_rejected g2_start_error")];
     __block BOOL ok = YES, staging = NO, quiet = NO, drained = NO, shown = NO, lifecycle = YES;
+    __block BOOL frameBound = NO, frameReport = NO;
     __block int vm = 0, driver = 0, stopped = 0, totals = 0, closes = 0;
     __block NSUInteger pos = 0, index = 0, stopAt = 0, totalAt = 0;
     __block uint64_t spans = 0, folded = 0, replies = 0, submissions = 0, fences = 0, peak = 0;
@@ -808,6 +821,24 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
                   [name isEqual:@"g2_venus_map_callback"] || [name isEqual:@"g2_venus_unmap_callback"])) ok=NO;
             if (stopped || totals || (!begin && ![name hasSuffix:@"_callback"]) ||
                 !actionMap(&epoch,e,[name hasPrefix:@"g2_venus_map_"],begin,pending,seen,live)) ok=NO;
+        } else if ([name isEqual:@"g2_venus_slot_bound"]) {
+            uint64_t id64=number(e[@"resource"]);
+            if (!CW_GAME_SLOT || frameBound || pos!=1 || epoch.begins!=1 || epoch.active!=1 ||
+                epoch.resources!=1 || epoch.bytesLive!=CW_VENUS_FRAME_BYTES ||
+                epoch.maps!=1 || live.count!=1 || epoch.pending || pending[@"begin"] ||
+                e.count!=4 || !id64 || id64>UINT32_MAX || number(e[@"type"])!=3 ||
+                number(e[@"bytes"])!=CW_VENUS_FRAME_BYTES) ok=NO;
+            frameBound=YES;
+        } else if ([name isEqual:@"g2_shared_frames"]) {
+            uint64_t n=number(e[@"frames"]), b=number(e[@"bytes"]);
+            if (!frameBound || frameReport || pos!=1 || e.count!=3 ||
+                n>UINT64_MAX/CW_VENUS_FRAME_BYTES || b>n*(CW_VENUS_FRAME_BYTES-16) ||
+                b<n*16384) ok=NO;
+            else {
+                r[@"shared_frames"]=@(n);
+                r[@"shared_frame_bytes"]=@(b);
+            }
+            frameReport=YES;
         } else if ([name hasPrefix:@"g2_app_"]) {
             if (pos >= app.count || ![app[pos] isEqual:name] || stopped) ok = NO;
             ++pos;
@@ -850,7 +881,10 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     BOOL off = parsed && lifecycle && vm == 1 && stopped == 1;
     drained = ok && off && drained && closes == (int)epoch.closes && totals == 1 && totalAt == index &&
               stopAt + 1 == totalAt && !live.count && seen.count;
-    NSString *adapter=drained && loaded(host) ? physicalAdapter(host,epoch.begins) : nil;
+    drained = drained && epoch.frameContexts==CW_GAME_SLOT && frameBound==CW_GAME_SLOT &&
+              frameReport==CW_GAME_SLOT;
+    // A mapping-only context does not initialize the Vulkan adapter.
+    NSString *adapter=drained && loaded(host) ? physicalAdapter(host,epoch.begins-epoch.frameContexts) : nil;
     BOOL gpu=adapter && driver==1 && epoch.games && fences>epoch.setupFences && submissions>=fences &&
         epoch.peakDevice && epoch.peakDevice<=peak && !diagnostic;
     if (gpu) r[@"cw_app_gpu_model"]=adapter;
@@ -859,6 +893,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     r[@"contexts_destroyed"]=@(epoch.ends);
     r[@"probe_contexts"]=@(epoch.probes);
     r[@"game_contexts"]=@(epoch.games);
+    if (CW_GAME_SLOT) r[@"frame_contexts"]=@(epoch.frameContexts);
     r[@"peak_contexts"]=@(epoch.concurrent);
     r[@"mapped_device_peak_bytes"]=@(epoch.peakDevice);
     r[@"legacy_staging_32m"]=CW_BOOL(staging);

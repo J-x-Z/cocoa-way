@@ -12,6 +12,8 @@ pub(super) const NOTICE: usize = 24;
 pub enum Capacity {
     Small,
     Hd,
+    /// Private Proton frame, including client decorations at 1080p.
+    Managed,
 }
 
 impl Capacity {
@@ -19,6 +21,7 @@ impl Capacity {
         match self {
             Self::Small => 1 << 20,
             Self::Hd => 8 << 20,
+            Self::Managed => 9 << 20,
         }
     }
 
@@ -128,12 +131,15 @@ mod tests {
         assert!(writer.snapshot(2, &mut output, receipt).is_err());
         assert!(reader.publish(2, &output).is_err());
         assert!(writer.publish(0, &output).is_err());
-        for cap in [Capacity::Small, Capacity::Hd] {
+        for cap in [Capacity::Small, Capacity::Hd, Capacity::Managed] {
             assert!(!cap.eligible(16383));
             assert!(cap.eligible(cap.bytes() - OFFSET));
             assert!(!cap.eligible(cap.bytes() - OFFSET + 1));
         }
         assert!(Capacity::Hd.eligible(1920 * 1080 * 4));
+        let framed_1080p = 1928 * 1092 * 4;
+        assert!(!Capacity::Hd.eligible(framed_1080p));
+        assert!(Capacity::Managed.eligible(framed_1080p));
         assert!(!Capacity::Small.eligible(1920 * 1080 * 4));
     }
 }

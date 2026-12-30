@@ -1,5 +1,5 @@
-//! Opt-in app-slot lab only. The G2 launcher binds a single dedicated
-//! virtgpu staging allocation before either process sees the CWT1 stream.
+//! One dedicated virtgpu staging allocation, either inherited from the lab
+//! launcher or owned by the managed Linux bridge for the entire session.
 use cocoa_way_core::raster::slot::{Capacity, OFFSET, Slot};
 use std::{
     fs::File,
@@ -9,6 +9,10 @@ use std::{
     ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(all(feature = "game-slot", target_os = "linux"))]
+#[path = "game_blob.rs"]
+mod game_blob;
 
 struct Mapping {
     capacity: Capacity,
@@ -87,7 +91,7 @@ impl Mapping {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let len = owner.metadata()?.len();
-            let cap = [Capacity::Small, Capacity::Hd]
+            let cap = [Capacity::Small, Capacity::Hd, Capacity::Managed]
                 .into_iter()
                 .find(|s| len == s.bytes() as u64)
                 .ok_or(io::ErrorKind::InvalidData)?;
@@ -112,9 +116,13 @@ impl Mapping {
             }
             libc::PROT_READ | libc::PROT_WRITE
         };
+        Self::map(owner, offset, capacity, prot)
+    }
+
+    fn map(owner: File, offset: u64, capacity: Capacity, prot: i32) -> io::Result<Self> {
         let off = i64::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: the paired lab launcher owns this fixed-size allocation;
-        // mmap checks the platform-specific offset and page alignment.
+        // SAFETY: the owner keeps this fixed-size allocation alive. The
+        // kernel checks the device-specific offset and page alignment.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -128,7 +136,11 @@ impl Mapping {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let base = NonNull::new(p.cast()).ok_or(io::ErrorKind::InvalidData)?;
+        let Some(base) = NonNull::new(p.cast()) else {
+            // SAFETY: even an unusable null mapping must be released on success.
+            unsafe { libc::munmap(p, capacity.bytes()) };
+            return Err(io::ErrorKind::InvalidData.into());
+        };
         Ok(Self {
             capacity,
             base,
@@ -203,7 +215,7 @@ impl Mapping {
         if self.word(1).load(Ordering::Acquire) != serial.to_le() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if let Host::Game(stats) = request {
+        if let Some(stats) = request.stats() {
             stats.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             stats.frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -222,11 +234,27 @@ impl Drop for Mapping {
 
 #[cfg(target_os = "linux")]
 pub fn guest(resource: u32, offset: u64, capacity: Capacity) -> io::Result<Slot> {
-    use std::io::Read;
     if resource == 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut map = Mapping::inherit(3, offset, capacity)?;
+    guest_writer(Mapping::inherit(3, offset, capacity)?, resource)
+}
+
+#[cfg(all(feature = "game-slot", target_os = "linux"))]
+pub fn managed_guest() -> io::Result<Slot> {
+    let (owner, resource, offset) = game_blob::allocate()?;
+    let map = Mapping::map(
+        owner,
+        offset,
+        Capacity::Managed,
+        libc::PROT_READ | libc::PROT_WRITE,
+    )?;
+    guest_writer(map, resource)
+}
+
+#[cfg(target_os = "linux")]
+fn guest_writer(mut map: Mapping, resource: u32) -> io::Result<Slot> {
+    use std::io::Read;
     let mut nonce = [0; 4];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let id =
@@ -236,7 +264,7 @@ pub fn guest(resource: u32, offset: u64, capacity: Capacity) -> io::Result<Slot>
         map.word(1).store(0, Ordering::Relaxed);
         map.word(0).store(id.get().to_le(), Ordering::Release);
     })?;
-    Ok(Slot::writer(id, capacity, move |serial, bytes| {
+    Ok(Slot::writer(id, map.capacity, move |serial, bytes| {
         map.publish(serial, bytes)
     }))
 }
@@ -263,12 +291,37 @@ impl Snapshots {
 pub enum Host {
     Cube,
     Game(std::sync::Arc<Snapshots>),
+    #[cfg(feature = "game-slot")]
+    Managed(std::sync::Arc<Snapshots>),
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    fn stats(&self) -> Option<&Snapshots> {
+        match self {
+            Self::Cube => None,
+            Self::Game(stats) => Some(stats),
+            #[cfg(feature = "game-slot")]
+            Self::Managed(stats) => Some(stats),
+        }
+    }
+
+    fn binding(&self) -> (i32, &'static [Capacity]) {
+        match self {
+            Self::Cube => (7, &[Capacity::Small, Capacity::Hd]),
+            Self::Game(_) => (7, &[Capacity::Small]),
+            // The private viewer owns a gamepad stream on fd 7.
+            #[cfg(feature = "game-slot")]
+            Self::Managed(_) => (8, &[Capacity::Managed]),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub fn host(request: Host) -> io::Result<Slot> {
-    let map = Mapping::inherit(7, 0)?;
-    if matches!(request, Host::Game(_)) && map.capacity != Capacity::Small {
+    let (fd, allowed) = request.binding();
+    let map = Mapping::inherit(fd, 0)?;
+    if !allowed.contains(&map.capacity) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let id = NonZeroU64::new(u64::from_le(map.word(0).load(Ordering::Acquire)))

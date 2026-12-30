@@ -100,7 +100,7 @@ struct SurfaceViewer {
             if socket != nil { arguments.append("--metrics") }
             if options.onDemand { arguments.append("--on-demand") }
             return try spawnDisplay(viewer.url.path, channels: channels, arguments: arguments,
-                                    metrics: socket?.fileDescriptor)
+                                    auxiliary: socket?.fileDescriptor)
         }, event: { event in
             if case .exited(let status) = event { meter.finish(success: status == 0) }
             switch event {

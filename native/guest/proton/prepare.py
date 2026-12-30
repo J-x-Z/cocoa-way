@@ -92,8 +92,9 @@ def entry(pin, mode=0o444):
 
 
 class Components:
-    def __init__(self, root):
+    def __init__(self, root, *, shared_frames=False):
         self.root = root
+        self.shared_frames = shared_frames
         self.pins = json.loads((HERE / "components.json").read_bytes())
         self.verified = {}
         self.engines = {}
@@ -271,7 +272,7 @@ class Components:
         require(len(spec) <= 65536, "oversized manifest")
         kit = ready / "kit"
         write(kit / "manifest.json", spec)
-        exe = build_controller(kit, spec, len(assets), sums.count("\n"), dx12, wow)
+        exe = build_controller(kit, spec, len(assets), sums.count("\n"), dx12, wow, self.shared_frames)
         return f"{api} {len(exe)} {sha(exe)} {len(spec)} {sha(spec)}"
 
     def generation(self, library, wow, topology):
@@ -286,12 +287,13 @@ class Components:
               ("\n".join(["CWAPP1 " + ident, *pins]) + "\n").encode("ascii"))
 
 
-def build_controller(kit, spec, sources, count, dx12, wow):
+def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False):
     exe = kit / "cw-fte"
     flags = ["-target", "arm64-apple-macos14", "-O2", "-fno-modules", "-Wall", "-Wextra",
              "-Werror", "-Wno-deprecated-declarations", "-fobjc-arc", "-fblocks",
              f'-DCW_SEAL="{sha(spec)}"', f"-DCW_LENGTH={len(spec)}", f"-DCW_SOURCE_COUNT={sources}",
              f"-DCW_DX12={int(dx12)}", f"-DCW_I386={int(wow)}", f"-DREADY_COUNT={count}",
+             f"-DCW_GAME_SLOT={int(shared_frames)}",
              '-DREADY_ROUTE="umu11"', '-DREADY_PROFILE="interactive"', "-DREADY_QA=0", "-DREADY_UMU=1"]
     subprocess.run(["/usr/bin/xcrun", "clang", *flags, "main.m", "receipt.m", "files.m", "supervise.m",
                     "-framework", "Foundation", "-lz", "-o", exe], cwd=HERE / "darwin",
@@ -358,11 +360,13 @@ def main():
     parser.add_argument("--aether-sdk", type=Path,
                         help="AetherLang 0.4.1 directory for LLVM kernels (otherwise portable C)")
     parser.add_argument("--engine-cache", type=Path, help="external Cargo/Swift cache directory")
+    parser.add_argument("--shared-frames", action="store_true",
+                        help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
     args = parser.parse_args()
     require((args.arch_kit is None) == (args.arch_sha256 is None), "supply both Arch kit and receipt digest")
     headers = args.renderer_kit or args.virgl_headers
     require(not args.preview_app or headers, "paired preview requires renderer inputs")
-    require(headers or not (args.aether_sdk or args.engine_cache or args.guest_rustc),
+    require(headers or not (args.shared_frames or args.aether_sdk or args.engine_cache or args.guest_rustc),
             "engine options require --renderer-kit or --virgl-headers")
     require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid()
             and os.getuid() == os.geteuid(), "use an unprivileged Apple Silicon Mac")
@@ -384,7 +388,7 @@ def main():
         bundle = runpy.run_path(str(HERE.parents[2] / "scripts/supplychain-bundle.py"))
         bundle["load_surface_kit"](args.surface_kit, args.surface_kit_sha256)
         surface = ["--surface-kit", args.surface_kit, "--surface-kit-sha256", args.surface_kit_sha256]
-    components = Components(args.components)
+    components = Components(args.components, shared_frames=args.shared_frames)
     if args.arch_kit:
         components.use_arch(args.arch_kit, args.arch_sha256)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
@@ -402,7 +406,8 @@ def main():
             require(private_root(cache) == dst.parent.stat().st_dev and not cache.is_relative_to(dst),
                     "engine cache must be on the destination volume, outside the library")
             tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
-            pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc)
+            pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc,
+                                shared_frames=args.shared_frames)
             for name, pin in pins.items():
                 components.engines[name] = Path(work) / name
                 group = components.pins["session" if name == "cw-pad" else "assets"]

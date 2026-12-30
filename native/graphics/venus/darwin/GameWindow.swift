@@ -46,7 +46,7 @@ final class GameWindow {
               Array(SHA256.hash(data: bytes)) == AppWindowPin.viewer else { throw HostFault.path }
     }
 
-    func watch(vm: VZVirtualMachine) throws {
+    func watch(vm: VZVirtualMachine, provider: VenusVZProvider) throws {
         guard reader == nil, let token = cw_pcm_start(playback.host.fileDescriptor)
             else { throw HostFault.path }
         reader = token
@@ -61,9 +61,19 @@ final class GameWindow {
             guard let self, self.accepted else { throw HostFault.path }
             try self.verify()
             guard ports.count == 4 else { throw HostFault.path }
+            #if CW_GAME_SLOT
+            // Only the paired game viewer receives the one boot-local export.
+            // The parent's duplicate can close as soon as posix_spawn returns.
+            let staging = try provider.exportGameSlot()
+            defer { try? staging.close() }
+            let auxiliary = staging.fileDescriptor
+            #else
+            let auxiliary: Int32? = nil
+            #endif
             let pid = try spawnDisplay(self.path.path, channels: ports + [self.gamepad],
                                        arguments: ["run-virtio", "--pointer", "--on-demand",
-                                                   "--presentation-receipt", "--gamepad", "--close-on-term"])
+                                                   "--presentation-receipt", "--gamepad", "--close-on-term"],
+                                       auxiliary: auxiliary)
             self.activity.launched()
             return pid
         }, event: { [weak self] event in

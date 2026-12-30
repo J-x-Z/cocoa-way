@@ -39,7 +39,7 @@ def signed(path, entitlements=None):
     path.chmod(0o500)
 
 
-def build_bridge(work, cache, env, rustc):
+def build_bridge(work, cache, env, rustc, features):
     target = "aarch64-unknown-linux-musl"
     manifest = NATIVE.parent / "graphics/wayland-lite/Cargo.toml"
     executable = work / "cocoa-way-bridge"
@@ -51,7 +51,7 @@ def build_bridge(work, cache, env, rustc):
             raise ValueError("expected absolute guest Rust compiler path")
         linux["RUSTC"] = str(rustc)
     subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", manifest,
-                    "--bin", executable.name, "--features", "game-session",
+                    "--bin", executable.name, "--features", features,
                     "--target-dir", cache, "--target", target, "-j", "3"],
                    cwd=work, env=linux, timeout=1800, check=True)
     shutil.copyfile(cache / target / "release" / executable.name, executable)
@@ -93,7 +93,7 @@ def build_pad(work, env, compiler, rustc):
     return pad
 
 
-def build(work, cache, headers, compiler, components, rustc):
+def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False):
     """Never run the built host or viewer. The launcher binds both final hashes."""
     for name, expected in HEADERS.items():
         source = headers / name
@@ -123,7 +123,9 @@ def build(work, cache, headers, compiler, components, rustc):
     provider = pins["runtime/provider/libvulkan.dylib"][1]
     cc = ["/usr/bin/xcrun", "clang", "-target", TRIPLE, "-Wall", "-Wextra", "-Werror",
           "-std=c17", "-D_DARWIN_C_SOURCE", "-I", work]
+    features = "game-slot" if shared_frames else "game-session"
     run(*cc, "-pedantic", "-O1", "-Dg2_renderer_open=g2_vee_renderer_open",
+        *(["-DCW_GAME_SLOT=1"] if shared_frames else []),
         "-c", HOST / "Shim24.c", "-o", "shim.o")
     for name in ("parent", "VeeMoltenVK"):
         run(*cc, "-O2", "-Wno-deprecated-declarations", f'-DG2_VEE_MVK_SHA256="{provider}"',
@@ -155,7 +157,7 @@ def build(work, cache, headers, compiler, components, rustc):
     viewer = work / "cocoa-way-viewer"
     manifest = NATIVE.parent / "graphics/surface-metal/Cargo.toml"
     run("cargo", "build", "--manifest-path", manifest, "--bin", viewer.name,
-        "--release", "--locked", "--features", "game-session", "--target-dir", cache,
+        "--release", "--locked", "--features", features, "--target-dir", cache,
         "--target", "aarch64-apple-darwin", "-j", "3", timeout=1800)
     # Cargo's executable may be hardlinked to a cache entry. Never sign it in place.
     shutil.copyfile(cache / "aarch64-apple-darwin/release" / viewer.name, viewer)
@@ -175,12 +177,13 @@ def build(work, cache, headers, compiler, components, rustc):
         "-O", "-warnings-as-errors", "-swift-version", "5", "-target", TRIPLE,
         "-module-cache-path", cache / "swift", "-D", "CW_GAME_SESSION", "-D", "SURFACE_KIT",
         *(["-D", "CW_AETHER"] if compiler else []),
+        *(["-D", "CW_GAME_SLOT", "-Xcc", "-DCW_GAME_SLOT=1"] if shared_frames else []),
         "-import-objc-header", HOST / "Host.h", "-Xcc", "-I" + str(GRAPHICS),
         "-Xcc", "-I" + str(VENUS), "-framework", "AudioToolbox",
         *swift, *surface, pin, *objects, lib,
         "-Xlinker", "-rpath", "-Xlinker", "@executable_path", "-o", host)
     run("/usr/bin/xcrun", "strip", "-S", host)
     signed(host, NATIVE / "machines/entitlements.plist")
-    bridge = build_bridge(work, cache, env, rustc)
+    bridge = build_bridge(work, cache, env, rustc, features)
     pad = build_pad(work, env, compiler, rustc)
     return {p.name: [p.stat().st_size, digest(p)] for p in (host, viewer, bridge, pad)}

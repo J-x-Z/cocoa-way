@@ -126,7 +126,7 @@ fn read_device(control: &mut UnixStream) -> io::Result<Device> {
         ));
     }
     let device = Device::parse(&ready).map_err(|_| fail())?;
-    if (device == Device::ManagedGame) != cfg!(feature = "game-session") {
+    if device.managed_game() != cfg!(feature = "game-session") {
         return Err(fail());
     }
     Ok(device)
@@ -134,7 +134,11 @@ fn read_device(control: &mut UnixStream) -> io::Result<Device> {
 
 #[cfg(feature = "app-slot")]
 fn match_slot(request: Option<Device>, mode: Device) -> io::Result<()> {
-    let offered = matches!(mode, Device::PanelSlot | Device::GameSlot).then_some(mode);
+    let offered = matches!(
+        mode,
+        Device::PanelSlot | Device::GameSlot | Device::ManagedSlot
+    )
+    .then_some(mode);
     if request != offered {
         return Err(fail());
     }
@@ -157,6 +161,8 @@ impl Ports {
         let request = slot.as_ref().map(|s| match s {
             crate::app_slot::Host::Cube => Device::PanelSlot,
             crate::app_slot::Host::Game(_) => Device::GameSlot,
+            #[cfg(feature = "game-slot")]
+            crate::app_slot::Host::Managed(_) => Device::ManagedSlot,
         });
         #[cfg(feature = "app-slot")]
         let slot = slot.map(crate::app_slot::host).transpose()?;
@@ -904,6 +910,29 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[cfg(feature = "app-slot")]
+    #[test]
+    fn managed_staging_needs_a_matching_viewer_and_local_export() {
+        let slot = Device::ManagedSlot;
+        let (mut guest, mut viewer) = UnixStream::pair().unwrap();
+        guest.write_all(slot.greeting()).unwrap();
+        assert_eq!(
+            read_device(&mut viewer).ok(),
+            cfg!(feature = "game-session").then_some(slot)
+        );
+        for other in [Device::ManagedGame, Device::GameSlot, Device::PanelSlot] {
+            assert!(match_slot(Some(slot), other).is_err());
+            assert!(match_slot(Some(other), slot).is_err());
+        }
+        assert!(match_slot(None, slot).is_err());
+        assert!(match_slot(Some(slot), slot).is_ok());
+        let mut hello = offer(42, true);
+        hello.lanes |= slot.required();
+        let link = hello.agree_device(hello, slot).unwrap();
+        assert!(link.window_state() && link.managed_game() && link.output_mode());
+        assert!(link.relative_pair());
     }
 
     #[cfg(all(feature = "app-slot", not(feature = "game-session")))]

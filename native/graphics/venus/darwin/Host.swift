@@ -153,7 +153,7 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
                 g2emit("g2_vm_started", ["cpus": config.cpuCount, "ram_bytes": config.memorySize, "networks": 0])
                 do {
                     provider.activity = window.activity
-                    try window.watch(vm: vm)
+                    try window.watch(vm: vm, provider: provider)
                 } catch {
                     g2emit("g2_app_watch_failed", ["error": String(describing: error)])
                     exit(1)

@@ -76,6 +76,19 @@ final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfi
             if self.awaitingDriver, let device = self.device { self.acceptDriver(device) }
         }
     }
+#if CW_GAME_SLOT
+    func exportGameSlot() throws -> FileHandle {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard ready, !awaitingDriver, epoch == 0, failures == 0, device != nil,
+              streams.allSatisfy({ !$0.pending && !$0.draining }),
+              addressSpace.region?.regionID == 1, addressSpace.region?.size == addressSpace.aperture,
+              addressSpace.retainedCount == 1, addressSpace.pendingCount == 0
+        else { throw GPUCode.invalidResource }
+        let slot = try backend.exportGameSlot()
+        g2emit("g2_venus_slot_bound", ["resource": slot.resource, "bytes": OwnedBlobBacking.gameSlotBytes, "type": 3])
+        return slot.file
+    }
+#endif
     func append(to configuration: VZVirtualMachineConfiguration) {
         let gpu = VZCustomVirtioDeviceConfiguration()
         gpu.deviceID = 16; gpu.pciClassID = 3; gpu.pciSubclassID = 0x80; gpu.virtioQueueCount = 2

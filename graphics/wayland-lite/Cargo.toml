@@ -11,6 +11,7 @@ publish = false
 app-slot = ["cocoa-way-core/app-slot", "rustix/time"]
 panel-keymap = []
 game-session = ["app-slot", "panel-keymap"]
+game-slot = ["game-session"]
 metal-check = ["dep:cocoa-way-surface-metal"]
 preview = [
     "dep:cocoa-way-surface-metal", "cocoa-way-surface-metal/present",
