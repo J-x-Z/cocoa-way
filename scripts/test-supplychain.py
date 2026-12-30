@@ -310,19 +310,29 @@ class BundleTests(unittest.TestCase):
                 tar.side_effect = [bundle.BRIDGE.encode(), b"other bridge"]
                 with self.assertRaisesRegex(ValueError, "matching Linux bridge"):
                     bundle.load_surface_kit(root, pin())
-            (root / bundle.MEDIA).chmod(0o600)
-            with self.assertRaisesRegex(ValueError, "read-only"):
-                bundle.verify_surface_files(root, pins)
-            (root / bundle.MEDIA).chmod(0o400)
-            (root / bundle.VIEWER).write_bytes(b"re-signed")
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                bundle.verify_surface_files(root, pins)
-            (root / bundle.VIEWER).unlink()
+            macos = root / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            (macos.parent / "Resources").mkdir()
+            for name in bundle.SURFACE_FILES:
+                (root / name).rename(macos / name)
             with self.assertRaises(FileNotFoundError):
-                bundle.verify_surface_files(root, pins)
-            (root / bundle.VIEWER).symlink_to(root / bundle.VM_HELPER)
+                bundle.verify_surface_files(macos, pins)
+            media = macos.parent / "Resources" / bundle.MEDIA
+            (macos / bundle.MEDIA).rename(media)
+            bundle.verify_surface_files(macos, pins)
+            media.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                bundle.verify_surface_files(macos, pins)
+            media.chmod(0o400)
+            (macos / bundle.VIEWER).write_bytes(b"re-signed")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                bundle.verify_surface_files(macos, pins)
+            (macos / bundle.VIEWER).unlink()
+            with self.assertRaises(FileNotFoundError):
+                bundle.verify_surface_files(macos, pins)
+            (macos / bundle.VIEWER).symlink_to(macos / bundle.VM_HELPER)
             with self.assertRaisesRegex(ValueError, "regular kit file"):
-                bundle.verify_surface_files(root, pins)
+                bundle.verify_surface_files(macos, pins)
 
     def test_surface_worker_must_recognize_both_siblings(self):
         valid = dict(state="ready", arch="arm64", surface_viewer=True, bridge_media=True,

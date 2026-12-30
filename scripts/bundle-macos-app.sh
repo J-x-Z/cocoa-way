@@ -15,6 +15,8 @@ PRESERVED=()
 
 # supplychain-bundle.py stages and pins this set. Never edit their load
 # commands or re-sign nested code: the worker verifies the signed viewer bytes.
+media="${RESOURCES_DIR}/cocoa-way-tools.iso"
+[[ ! -e "${MACOS_DIR}/cocoa-way-tools.iso" && ! -L "${MACOS_DIR}/cocoa-way-tools.iso" ]] || exit 1
 if [[ ${2:-} == --preserve-surface-kit ]]; then
     for name in cocoa-way-vm cocoa-way-viewer; do
         binary="${MACOS_DIR}/${name}"
@@ -22,9 +24,8 @@ if [[ ${2:-} == --preserve-surface-kit ]]; then
         /usr/bin/codesign --verify --strict "$binary"
         PRESERVED+=("$binary")
     done
-    media="${MACOS_DIR}/cocoa-way-tools.iso"
     [[ -f "$media" && ! -L "$media" && -s "$media" ]] || exit 1
-elif [[ -e "${MACOS_DIR}/cocoa-way-viewer" || -e "${MACOS_DIR}/cocoa-way-tools.iso" ]]; then
+elif [[ -e "${MACOS_DIR}/cocoa-way-viewer" || -e "$media" || -L "$media" ]]; then
     echo "error: use supplychain-bundle.py with a verified surface kit" >&2
     exit 1
 fi

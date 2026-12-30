@@ -48,10 +48,17 @@ def kit_file(path, limit):
     return path
 
 
+def surface_member(directory, name, *, source=False):
+    # macOS treats everything in Contents/MacOS as code, including ISO data.
+    if not source and name == MEDIA:
+        return directory.parent / "Resources" / name
+    return directory / name
+
+
 def verify_surface_files(directory, pins, *, source=False):
     names = (*SURFACE_FILES, BRIDGE) if source else SURFACE_FILES
     for name in names:
-        path = kit_file(directory / name, 32 << 20)
+        path = kit_file(surface_member(directory, name, source=source), 32 << 20)
         with path.open("rb") as stream:
             require(hashlib.file_digest(stream, "sha256").hexdigest() == pins.get(name),
                     f"Surface kit SHA-256 mismatch: {name}")
@@ -171,6 +178,7 @@ def check_bundle(app, version, arch, surface=None):
         inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
     macos = app / "Contents/MacOS"
+    require(not ((macos / MEDIA).exists() or (macos / MEDIA).is_symlink()), "Tools media in code directory")
     binaries = [macos / name for name in EXECUTABLES]
     vm_helper = macos / VM_HELPER
     if surface is not None:
@@ -178,7 +186,8 @@ def check_bundle(app, version, arch, surface=None):
         verify_surface_files(macos, surface)
         binaries.append(macos / VIEWER)
     else:
-        require(not any((macos / name).exists() or (macos / name).is_symlink() for name in (VIEWER, MEDIA)),
+        require(not any(p.exists() or p.is_symlink() for p in
+                        (macos / VIEWER, surface_member(macos, MEDIA))),
                 "Unexpected surface kit files; specify the approved kit for --check")
     framework_dir = app / "Contents/Frameworks"
     require(framework_dir.is_dir() and not framework_dir.is_symlink(), "Missing/invalid Frameworks directory")
@@ -255,7 +264,7 @@ def create_bundle(app, version, kit=None, surface=None, release=None):
         run("bash", "scripts/build-vm-helper.sh", str(binaries / VM_HELPER))
     else:
         for member in SURFACE_FILES:
-            dest = binaries / member
+            dest = surface_member(binaries, member)
             shutil.copyfile(kit / member, dest)
             dest.chmod(0o444 if member == MEDIA else 0o755)
         verify_surface_files(binaries, surface)

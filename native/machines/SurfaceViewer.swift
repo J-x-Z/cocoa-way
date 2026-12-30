@@ -15,7 +15,13 @@ struct SurfaceViewer {
     // host kit directory or accept a disk supplied by machine.json.
     static func toolsDisk() throws -> BundleFile {
         guard let worker = Bundle.main.executableURL else { throw WorkerError("VM worker not found.") }
-        let path = worker.deletingLastPathComponent().appendingPathComponent("cocoa-way-tools.iso").path
+        // Standalone kits keep their ISO alongside the command. A signed
+        // application seals it as data in Resources, never as nested code.
+        let bin = worker.deletingLastPathComponent()
+        let contents = bin.deletingLastPathComponent()
+        let packaged = bin.lastPathComponent == "MacOS" && contents.lastPathComponent == "Contents"
+        let root = packaged ? contents.appendingPathComponent("Resources") : bin
+        let path = root.appendingPathComponent("cocoa-way-tools.iso").path
         let disk = try BundleFile(path)
         let data = try disk.read(limit: 32 << 20)
         guard Array(SHA256.hash(data: data)) == ViewerPin.media else {
