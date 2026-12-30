@@ -11,6 +11,11 @@ struct SurfaceViewer {
     private let viewer: BundleFile
     private let options: SurfaceOptions
     let allowsChoices: Bool
+    #if CW_PANEL_CLIPBOARD
+    static let manualClipboard = SurfaceOfferFrame.supportsChoices
+    #else
+    static let manualClipboard = false
+    #endif
 
     private static var appContents: URL? {
         guard let bin = Bundle.main.executableURL?.deletingLastPathComponent(),
@@ -64,7 +69,8 @@ struct SurfaceViewer {
         self.viewer = viewer
         self.options = options
         allowsChoices = SurfaceOfferFrame.supportsChoices && options.bridgeMedia && options.manualStart &&
-            options.onDemand && !options.playback && options.clipboard == .off && catalog == nil
+            options.onDemand && !options.playback && catalog == nil &&
+            (options.clipboard == .off || (Self.manualClipboard && options.clipboard == .textAndPNG))
         if options.playback { try GuestChannel.attachPlayback(to: config) }
         channels = try GuestChannel.attachDisplay(to: config, text: options.clipboard != .off, catalog: catalog)
     }

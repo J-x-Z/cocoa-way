@@ -489,6 +489,9 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     let choices = &lab["viewer_kit"]["panel_choices"];
     assert_eq!(choices["mcp_launch"], false);
     assert!(choices["require"].as_str().unwrap().contains("limits.viewer_choices"));
+    let clip = &lab["viewer_kit"]["panel_clipboard"];
+    assert_eq!(clip["default"], false);
+    assert_eq!(clip["guest"], "./cocoa-way-bridge app --clipboard /absolute/program");
     assert_eq!(lab["viewer_kit"]["panel_check"], "./cocoa-way-bridge check /absolute/program");
     let keyboard = &lab["viewer_kit"]["panel_keyboard"];
     assert_eq!(keyboard["default"], "us");

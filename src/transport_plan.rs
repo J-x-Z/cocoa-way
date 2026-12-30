@@ -266,6 +266,13 @@ fn viewer_kit() -> Value {
             "scope":"As a regular Linux user, offer 1 to 8 installed executables with distinct simple filenames and no arguments. Names are supplied by Linux. In Virtual Machines choose one app to allow once, or Skip Request. The selection expires when the request ends.",
             "mcp_launch":false
         },
+        "panel_clipboard":{
+            "require":"Only with limits.viewer_clipboard and bridge panel_clipboard. For this boot use Virtual Machines > More > Start + Manual Clipboard… and confirm for a trusted Linux VM.",
+            "guest":"./cocoa-way-bridge app --clipboard /absolute/program",
+            "choices":"./cocoa-way-bridge offer --clipboard /absolute/first /absolute/second",
+            "transfer":"With the app window focused, Cmd+Shift+V sends text to Linux. Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG. Paste separately in the destination. No automatic sync.",
+            "default":false, "mcp_transfer":false
+        },
         "panel_animation":"./cocoa-way-bridge app --paced /absolute/program",
         "panel_motion":"./cocoa-way-bridge app --paired-motion /absolute/program",
         "panel_window":"./cocoa-way-bridge app --window-state /absolute/program",

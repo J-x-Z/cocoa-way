@@ -33,7 +33,7 @@ use game::USAGE;
 #[cfg(not(feature = "game-session"))]
 const USAGE: &str = "cocoa-way-bridge --capabilities | (run-fds | run-virtio [--manual-start]) [--pointer | --cursor-images [--clipboard-text [--clipboard-png]] [--popups] [--subsurfaces]] [--row-diff | --row-reuse | --rect-diff | --regions | --fused] [--capture-stats] [--keymap FILE] [--output W H SCALE MILLIHZ [--viewport-scale N]] -- /absolute/program [args...]\n\
 Run unprivileged on Linux. One Wayland connection via WAYLAND_SOCKET.\n\
-Panel kit: cocoa-way-bridge app [--layout us|gb|de|fr] [--paced] [--paired-motion] [--window-state] /absolute/program [args...]. Requests approval on the Mac, defaults to US and has no host clipboard.\n\
+Panel kit: cocoa-way-bridge app [--layout us|gb|de|fr] [--paced] [--paired-motion] [--window-state] /absolute/program [args...]. Requests approval on the Mac; defaults to US with host clipboard off.\n\
 --window-state: Reflect Mac fullscreen and zoom into the app with a matching viewer.\n\
 --paired-motion: Offer separate unaccelerated motion on a matching viewer, only under a user-approved pointer lock.\n\
 --paced: Align frame callbacks to the negotiated refresh rate for continuous animation. Leave off for interactive apps.\n\
@@ -167,7 +167,57 @@ struct Options {
     viewport_scale: Option<u32>,
 }
 
-fn panel_options(program: PathBuf, layout: Layout) -> Options {
+const PANEL_CLIPBOARD_KIT: bool = cfg!(all(
+    feature = "panel-keymap",
+    not(feature = "app-slot"),
+    not(feature = "game-session")
+));
+
+fn panel_clipboard_capability() -> &'static str {
+    if !PANEL_CLIPBOARD_KIT {
+        ""
+    } else if cfg!(target_os = "linux") {
+        r#","panel_clipboard":true"#
+    } else {
+        r#","panel_clipboard":false"#
+    }
+}
+
+#[derive(Default)]
+struct PanelFlags {
+    layout: Option<Layout>,
+    clipboard: bool,
+}
+
+impl PanelFlags {
+    fn consume(
+        &mut self,
+        args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    ) -> io::Result<bool> {
+        match args.peek().and_then(|s| s.to_str()) {
+            Some("--layout") if self.layout.is_none() => {
+                args.next();
+                self.layout = Some(Layout::parse(
+                    &args.next().ok_or_else(|| invalid("missing panel layout"))?,
+                )?);
+            }
+            Some("--clipboard") if PANEL_CLIPBOARD_KIT && cfg!(any(target_os = "linux", test)) => {
+                if self.clipboard {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        ClipboardHint("duplicate --clipboard"),
+                    ));
+                }
+                args.next();
+                self.clipboard = true;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn panel_options(program: PathBuf, flags: PanelFlags) -> Options {
     Options {
         source: Source::Virtio,
         manual_start: true,
@@ -180,12 +230,16 @@ fn panel_options(program: PathBuf, layout: Layout) -> Options {
         private_display: false,
         pointer: true,
         subsurfaces: true,
-        device: Device::Panel,
+        device: if flags.clipboard {
+            Device::PanelClipboard
+        } else {
+            Device::Panel
+        },
         rows: Rows::Rect,
         stats: false,
         program,
         args: Vec::new(),
-        keymap: Some(Keymap::Panel(layout)),
+        keymap: Some(Keymap::Panel(flags.layout.unwrap_or(Layout::Us))),
         output: None,
         viewport_scale: None,
     }
@@ -228,24 +282,27 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
             let mut panel_clock = false;
             let mut paired = false;
             let mut window_state = false;
-            let mut layout = None;
+            let mut flags = PanelFlags::default();
             #[cfg(feature = "app-slot")]
             let mut private_display = false;
             loop {
+                if flags.consume(&mut args)? {
+                    continue;
+                }
                 match args.peek().and_then(|s| s.to_str()) {
                     #[cfg(feature = "app-slot")]
                     Some("--private-display") if !private_display => private_display = true,
                     Some("--paced") if !panel_clock => panel_clock = true,
                     Some("--paired-motion") if !paired => paired = true,
                     Some("--window-state") if !window_state => window_state = true,
-                    Some("--layout") if layout.is_none() => {
-                        args.next();
-                        layout = Some(Layout::parse(&args.next().ok_or_else(|| invalid(USAGE))?)?);
-                        continue;
-                    }
                     _ => break,
                 }
                 args.next();
+            }
+            if flags.clipboard && (paired || window_state) {
+                return Err(invalid(
+                    "--clipboard cannot be combined with --paired-motion or --window-state",
+                ));
             }
             let program = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
             if !program.is_absolute() {
@@ -257,7 +314,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
                     || !window_state
                     || !paired
                     || panel_clock
-                    || layout.is_some()
+                    || flags.layout.is_some()
                     || program != std::path::Path::new("/bin/bash")
                     || args
                         .peek()
@@ -267,6 +324,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
                     "private display is restricted to the offline Wine lab",
                 ));
             }
+            let panel = panel_options(program, flags);
             return Ok(Options {
                 panel_clock,
                 #[cfg(feature = "app-slot")]
@@ -274,13 +332,13 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
                 device: match (window_state, paired) {
                     (true, _) => Device::PanelWindow { paired },
                     (false, true) => Device::PanelMotion,
-                    _ => Device::Panel,
+                    _ => panel.device,
                 },
                 stats: cfg!(feature = "app-slot")
                     && panel_clock
                     && std::env::var_os("CW_SLOT_PROFILE").is_some_and(|s| s == "1"),
                 args: args.collect(),
-                ..panel_options(program, layout.unwrap_or(Layout::Us))
+                ..panel
             });
         }
         Some("run-fds") => Source::Fds,
@@ -553,6 +611,43 @@ fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+// Offers redact runtime errors, including local paths. Only pass fixed hints.
+#[derive(Debug)]
+struct ClipboardHint(&'static str);
+
+impl std::fmt::Display for ClipboardHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ClipboardHint {}
+
+fn port_error(device: Device, error: io::Error) -> io::Error {
+    if device == Device::PanelClipboard {
+        io::Error::new(
+            error.kind(),
+            ClipboardHint(
+                "--clipboard requires five VirtIO ports: choose Start + Manual Clipboard on the Mac for this boot and check Linux read/write access to org.cocoaway.surface.clipboard.v1",
+            ),
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+fn offer_error(error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<ClipboardHint>())
+    {
+        error
+    } else {
+        io::Error::new(error.kind(), "panel offer failed")
+    }
+}
+
 fn run(mut options: Options) -> io::Result<ExitCode> {
     unprivileged()?;
     #[cfg(feature = "game-session")]
@@ -583,7 +678,15 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
         #[cfg(target_os = "linux")]
         Source::Virtio => {
             let map = keymap()?;
-            let (ports, extra) = virtio::open(options.pointer, options.device.text())?;
+            let (ports, extra) =
+                virtio::open(options.pointer, options.device.text()).map_err(|e| {
+                    match e.kind() {
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied => {
+                            port_error(options.device, e)
+                        }
+                        _ => e,
+                    }
+                })?;
             (ports, extra, map)
         }
         #[cfg(not(target_os = "linux"))]
@@ -596,11 +699,16 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
             ("connect input port", Some(&input)),
             ("connect graphics port", Some(&graphics)),
             ("connect cursor port", extra[0].as_ref()),
-            ("connect clipboard port", extra[1].as_ref()),
         ] {
             if let Some(port) = port {
                 port.wait_connected(deadline).map_err(stage(label))?;
             }
+        }
+        if let Some(clipboard) = &extra[1] {
+            clipboard
+                .wait_connected(deadline)
+                .map_err(stage("connect clipboard port"))
+                .map_err(|e| port_error(options.device, e))?;
         }
     }
     let Some(link) = handshake(&mut control, &mut options, START_TIMEOUT)? else {
@@ -698,6 +806,14 @@ fn main() -> ExitCode {
                 println!(
                     "Panel kit: cocoa-way-bridge offer [--layout us|gb|de|fr] /absolute/program [...]. Offer 1-8 local applications without arguments for one selection."
                 );
+                if PANEL_CLIPBOARD_KIT && cfg!(target_os = "linux") {
+                    println!(
+                        "For this boot only, choose Start + Manual Clipboard on the Mac, then use:\n  \
+                         cocoa-way-bridge app --clipboard [--layout us|gb|de|fr] [--paced] /absolute/program [args...]\n  \
+                         cocoa-way-bridge offer --clipboard [--layout us|gb|de|fr] /absolute/program [...]\n\
+                         Focused window only: Cmd+Shift+C/V for text, add Option for PNG. Not compatible with --window-state or --paired-motion."
+                    );
+                }
                 return ExitCode::SUCCESS;
             }
             Some("--capabilities") => {
@@ -714,10 +830,11 @@ fn main() -> ExitCode {
                     .map(Layout::name)
                     .collect();
                 println!(
-                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_choices":{1},"panel_layouts":{2:?},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
+                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_choices":{1}{3},"panel_layouts":{2:?},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
                     cfg!(target_os = "linux"),
                     cfg!(all(target_os = "linux", feature = "panel-keymap")),
-                    layouts
+                    layouts,
+                    panel_clipboard_capability()
                 );
                 return ExitCode::SUCCESS;
             }
@@ -730,7 +847,7 @@ fn main() -> ExitCode {
         Some("offer") => unprivileged()
             .and_then(|()| parse(args.into_iter()))
             .and_then(run)
-            .map_err(|e| io::Error::new(e.kind(), "panel offer failed")),
+            .map_err(offer_error),
         #[cfg(all(feature = "app-slot", target_os = "linux"))]
         Some("slot-lab") if !cfg!(feature = "game-session") => run_slot(&args[1..]),
         _ => parse(args.into_iter()).and_then(run),

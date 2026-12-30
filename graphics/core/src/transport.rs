@@ -34,6 +34,7 @@ pub const DEVICE_MENU_TEXT: &[u8; 11] = b"CWT1_MTEXT\n";
 const DEVICE_PNG: &[u8; 11] = b"CWT1_TPNG1\n";
 const DEVICE_MENU_PNG: &[u8; 11] = b"CWT1_MPNG1\n";
 const DEVICE_PANEL: &[u8; 11] = b"CWT1_PANEL\n";
+const DEVICE_PANEL_CLIPBOARD: &[u8; 11] = b"CWT1_CLIP1\n";
 const DEVICE_MOTION: &[u8; 11] = b"CWT1_MPAIR\n";
 #[cfg(feature = "app-slot")]
 pub const CWT1_GAME_SLOT1: &[u8; 11] = b"CWT1_GSLT1\n";
@@ -50,6 +51,8 @@ pub enum Device {
     TextPng,
     MenusTextPng,
     Panel,
+    /// Panel with a separate, explicitly opted-in text/PNG clipboard lane.
+    PanelClipboard,
     PanelMotion,
     ManagedGame,
     PanelWindow {
@@ -72,6 +75,7 @@ impl Device {
             Self::TextPng => DEVICE_PNG,
             Self::MenusTextPng => DEVICE_MENU_PNG,
             Self::Panel => DEVICE_PANEL,
+            Self::PanelClipboard => DEVICE_PANEL_CLIPBOARD,
             Self::PanelMotion => DEVICE_MOTION,
             Self::ManagedGame => MANAGED_GAME,
             Self::PanelWindow { paired: false } => b"CWT1_WINS1\n",
@@ -93,6 +97,7 @@ impl Device {
             Self::TextPng,
             Self::MenusTextPng,
             Self::Panel,
+            Self::PanelClipboard,
             Self::PanelMotion,
             Self::ManagedGame,
             Self::PanelWindow { paired: false },
@@ -112,7 +117,10 @@ impl Device {
     }
 
     pub fn png(self) -> bool {
-        matches!(self, Self::TextPng | Self::MenusTextPng)
+        matches!(
+            self,
+            Self::TextPng | Self::MenusTextPng | Self::PanelClipboard
+        )
     }
 
     pub fn required(self) -> u16 {
@@ -128,6 +136,7 @@ impl Device {
             Self::TextPng => icons | text | CLIPBOARD_PNG,
             Self::MenusTextPng => icons | menus | text | CLIPBOARD_PNG,
             Self::Panel => icons | menus | OUTPUT_MODE,
+            Self::PanelClipboard => Self::Panel.required() | Self::TextPng.required(),
             Self::PanelMotion | Self::PanelWindow { paired: true } | Self::ManagedGame => {
                 Self::Panel.required() | RELATIVE_PAIR
             }

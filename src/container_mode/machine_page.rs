@@ -51,7 +51,7 @@ impl Action {
         match self {
             Self::DataIso(_) | Self::InstallerOnce(_)
             | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
-            | Self::Confirm(_, _, _, Start(_, Boot::Installer)) => Some(Secondary::Boot),
+            | Self::Confirm(_, _, _, Start(_, Boot::Installer | Boot::ViewerClipboard)) => Some(Secondary::Boot),
             Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
             Self::Confirm(_, _, _, Forget(_) | Trash(_) | Control(_, _, Op::Force)) =>
                 Some(Secondary::Maintenance),
@@ -1025,6 +1025,13 @@ impl Cards<'_> {
         let enabled = !view.working;
         let caps = view.limits.as_ref();
         let media = caps.is_some_and(|caps| caps.bridge_media);
+        let clipboard = row.viewer_clipboard();
+        if clipboard && matches!(phase, Offered | Accepted) {
+            self.label(body, app_text(
+                "Manual clipboard only for apps started with --clipboard. Cmd+Shift+V to Linux, Cmd+Shift+C to Mac. Add Option for PNG. Paste in the destination app.",
+                "仅对带 --clipboard 启动的应用有效。Cmd+Shift+V 传至 Linux，Cmd+Shift+C 传至 Mac，加按 Option 传 PNG。在目标应用中另行粘贴。",
+            ), TextStyle::Caption);
+        }
         if phase == Offered && let Some(names) = row.viewer_choices() {
             let hint = app_text(
                 "Choose only an app you offered in Linux. Linux supplies the names. The selected app can open windows and receive input while focused.",
@@ -1046,6 +1053,13 @@ impl Cards<'_> {
             return;
         }
         let (hint, choices): (&str, &[(&str, ViewerAction)]) = match phase {
+            Waiting if clipboard => (
+                app_text(
+                    "Open Console. Copy the bridge from the COCOA_WAY disk in Linux. Include --clipboard to allow manual transfers:\n./cocoa-way-bridge app --clipboard /usr/bin/foot",
+                    "打开控制台，在 Linux 中从 COCOA_WAY 只读盘复制桥接程序。要手动传递剪贴板，请加 --clipboard：\n./cocoa-way-bridge app --clipboard /usr/bin/foot",
+                ),
+                &[],
+            ),
             Waiting if media => (
                 "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
                 &[],
@@ -1068,7 +1082,8 @@ impl Cards<'_> {
                 "To choose on this Mac, offer installed programs from Linux (up to 8, no arguments):",
                 "也可以在 Linux 中列出已安装的程序，回到 Mac 选择一个（最多 8 个，不带参数）：",
             );
-            self.label(body, &format!("{tip}\n./cocoa-way-bridge offer /usr/bin/foot /usr/bin/firefox"), TextStyle::Caption);
+            let flag = if clipboard { " --clipboard" } else { "" };
+            self.label(body, &format!("{tip}\n./cocoa-way-bridge offer{flag} /usr/bin/foot /usr/bin/firefox"), TextStyle::Caption);
         }
         let buttons = choices.iter().filter_map(|&(caption, decision)| {
             row.viewer_request(decision).map(|req| (caption, Action::Send(req)))
@@ -1247,6 +1262,13 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                 items.push(("Start + Guest Tools", Action::Send(Request::Start(entry.clone(), Boot::GuestTools))));
                 if view.viewer_available() && entry.spec.arch == "arm64" {
                     items.push(("Start + App Windows", Action::Send(Request::Start(entry.clone(), Boot::Viewer))));
+                    if view.viewer_clipboard_available(row) {
+                        items.push(("Start + Manual Clipboard…", Action::Confirm(
+                            "Enable manual clipboard transfers for this boot?",
+                            format!("{name}\n\n{}", tr("Allow transfers for trusted Linux apps only. In a focused app window, Cmd+Shift+V sends Mac text to Linux. Cmd+Shift+C replaces the Mac clipboard with the Linux selection. Add Option for PNG. Nothing syncs automatically.")),
+                            "Start", Request::Start(entry.clone(), Boot::ViewerClipboard),
+                        )));
+                    }
                 }
             }
             if row.can_install && entry.spec.provider == Provider::MacOS {
@@ -2435,6 +2457,10 @@ mod setup_tests {
         let start = |boot| Action::Send(Request::Start(entry.clone(), boot)).secondary();
         assert!(start(Boot::Disk).is_none());
         assert!(start(Boot::Viewer).is_none());
+        assert!(matches!(
+            Action::Confirm("", String::new(), "", Request::Start(entry.clone(), Boot::ViewerClipboard)).secondary(),
+            Some(Secondary::Boot),
+        ));
         assert!(start(Boot::Installer).is_none());
         assert!(matches!(start(Boot::GuestTools), Some(Secondary::Boot)));
         assert!(matches!(

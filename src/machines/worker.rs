@@ -49,6 +49,8 @@ pub(crate) struct Limits {
     #[serde(default)]
     pub viewer_choices: bool,
     #[serde(default)]
+    pub viewer_clipboard: bool,
+    #[serde(default)]
     pub data_iso: bool,
     #[serde(default)]
     pub linux_offline: bool,
@@ -194,8 +196,17 @@ impl Limits {
             limits.surface_viewer = false;
             limits.bridge_media = false;
         }
-        limits.viewer_choices &= limits.surface_viewer && limits.bridge_media && limits.arch == "arm64";
+        limits.viewer_choices = limits.supports_viewer_choices();
+        limits.viewer_clipboard &= limits.viewer_choices;
         Ok(limits)
+    }
+
+    fn supports_viewer_choices(&self) -> bool {
+        self.viewer_choices && self.surface_viewer && self.bridge_media && self.arch == "arm64"
+    }
+
+    pub(super) fn supports_viewer_clipboard(&self) -> bool {
+        self.viewer_clipboard && self.supports_viewer_choices()
     }
 
     pub fn availability(&self, provider: Provider, translation: Translation) -> Option<&Availability> {
@@ -328,6 +339,9 @@ impl Helper {
     pub(super) fn run_command(&self, entry: &Entry, boot: Boot, limits: &Limits,
                               media: Option<&SelectedMedia>) -> io::Result<Command> {
         boot.check_provider(entry)?;
+        if boot == Boot::ViewerClipboard && !limits.supports_viewer_clipboard() {
+            return Err(invalid(viewer::NO_CLIPBOARD));
+        }
         if boot == Boot::DataIso && !limits.data_iso {
             return Err(invalid("This VM helper does not support data ISO attachment."));
         }
@@ -357,8 +371,12 @@ impl Helper {
             Boot::Installer => { cmd.arg("--installer"); }
             Boot::GuestTools => { cmd.arg("--guest-tools"); }
             Boot::WindowsDiagnostics => { cmd.arg("--windows-diagnostics"); }
-            Boot::Viewer => {
-                cmd.args(["--surface-viewer", "--on-demand"]);
+            Boot::Viewer | Boot::ViewerClipboard => {
+                cmd.arg("--surface-viewer");
+                if boot == Boot::ViewerClipboard {
+                    cmd.args(["--clipboard-text", "--clipboard-png"]);
+                }
+                cmd.arg("--on-demand");
                 if limits.bridge_media {
                     cmd.arg("--bridge-media");
                 }
@@ -454,7 +472,7 @@ pub(super) fn read_event(
         event.guest_catalog = GuestCatalog::decode(&line, guest_arch);
     } else if boot == Boot::WindowsDiagnostics && guest_arch == "arm64" {
         event.windows_graphics = read_windows_report(&line);
-    } else if boot == Boot::Viewer && guest_arch == "arm64"
+    } else if boot.is_viewer() && guest_arch == "arm64"
         && event.state == State::Running && !event.shutdown_requested
     {
         event.viewer = viewer::Report::decode(&line, &mut event.message);

@@ -1,6 +1,6 @@
 //! One guest-selected list for one panel connection. The control lane can
 //! select a position, never provide a program, arguments or an environment.
-use super::{Layout, Options, invalid, panel_options, panel_program};
+use super::{Options, PanelFlags, invalid, panel_options, panel_program};
 use std::{
     ffi::OsString,
     fs::{File, Metadata},
@@ -86,11 +86,8 @@ pub(super) struct Offer {
 
 pub(super) fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     let mut args = args.peekable();
-    let layout = if args.next_if(|arg| arg == "--layout").is_some() {
-        Layout::parse(&args.next().ok_or_else(|| invalid("missing panel layout"))?)?
-    } else {
-        Layout::Us
-    };
+    let mut flags = PanelFlags::default();
+    while flags.consume(&mut args)? {}
     let paths: Vec<_> = args.take(LIMIT + 1).map(PathBuf::from).collect();
     if !(1..=LIMIT).contains(&paths.len()) {
         return Err(invalid("expected 1 to 8 panel applications"));
@@ -108,7 +105,7 @@ pub(super) fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options>
         frame.extend_from_slice(name);
     }
     // An empty path cannot start a fallback if no selection has been made.
-    let mut options = panel_options(PathBuf::new(), layout);
+    let mut options = panel_options(PathBuf::new(), flags);
     let pending = paths
         .into_iter()
         .map(Candidate::open)

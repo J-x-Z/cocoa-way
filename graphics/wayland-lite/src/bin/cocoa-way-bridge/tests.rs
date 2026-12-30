@@ -355,6 +355,95 @@ fn app_is_a_guest_only_panel_preset() {
 }
 
 #[test]
+fn panel_clipboard_is_explicit_and_panel_only() {
+    let plain = args("app /app --clipboard").unwrap();
+    assert_eq!(plain.device, Device::Panel);
+    assert_eq!(plain.args, ["--clipboard"]);
+    for bad in [
+        "app --clipboard --clipboard /app",
+        "app --clipboard --window-state /app",
+        "app --paired-motion --clipboard /app",
+        "offer --clipboard --clipboard /bin/ls",
+        "offer --clipboard --window-state /bin/ls",
+        "run-virtio --clipboard -- /app",
+        "run-fds --clipboard -- /app",
+    ] {
+        assert!(args(bad).is_err(), "{bad}");
+    }
+    if !PANEL_CLIPBOARD_KIT {
+        assert!(panel_clipboard_capability().is_empty());
+        assert!(args("app --clipboard /app").is_err());
+        assert!(args("offer --clipboard /bin/ls").is_err());
+        return;
+    }
+    assert_eq!(
+        panel_clipboard_capability(),
+        format!(r#","panel_clipboard":{}"#, cfg!(target_os = "linux"))
+    );
+    let opts = args("app --layout de --clipboard --paced /app").unwrap();
+    assert_eq!(opts.device, Device::PanelClipboard);
+    assert_eq!(opts.keymap, Some(Keymap::Panel(Layout::De)));
+    assert!(opts.manual_start && opts.pointer && opts.subsurfaces && opts.panel_clock);
+    assert!(opts.source == Source::Virtio && opts.rows == Rows::Rect);
+}
+
+#[test]
+fn panel_clipboard_requires_the_complete_panel_and_png() {
+    use cocoa_way_core::transport::{CLIPBOARD_PNG, OUTPUT_MODE, POPUPS, TOPLEVELS};
+    let device = Device::parse(b"CWT1_CLIP1\n").unwrap();
+    assert_eq!(device, Device::PanelClipboard);
+    assert!(device.text() && device.png());
+    assert_eq!(
+        device.required(),
+        Device::Panel.required() | Device::TextPng.required()
+    );
+    let mask = LIVE | TOPLEVELS | device.required();
+    let hello = |lanes| {
+        let h = Hello {
+            session: 42,
+            lanes,
+            required: lanes,
+            max_chunk: 256 << 10,
+        };
+        Cursor::new(h.encode().unwrap().to_vec())
+    };
+    let link = negotiate(&mut hello(mask), true, device).unwrap();
+    assert!(link.supports(Lane::Clipboard) && link.clipboard_png());
+    assert!(link.toplevels() && link.window_actions() && link.popups());
+    assert!(link.output_mode() && link.cursor_images());
+    assert!(!link.relative_pair() && !link.window_state() && !link.managed_game());
+    for lanes in [
+        LIVE | TOPLEVELS | Device::Panel.required(),
+        mask & !CLIPBOARD_PNG,
+        mask & !OUTPUT_MODE,
+        mask & !POPUPS,
+    ] {
+        let mut wire = hello(lanes);
+        assert!(negotiate(&mut wire, true, device).is_err());
+        assert_eq!(wire.get_ref().len(), 24);
+    }
+    assert!(negotiate(&mut hello(mask), true, Device::Panel).is_err());
+}
+
+#[cfg(all(
+    feature = "panel-keymap",
+    not(feature = "app-slot"),
+    not(feature = "game-session")
+))]
+#[test]
+fn panel_clipboard_missing_port_hint_survives_offer_redaction() {
+    let missing = || io::Error::new(ErrorKind::NotFound, "private details");
+    let hint = offer_error(port_error(Device::PanelClipboard, missing()));
+    assert_eq!(hint.kind(), ErrorKind::NotFound);
+    assert!(hint.to_string().contains("Start + Manual Clipboard"));
+    assert!(!hint.to_string().contains("private details"));
+    assert_eq!(
+        offer_error(port_error(Device::Panel, missing())).to_string(),
+        "panel offer failed"
+    );
+}
+
+#[test]
 fn manual_start_is_a_single_virtio_flag_not_a_command() {
     assert!(!args("run-fds -- /app").unwrap().manual_start);
     assert!(!args("run-virtio -- /app").unwrap().manual_start);
@@ -569,11 +658,29 @@ fn panel_choices_are_not_a_generic_or_game_command() {
 #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
 #[test]
 fn panel_choices_bind_basenames_then_resume_the_plain_panel() {
-    let mut opts = args("offer --layout fr /bin/ls /bin/cat").unwrap();
+    check_panel_offer("offer --layout fr /bin/ls /bin/cat", Device::Panel);
+}
+
+#[cfg(all(
+    feature = "panel-keymap",
+    not(feature = "app-slot"),
+    not(feature = "game-session")
+))]
+#[test]
+fn panel_clipboard_choices_wait_for_selection_before_greeting() {
+    check_panel_offer(
+        "offer --clipboard --layout fr /bin/ls /bin/cat",
+        Device::PanelClipboard,
+    );
+}
+
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+fn check_panel_offer(command: &str, device: Device) {
+    let mut opts = args(command).unwrap();
     assert_eq!(opts.keymap, Some(Keymap::Panel(Layout::Fr)));
     assert!(opts.manual_start && opts.pointer && opts.subsurfaces && !opts.panel_clock);
     assert!(opts.source == Source::Virtio && opts.rows == Rows::Rect);
-    assert_eq!(opts.device, Device::Panel);
+    assert_eq!(opts.device, device);
     assert!(opts.program.as_os_str().is_empty() && opts.args.is_empty());
     let lanes = LIVE | opts.device.required() | cocoa_way_core::transport::TOPLEVELS;
     let hello = Hello {
@@ -607,9 +714,9 @@ fn panel_choices_bind_basenames_then_resume_the_plain_panel() {
     );
     host.set_nonblocking(false).unwrap();
     host.write_all(b"B").unwrap();
-    let mut ready = vec![0; Device::Panel.greeting().len()];
+    let mut ready = vec![0; device.greeting().len()];
     host.read_exact(&mut ready).unwrap();
-    assert_eq!(ready, Device::Panel.greeting());
+    assert_eq!(ready, device.greeting());
     host.write_all(&hello).unwrap();
     let mut reply = Vec::new();
     host.read_to_end(&mut reply).unwrap();
@@ -736,6 +843,12 @@ fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
         ("run-fds -- /app", &b""[..], false),
         ("run-virtio -- /app", b"CWT1_READY\n", false),
         ("run-virtio --cursor-images -- /app", b"CWT1_ICONS\n", false),
+        #[cfg(all(
+            feature = "panel-keymap",
+            not(feature = "app-slot"),
+            not(feature = "game-session")
+        ))]
+        ("app --clipboard /app", b"CWT1_CLIP1\n", true),
         (
             "run-virtio --manual-start --cursor-images -- /app",
             b"CWT1_ICONS\n",

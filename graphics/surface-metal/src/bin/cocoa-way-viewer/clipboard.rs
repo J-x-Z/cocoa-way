@@ -341,6 +341,13 @@ mod tests {
             assert!(!install_png(&b, b.changeCount(), b"not a PNG"));
             assert!(!install(&b, b.changeCount(), &"x".repeat(LIMIT + 1)));
             assert_eq!(read(&b, b.changeCount()).as_deref(), Some(HOST));
+
+            let text_generation = b.changeCount();
+            let image = png_clip::normalize(&png_clip::fixture(12345)).unwrap();
+            assert!(install_png(&b, text_generation, &image));
+            assert!(!install(&b, text_generation, GUEST));
+            let png = read_png(&b, b.changeCount()).unwrap();
+            assert!(png_clip::matches_fixture(&png, 12345));
         });
     }
 }

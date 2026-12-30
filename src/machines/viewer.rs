@@ -10,6 +10,8 @@ use serde::{Deserialize, Deserializer};
 use super::{Boot, Entry, Provider, Request, Row, State};
 use crate::config_file::invalid;
 
+pub(super) const NO_CLIPBOARD: &str = "This VM helper does not support manual clipboard.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ViewerPhase {
@@ -73,6 +75,11 @@ impl Row {
 
     pub(crate) fn viewer_phase(&self) -> Option<ViewerPhase> {
         Some(self.current_viewer()?.phase)
+    }
+
+    // Host opt-in for this boot only, not a guest acknowledgement or transfer.
+    pub(crate) fn viewer_clipboard(&self) -> bool {
+        self.active() && self.viewer_clipboard
     }
 
     pub(crate) fn viewer_choices(&self) -> Option<&[String]> {
@@ -223,6 +230,7 @@ impl Report {
 pub(super) struct Viewer {
     round: u64,
     floor: ViewerPhase,
+    pub(super) clipboard: bool,
     choices_at_boot: bool,
     choices_enabled: bool,
     // Retain the binding, not permission to click, across pause and command rejection.
@@ -233,9 +241,13 @@ pub(super) struct Viewer {
 
 impl Viewer {
     pub(super) fn initial(boot: Boot, choices_enabled: bool) -> Option<Self> {
-        (boot == Boot::Viewer).then_some(Self {
+        if boot == Boot::ViewerClipboard && !choices_enabled {
+            return None;
+        }
+        boot.is_viewer().then_some(Self {
             round: 0,
             floor: ViewerPhase::Waiting,
+            clipboard: boot == Boot::ViewerClipboard,
             choices_at_boot: choices_enabled,
             choices_enabled,
             offered: None,

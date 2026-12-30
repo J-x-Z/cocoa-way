@@ -21,12 +21,14 @@ TARGET = ROOT / "target"
 SWIFT = ROOT / "native/machines"
 
 
-def panel_app(guest, release):
+def panel_app(guest, release, choices):
     """Mirror Layout::bytes().is_empty() without executing a Linux ELF on macOS."""
     binary = guest.read_bytes()
     if not binary.startswith(b"\x7fELF\x02\x01") or binary[18:20] != b"\xb7\x00":
         raise ValueError("Expected an ARM64 Linux guest bridge.")
-    fields = (b"--capabilities", b'"panel_app":', b'"panel_check":', b'"panel_choices":')
+    fields = (b"--capabilities", b'"panel_app":', b'"panel_check":')
+    if choices:
+        fields += (b'"panel_choices":', b'"panel_clipboard":')
     if not all(field in binary for field in fields):
         raise ValueError("Expected a panel bridge with app, check and offer capabilities.")
     # Only the OUT_DIR referenced by *this* executable's Cargo dep-info counts.
@@ -139,10 +141,11 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
         shutil.copyfile(path, program)
         program.chmod(0o700)
 
-    app_info = panel_app(guest, bridge["PROBE"] / bridge["ARCH"] / "release")
     choices = not gtk_fixture and not app_slot
+    app_info = panel_app(guest, bridge["PROBE"] / bridge["ARCH"] / "release", choices)
     if choices:
-        app_info.update(offer="cocoa-way-bridge offer /absolute/first /absolute/second", max_choices=8)
+        app_info.update(offer="cocoa-way-bridge offer /absolute/first /absolute/second", max_choices=8,
+                        manual_clipboard=dict(option="--clipboard", default=False, formats=["utf8", "png"]))
 
     def run(*args):
         subprocess.run(args, cwd=ROOT, check=True, env=dict(os.environ, TMPDIR=str(folder)),
@@ -159,7 +162,7 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
                    "}\n")
     run("xcrun", "--sdk", "macosx", "swiftc", "-O", "-warnings-as-errors", "-D", "SURFACE_KIT",
         *(["-D", "SURFACE_GTK_QA"] if gtk_fixture else []),
-        *(["-D", "CW_PANEL_CHOICES"] if choices else []),
+        *(["-D", "CW_PANEL_CHOICES", "-D", "CW_PANEL_CLIPBOARD"] if choices else []),
         "-module-cache-path", cache, "-target", "arm64-apple-macosx14.0", "-no-stdlib-rpath",
         "-module-name", "CocoaWayVM", "-framework", "Virtualization", "-framework", "AppKit",
         "-framework", "Security", *sorted(SWIFT.glob("*.swift")),

@@ -48,6 +48,7 @@ enum ProtocolIO {
                 if (try? SurfaceViewer.toolsDisk()) != nil {
                     event["bridge_media"] = true
                     if SurfaceOfferFrame.supportsChoices { event["viewer_choices"] = true }
+                    if SurfaceViewer.manualClipboard { event["viewer_clipboard"] = true }
                 }
             }
             #endif
