@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Offline CWNC-only BridgeVM helper. Never installs or launches the resulting Contents."""
+"""Build the CWNC helper or assemble a source-built offline host. Never boot either."""
 import argparse
+import ctypes
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
+import platform
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +36,20 @@ FRAMEWORKS = "@executable_path/../Frameworks"
 SOURCE_CLIENT = "f53fd1a557f8bbdccce9e270caf2757050d670edef71798d89b2ca9bcd727e41"
 SIGNED_CLIENT = "d9a5a5f1d45699de37208937fe557914f973f4b39363784dfe928f2574a9c02c"
 SOURCE_TPM = "7a73a74e09199ea4604de8985700e05fd3fe1c8adf2ba47895b9a492935af90d"
+# Independent build identities, not a new session profile. The two Frameworks
+# directories have different consumers and must never be merged.
+SOURCE_VMM = {
+    "Resources/bridge-hvf": "00fdab8ed9eabb0009bd8c2c20729d1af1641517d26bc0219a814e79764a4f24",
+    "Frameworks/" + VIRGL: SIGNED_CLIENT,
+    "Frameworks/libtpms.0.dylib": SOURCE_TPM,
+}
+SOURCE_HOST = {
+    "MacOS/cocoa-way-neptune-server": "ba2b371db911eadf51041e163340acedd226a5a20784127f4a38522a3c5b1024",
+    "MacOS/cocoa-way-neptune-sponsor.bundle": "c5a66497d87d015200cf9567c708d43ed0b50034689e6e845cb25a8a678d54db",
+    "Frameworks/libcw12.dylib": "faaded70381f093d76a2bb96b27c8bf67030779778b3fd9e1e08c4889b9aac05",
+    "Frameworks/libdxmt-native.dylib": "088e417ab59cfafe60b1a91f2d243fcc7f6886eef0eec462b9d07809f6ef6f84",
+    "Frameworks/libMoltenVK.dylib": "e21bceade8d0638bb2bc041f3166fbd54da19fa0958d8bbaff584afd7958d542",
+}
 FLOOR = 300 << 30
 SCRATCH = 2 << 30
 
@@ -103,6 +121,145 @@ def check_link(run, otool, path, *, helper):
     roots = re.findall(r"^\s*path (.+) \(offset \d+\)$", run(otool, "-l", path), re.M)
     if (helper and FRAMEWORKS not in roots) or any(root not in (FRAMEWORKS, "@loader_path") for root in roots):
         raise ValueError("unexpected CWNC runtime search path: " + path.name)
+
+
+def cmake_inputs(paths, w, build, mvk):
+    # Read configuration as data only. Never execute cmake_install.cmake.
+    cache = paths.target_directory(build) / "CMakeCache.txt"
+    w.require(w.node(cache).st_size <= 1 << 20, "oversized CMake cache")
+    config = {}
+    for key, value in re.findall(r"^([A-Z0-9_]+):[A-Z_]+=(.*)$", cache.read_text(), re.M):
+        w.require(key not in config, "duplicate CMake setting: " + key)
+        config[key] = value
+    expected = dict(CMAKE_PROJECT_NAME="cocoa_way_graphics", CMAKE_CACHEFILE_DIR=str(build),
+                    CMAKE_HOME_DIRECTORY=str(ROOT / "native/graphics"), CW_GRAPHICS_APPLE="ON",
+                    CW_NEPTUNE_HOST="ON", CW_NEPTUNE_VIRGL="ON", CW_NEPTUNE_WINDOW="ON",
+                    CW_NPT_START_GATE="ON", CW_NEPTUNE_BORROW_RT="OFF",
+                    CW_NEPTUNE_MVK_DIR=str(mvk.parent))
+    for key, value in expected.items():
+        w.require(config.get(key) == value, "wrong Neptune CMake setting: " + key)
+    cw12, dxmt, virgl, src = (paths.target_directory(Path(config[k])) for k in
+                             ("CW_NEPTUNE_CW12_DIR", "CW_NEPTUNE_DXMT_DIR",
+                              "CW_VIRGL_BUILD_DIR", "CW_VIRGL_SOURCE_DIR"))
+    w.require(virgl.name == "build" and src == virgl.parent / "virgl"
+              and config["CW_VKD3D_LIBRARY_DIR"] == str(cw12), "mixed Neptune build roots")
+    w.pinned(paths.target_directory(virgl / "src") / VIRGL, VIRGL, expected=SOURCE_CLIENT)
+    return {"MacOS/cocoa-way-neptune-server": build / "cocoa-way-neptune-server",
+            "MacOS/cocoa-way-neptune-sponsor.bundle": build / "cocoa-way-neptune-sponsor.bundle",
+            "Frameworks/libcw12.dylib": cw12 / "libcw12.dylib",
+            "Frameworks/libdxmt-native.dylib": dxmt / "libdxmt-native.dylib",
+            "Frameworks/libMoltenVK.dylib": mvk}
+
+
+def check_offline_links(paths, w, work, host, contents):
+    tools, _ = paths.xcode()
+    developer = paths.installation("DEVELOPER_DIR")
+    otool = paths.installed(developer, tools.relative_to(developer) / "otool", executable=True)
+    env = dict(PATH="/usr/bin:/bin", HOME=str(work), TMPDIR=str(work), LC_ALL="C", XCRUN_NO_CACHE="1")
+    sandbox = paths.sandbox(work)
+
+    def run(*cmd):
+        return subprocess.check_output([*sandbox, *cmd], cwd=work, env=env, timeout=20, text=True)
+
+    for name in SOURCE_VMM:
+        run("/usr/bin/codesign", "--verify", "--strict", contents / name)
+    check_link(run, otool, contents / w.HELPER, helper=True)
+    check_link(run, otool, contents / "Frameworks" / VIRGL, helper=False)
+    crypto = w.crypto_library()
+    cellar = paths.brew() / "Cellar/openssl@4"
+    resolved = crypto.resolve(strict=True)
+    w.require(resolved.parent.parent.parent == cellar and resolved.parent.name == "lib"
+              and resolved.name == crypto.name and resolved.parent.parent.name.startswith("4."),
+              "expected Homebrew OpenSSL 4 libcrypto")
+    tpm = contents / w.TPMS
+    linked = run(otool, "-L", tpm).splitlines()[1:]
+    w.require([s.strip().split(" (", 1)[0] for s in linked] ==
+              ["@rpath/" + tpm.name, str(crypto), "/usr/lib/libSystem.B.dylib"]
+              and "current version 11.3.0)" in linked[0] and "compatibility version 4.0.0," in linked[1]
+              and "LC_RPATH" not in run(otool, "-l", tpm), "unexpected libtpms 0.10.3 dependencies")
+
+    for name in SOURCE_HOST:
+        path = host / name
+        commands = run(otool, "-l", path)
+        roots = re.findall(r"^\s*path (.+) \(offset \d+\)$", commands, re.M)
+        w.require(roots == ([FRAMEWORKS] if name.endswith("-server") else []),
+                  "unexpected renderer RPATH: " + name)
+        # -L includes LC_ID_DYLIB for a library. MoltenVK's absolute install
+        # name is an ID, not a request to load another Homebrew copy.
+        deps = [s.strip().split(" (", 1)[0] for s in run(otool, "-L", path).splitlines()[1:]]
+        if path.suffix == ".dylib":
+            identity = ("/opt/homebrew/opt/molten-vk/lib/" if path.name == "libMoltenVK.dylib"
+                        else "@rpath/") + path.name
+            w.require(deps and deps.pop(0) == identity, "unexpected library ID: " + name)
+        w.require(deps and all(s.startswith(("/usr/lib/", "/System/Library/")) for s in deps),
+                  "unexpected dynamic renderer dependency: " + name)
+    return dict(formula="openssl@4", version=resolved.parent.parent.name, library=crypto.name,
+                sha256=w.digest(resolved))
+
+
+def assemble(args):
+    # Keep this branch independent of the board, helper build and session imports.
+    sys.path.insert(0, str(ROOT / "tests/hvf/windows"))
+    import lab_paths as paths
+    import winarm_lab as w
+
+    w.require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+              and not sys.flags.optimize and os.getuid() == os.geteuid() != 0
+              and platform.machine() == "arm64" and not any(k.startswith("DYLD_") for k in os.environ),
+              "use python3 -IBS as an unprivileged native ARM64 owner without DYLD overrides")
+    w.external_volume()
+    reserve(w.TARGET, 64 << 20)
+    out = args.output.absolute()
+    w.require(out.parent == w.TARGET and re.fullmatch(r"neptune-offline-[A-Za-z0-9_-]{1,48}", out.name)
+              and not os.path.lexists(out), "expected a fresh target/neptune-offline-NAME")
+    contents = paths.target_directory(args.contents.absolute())
+    w.require(contents.name == "Contents" and contents.parent.parent == w.TARGET
+              and contents.parent.name.startswith("winarm-cwnc-"), "expected source-built VMM Contents")
+    for folder, names in (("", {"Resources", "Frameworks"}), ("Resources", {"bridge-hvf"}),
+                          ("Frameworks", {VIRGL, Path(w.TPMS).name})):
+        root = paths.target_directory(contents / folder)
+        w.require({p.name for p in root.iterdir()} == names, "unexpected VMM layout")
+    vmm = {n: w.pinned(contents / n, n, expected=h) for n, h in SOURCE_VMM.items()}
+    w.require(os.access(contents / w.HELPER, os.X_OK), "non-executable VMM")
+    mvk = args.moltenvk.absolute()
+    w.require(mvk.name == "libMoltenVK.dylib", "expected libMoltenVK.dylib")
+    if mvk.is_relative_to(w.TARGET):
+        paths.target_directory(mvk.parent)
+    else:
+        w.require(mvk == paths.installed(paths.brew(), "Cellar/molten-vk/1.4.2/lib/" + mvk.name),
+                  "expected the local MoltenVK 1.4.2 keg or a private target copy")
+    files = cmake_inputs(paths, w, args.assemble_host.absolute(), mvk)
+    tmp = paths.target_directory(w.TARGET / "tmp")
+    with tempfile.TemporaryDirectory(dir=tmp, prefix=".neptune-host-") as scratch:
+        work = Path(scratch)
+        result = work / "result"
+        # Deliberately not target/NAME/MacOS (the old controller's input).
+        host = result / "host"
+        for name, pin in SOURCE_HOST.items():
+            src, dst = files[name], host / name
+            info = src.lstat()
+            w.require(src.resolve(strict=True) == src and stat.S_ISREG(info.st_mode)
+                      and info.st_nlink == 1 and info.st_uid in (0, os.geteuid())
+                      and not info.st_mode & 0o7022 and 0 < info.st_size <= 32 << 20, "unsafe " + name)
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            w.copy_new(src, dst, 0o500)
+            w.pinned(dst, name, expected=pin)
+        crypto = check_offline_links(paths, w, work, host, contents)
+        for name, pin in SOURCE_VMM.items():
+            w.require(w.pinned(contents / name, name, expected=pin) == vmm[name], "VMM changed")
+        receipt = dict(schema="cw.neptune.offline-host.v1", profile="source-built offline host",
+                       boot_authorized=False, executed=False, host=SOURCE_HOST, vmm=SOURCE_VMM,
+                       moltenvk="1.4.2", openssl=crypto, extra_virgl=False)
+        with (result / "receipt.json").open("x") as f:
+            json.dump(receipt, f, indent=2, sort_keys=True)
+            f.write("\n")
+            os.fchmod(f.fileno(), 0o400)
+        reserve(w.TARGET)
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        if rename(bytes(result), bytes(out), 4):  # RENAME_EXCL
+            raise OSError(ctypes.get_errno(), "exclusive host publication failed")
+    print("source-built offline host (not boot-authorized):", out / "host")
 
 
 def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
@@ -212,8 +369,18 @@ def main():
                         help="offline build with source-built TPM and raw virgl client instead of a donor")
     parser.add_argument("--start-gate", action="store_true", help="require PROBE/READY before allocation")
     parser.add_argument("--check-sources", action="store_true", help="check repository sources only; no build")
+    parser.add_argument("--assemble-host", type=Path, metavar="CMAKE_BUILD",
+                        help="assemble only the offline renderer from this tree's start-gated CMake build")
+    parser.add_argument("--contents", type=Path, help="matching --rebuilt-tpm VMM Contents (verified in place)")
+    parser.add_argument("--moltenvk", type=Path, help="pinned 1.4.2 libMoltenVK.dylib used by CMake")
+    parser.add_argument("--output", type=Path, help="fresh target/neptune-offline-NAME for assembly only")
     args = parser.parse_args()
-    if args.check_sources:
+    assembly = (args.assemble_host, args.contents, args.moltenvk, args.output)
+    if any(assembly):
+        if (not all(assembly) or not args.start_gate or args.bundle or args.neptune_close
+                or args.rebuilt_tpm or args.check_sources):
+            parser.error("assembly takes only --assemble-host --contents --moltenvk --output --start-gate")
+    elif args.check_sources:
         if args.bundle or args.neptune_close or args.start_gate or args.rebuilt_tpm:
             parser.error("--check-sources takes no build options")
     elif args.rebuilt_tpm is not None:
@@ -222,13 +389,17 @@ def main():
     elif not args.bundle or not args.neptune_close:
         parser.error("bundle and --neptune-close are required for a build")
     try:
+        if args.assemble_host:
+            os.umask(0o077)
+            assemble(args)
+            return
         inputs = sources()
         if args.check_sources:
             print(f"portable CWNC sources OK: {len(inputs[3])} pinned inputs")
         else:
             os.umask(0o077)
             build(inputs, args.bundle, args.neptune_close, args.start_gate, args.rebuilt_tpm)
-    except (OSError, ValueError, ImportError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 
