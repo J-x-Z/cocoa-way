@@ -28,6 +28,11 @@ VIEWER = "cocoa-way-viewer"
 MEDIA = "cocoa-way-tools.iso"
 BRIDGE = "cocoa-way-bridge"
 SURFACE_FILES = (VM_HELPER, VIEWER, MEDIA)
+VIEWER_APP = "Cocoa-Way Viewer.app"
+VIEWER_MAIN = VIEWER_APP + "/Contents/MacOS/" + VIEWER
+VIEWER_DATA = tuple(VIEWER_APP + "/Contents/" + name for name in
+                    ("Info.plist", "Resources/AppIcon.icns", "_CodeSignature/CodeResources"))
+VIEWER_FILES = (VIEWER_MAIN, *VIEWER_DATA)
 TOOLS = ("cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp")
 EXECUTABLES = ("cocoa-way", *TOOLS, VM_HELPER)
 
@@ -52,11 +57,24 @@ def surface_member(directory, name, *, source=False):
     # macOS treats everything in Contents/MacOS as code, including ISO data.
     if not source and name == MEDIA:
         return directory.parent / "Resources" / name
+    if not source and name in VIEWER_FILES:
+        return directory.parent / "Helpers" / name
     return directory / name
 
 
+def surface_files(pins):
+    if VIEWER_MAIN in pins:
+        return (VM_HELPER, MEDIA, *VIEWER_FILES)
+    return SURFACE_FILES
+
+
 def verify_surface_files(directory, pins, *, source=False):
-    names = (*SURFACE_FILES, BRIDGE) if source else SURFACE_FILES
+    names = surface_files(pins)
+    if source:
+        names += (BRIDGE,) if VIEWER in names else (VIEWER, BRIDGE)
+    elif VIEWER_MAIN in names:
+        flat = directory / VIEWER
+        require(not (flat.exists() or flat.is_symlink()), "Conflicting viewer binaries")
     for name in names:
         path = kit_file(surface_member(directory, name, source=source), 32 << 20)
         with path.open("rb") as stream:
@@ -64,7 +82,7 @@ def verify_surface_files(directory, pins, *, source=False):
                     f"Surface kit SHA-256 mismatch: {name}")
         if name == MEDIA:
             require(not path.stat().st_mode & 0o333, "Tools ISO must be read-only and non-executable")
-        else:
+        elif name not in VIEWER_DATA:
             require(os.access(path, os.X_OK), f"Non-executable kit file: {name}")
 
 
@@ -88,6 +106,11 @@ def load_surface_kit(directory, digest):
             "Missing one-shot approval or read-only bridge media contract")
     pins = kit.get("sha256")
     require(isinstance(pins, dict), "Missing kit digests")
+    if "viewer_app" in kit:
+        app_hashes = kit["viewer_app"]
+        require(isinstance(app_hashes, dict) and set(app_hashes) == set(VIEWER_FILES),
+                "Unexpected nested viewer contents")
+        pins = {**pins, **app_hashes}
     verify_surface_files(directory, pins, source=True)
     # The raw Linux ELF is a reference only. Ship just the worker-pinned ISO.
     image = directory / MEDIA
@@ -100,7 +123,7 @@ def load_surface_kit(directory, digest):
     require([name for name in names if name not in (b".", b"./")] == [BRIDGE.encode()]
             and hashlib.sha256(subprocess.check_output(["/usr/bin/bsdtar", "-xOf", image, BRIDGE])).hexdigest()
             == pins[BRIDGE], "Tools ISO does not contain exactly the matching Linux bridge")
-    return {name: pins[name] for name in SURFACE_FILES}
+    return {name: pins[name] for name in surface_files(pins)}
 
 
 def check_surface_probe(worker):
@@ -181,10 +204,17 @@ def check_bundle(app, version, arch, surface=None):
     require(not ((macos / MEDIA).exists() or (macos / MEDIA).is_symlink()), "Tools media in code directory")
     binaries = [macos / name for name in EXECUTABLES]
     vm_helper = macos / VM_HELPER
+    viewer_app = app / "Contents/Helpers" / VIEWER_APP
+    if surface is None or VIEWER_MAIN not in surface:
+        require(not (viewer_app.exists() or viewer_app.is_symlink()), "Unexpected nested viewer")
     if surface is not None:
         require(arch == "arm64" and declared_minimum >= version_tuple("14.0"), "Invalid surface kit target")
         verify_surface_files(macos, surface)
-        binaries.append(macos / VIEWER)
+        if VIEWER_MAIN in surface:
+            run("codesign", "--verify", "--strict", str(viewer_app))
+            binaries.append(surface_member(macos, VIEWER_MAIN))
+        else:
+            binaries.append(macos / VIEWER)
     else:
         require(not any(p.exists() or p.is_symlink() for p in
                         (macos / VIEWER, surface_member(macos, MEDIA))),
@@ -263,10 +293,11 @@ def create_bundle(app, version, kit=None, surface=None, release=None):
     if kit is None:
         run("bash", "scripts/build-vm-helper.sh", str(binaries / VM_HELPER))
     else:
-        for member in SURFACE_FILES:
+        for member in surface_files(surface):
             dest = surface_member(binaries, member)
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(kit / member, dest)
-            dest.chmod(0o444 if member == MEDIA else 0o755)
+            dest.chmod(0o444 if member == MEDIA or member in VIEWER_DATA else 0o755)
         verify_surface_files(binaries, surface)
     shutil.copy2(ROOT / "assets/AppIcon.icns", resources / "AppIcon.icns")
     credits = resources / "AetherGlass"

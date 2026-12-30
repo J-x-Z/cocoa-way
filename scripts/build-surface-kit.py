@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import runpy
 import shutil
@@ -92,6 +93,28 @@ def bridge_media(guest):
     return image
 
 
+def app_viewer(folder, viewer, run):
+    # Sign this copy as a nested app before pinning its executable. The flat
+    # viewer still serves standalone CLI kits without a bundle or Dock identity.
+    app = folder / "Cocoa-Way Viewer.app"
+    contents = app / "Contents"
+    binary = contents / "MacOS" / viewer.name
+    binary.parent.mkdir(parents=True)
+    shutil.copyfile(viewer, binary)
+    binary.chmod(0o700)
+    (contents / "Resources").mkdir()
+    shutil.copyfile(ROOT / "assets/AppIcon.icns", contents / "Resources/AppIcon.icns")
+    info = dict(CFBundleIdentifier="com.jxz.cocoa-way.viewer", CFBundleExecutable=viewer.name,
+                CFBundleName="Cocoa-Way Viewer", CFBundlePackageType="APPL", CFBundleVersion="1",
+                CFBundleIconFile="AppIcon.icns", LSMinimumSystemVersion="14.0",
+                NSHighResolutionCapable=True, NSSupportsAutomaticGraphicsSwitching=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    run("/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-", app)
+    run("/usr/bin/codesign", "--verify", "--strict", app)
+    return binary, {path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in sorted(contents.rglob("*")) if path.is_file()}
+
+
 def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
     if app_slot and (gtk_fixture or guest_tools or panel):
         raise ValueError("the disposable app-slot kit is not a panel or catalog build")
@@ -122,10 +145,12 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
                        stdin=subprocess.DEVNULL)
 
     run("/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-", viewer)
+    packaged, app_hashes = (viewer, {}) if gtk_fixture or app_slot else app_viewer(folder, viewer, run)
     media = bridge_media(guest)
     pin = folder / "ViewerPin.swift"
     pin.write_text("enum ViewerPin {\n"
                    f"static let sha256: [UInt8] = {list(hashlib.sha256(viewer.read_bytes()).digest())}\n"
+                   f"static let packaged: [UInt8] = {list(hashlib.sha256(packaged.read_bytes()).digest())}\n"
                    f"static let media: [UInt8] = {list(hashlib.sha256(media.read_bytes()).digest())}\n"
                    "}\n")
     run("xcrun", "--sdk", "macosx", "swiftc", "-O", "-warnings-as-errors", "-D", "SURFACE_KIT",
@@ -147,6 +172,8 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
                 bridge_media=dict(option="--bridge-media", label="COCOA_WAY", read_only=True,
                                   contents=[guest.name]),
                 sha256={p.name: bridge["digest"](p) for p in (worker, viewer, guest, media)})
+    if app_hashes:
+        meta["viewer_app"] = app_hashes
     if app_slot:
         meta["app_slot"] = "CWT1_SLOT1"
         meta["app_presentation"] = "CWT1_PRESENT1"

@@ -4,12 +4,19 @@ import Darwin
 import Foundation
 import Virtualization
 
-/// The opt-in developer kit contains one exact sibling viewer, never a path
+/// The opt-in developer kit pins one viewer per deployment layout, never a path
 /// supplied by VM metadata, environment variables, the guest, or a caller.
 struct SurfaceViewer {
     private let channels: [GuestChannel]
     private let viewer: BundleFile
     private let options: SurfaceOptions
+
+    private static var appContents: URL? {
+        guard let bin = Bundle.main.executableURL?.deletingLastPathComponent(),
+              bin.lastPathComponent == "MacOS" else { return nil }
+        let folder = bin.deletingLastPathComponent()
+        return folder.lastPathComponent == "Contents" ? folder : nil
+    }
 
     // Only the paired, single-file media can be attached. Never expose the
     // host kit directory or accept a disk supplied by machine.json.
@@ -17,10 +24,7 @@ struct SurfaceViewer {
         guard let worker = Bundle.main.executableURL else { throw WorkerError("VM worker not found.") }
         // Standalone kits keep their ISO alongside the command. A signed
         // application seals it as data in Resources, never as nested code.
-        let bin = worker.deletingLastPathComponent()
-        let contents = bin.deletingLastPathComponent()
-        let packaged = bin.lastPathComponent == "MacOS" && contents.lastPathComponent == "Contents"
-        let root = packaged ? contents.appendingPathComponent("Resources") : bin
+        let root = appContents?.appendingPathComponent("Resources") ?? worker.deletingLastPathComponent()
         let path = root.appendingPathComponent("cocoa-way-tools.iso").path
         let disk = try BundleFile(path)
         let data = try disk.read(limit: 32 << 20)
@@ -35,7 +39,9 @@ struct SurfaceViewer {
         guard #available(macOS 14, *), let worker = Bundle.main.executableURL else {
             throw WorkerError("The Metal application viewer requires macOS 14 or newer.")
         }
-        let path = worker.deletingLastPathComponent().appendingPathComponent("cocoa-way-viewer").path
+        let path = appContents.map {
+            $0.appendingPathComponent("Helpers/Cocoa-Way Viewer.app/Contents/MacOS/cocoa-way-viewer").path
+        } ?? worker.deletingLastPathComponent().appendingPathComponent("cocoa-way-viewer").path
         let binary = try BundleFile(path)
         try verify(binary)
         return binary
@@ -44,7 +50,8 @@ struct SurfaceViewer {
     private static func verify(_ binary: BundleFile) throws {
         try binary.handle.seek(toOffset: 0)
         let data = try binary.read(limit: 32 << 20)
-        guard Array(SHA256.hash(data: data)) == ViewerPin.sha256,
+        let pin = appContents == nil ? ViewerPin.sha256 : ViewerPin.packaged
+        guard Array(SHA256.hash(data: data)) == pin,
               FileManager.default.isExecutableFile(atPath: binary.url.path) else {
             throw WorkerError("The application viewer does not match this VM worker. Rebuild the kit.")
         }

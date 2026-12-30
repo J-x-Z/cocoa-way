@@ -301,6 +301,20 @@ class BundleTests(unittest.TestCase):
                 tar.return_value = bundle.BRIDGE.encode()
                 pins = bundle.load_surface_kit(root, pin())
                 self.assertEqual(set(pins), {bundle.VM_HELPER, bundle.VIEWER, bundle.MEDIA})
+                nested = {}
+                for name in bundle.VIEWER_FILES:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode())
+                    path.chmod(0o700 if name == bundle.VIEWER_MAIN else 0o400)
+                    nested[name] = hashlib.sha256(name.encode()).hexdigest()
+                signed = bundle.load_surface_kit(root, pin(viewer_app=nested))
+                self.assertNotIn(bundle.VIEWER, signed)
+                self.assertEqual(set(signed), {bundle.VM_HELPER, bundle.MEDIA, *bundle.VIEWER_FILES})
+                with self.assertRaisesRegex(ValueError, "nested viewer"):
+                    bundle.load_surface_kit(root, pin(viewer_app={**nested, "../other": "0" * 64}))
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    bundle.load_surface_kit(root, pin(viewer_app={**nested, bundle.VIEWER_MAIN: "0" * 64}))
                 with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
                     bundle.load_surface_kit(root, "0" * 64)
                 for invalid in [dict(gtk_fixture=True), dict(app_slot="CWT1_SLOT1"),
@@ -320,6 +334,22 @@ class BundleTests(unittest.TestCase):
             media = macos.parent / "Resources" / bundle.MEDIA
             (macos / bundle.MEDIA).rename(media)
             bundle.verify_surface_files(macos, pins)
+            with self.assertRaisesRegex(ValueError, "Conflicting viewer"):
+                bundle.verify_surface_files(macos, signed)
+            flat = macos / bundle.VIEWER
+            flat.rename(root / bundle.VIEWER)
+            with self.assertRaises(FileNotFoundError):
+                bundle.verify_surface_files(macos, signed)
+            helpers = macos.parent / "Helpers"
+            helpers.mkdir()
+            (root / bundle.VIEWER_APP).rename(helpers / bundle.VIEWER_APP)
+            bundle.verify_surface_files(macos, signed)
+            seal = helpers / bundle.VIEWER_DATA[-1]
+            seal.chmod(0o600)
+            seal.write_bytes(b"changed seal")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                bundle.verify_surface_files(macos, signed)
+            (root / bundle.VIEWER).rename(flat)
             media.chmod(0o600)
             with self.assertRaisesRegex(ValueError, "read-only"):
                 bundle.verify_surface_files(macos, pins)

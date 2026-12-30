@@ -17,15 +17,21 @@ PRESERVED=()
 # commands or re-sign nested code: the worker verifies the signed viewer bytes.
 media="${RESOURCES_DIR}/cocoa-way-tools.iso"
 [[ ! -e "${MACOS_DIR}/cocoa-way-tools.iso" && ! -L "${MACOS_DIR}/cocoa-way-tools.iso" ]] || exit 1
+viewer="${MACOS_DIR}/cocoa-way-viewer"
+viewer_app="${APP_DIR}/Contents/Helpers/Cocoa-Way Viewer.app"
 if [[ ${2:-} == --preserve-surface-kit ]]; then
-    for name in cocoa-way-vm cocoa-way-viewer; do
-        binary="${MACOS_DIR}/${name}"
+    if [[ -e "$viewer_app" || -L "$viewer_app" ]]; then
+        [[ -d "$viewer_app" && ! -L "$viewer_app" && ! -e "$viewer" && ! -L "$viewer" ]] || exit 1
+        /usr/bin/codesign --verify --strict "$viewer_app"
+        viewer="$viewer_app/Contents/MacOS/cocoa-way-viewer"
+    fi
+    for binary in "${MACOS_DIR}/cocoa-way-vm" "$viewer"; do
         [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || exit 1
         /usr/bin/codesign --verify --strict "$binary"
         PRESERVED+=("$binary")
     done
     [[ -f "$media" && ! -L "$media" && -s "$media" ]] || exit 1
-elif [[ -e "${MACOS_DIR}/cocoa-way-viewer" || -e "$media" || -L "$media" ]]; then
+elif [[ -e "$viewer" || -L "$viewer" || -e "$viewer_app" || -L "$viewer_app" || -e "$media" || -L "$media" ]]; then
     echo "error: use supplychain-bundle.py with a verified surface kit" >&2
     exit 1
 fi
