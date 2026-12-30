@@ -162,7 +162,8 @@ final class SurfaceSession {
     private let complete: (Int32) -> Void
     private var offer: SurfaceOffer?
     private var failure: Int32 = -1
-    var ticket: String? { offer?.ticket }
+    var decision: SurfaceOfferDecision? { offer?.decision }
+    var ticket: String? { decision?.ticket }
     private(set) var accepted = false
 
     var phase: String {
@@ -184,7 +185,9 @@ final class SurfaceSession {
             }
         }
         reader.setEventHandler { [weak self] in
-            guard let self, !self.stopped else { return }
+            // A declined or withdrawn offer must not hand queued bytes to
+            // the viewer while its cancellation handler is still pending.
+            guard let self, !self.stopped, self.ready?.isCancelled == false else { return }
             if let offer = self.offer {
                 offer.readable()
                 return

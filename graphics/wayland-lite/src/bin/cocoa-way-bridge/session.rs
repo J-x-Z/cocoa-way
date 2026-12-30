@@ -66,13 +66,21 @@ impl Client {
                 format!("/proc/self/fd/{}", endpoint.as_raw_fd()),
             );
         }
-        // SAFETY: the child only runs fcntl (async-signal-safe) before exec.
+        // SAFETY: this hook only runs fcntl (async-signal-safe) before exec.
         // The socket remains CLOEXEC in the parent. It isn't used as stdin.
         unsafe {
             cmd.pre_exec(move || {
                 fcntl_setfd(&endpoint, FdFlags::empty())?;
                 Ok(())
             });
+        }
+        #[cfg(all(
+            target_os = "linux",
+            feature = "panel-keymap",
+            not(feature = "game-session")
+        ))]
+        if let Some(offer) = &options.offer {
+            offer.bind(&mut cmd)?;
         }
         cmd.spawn().map(Self)
     }

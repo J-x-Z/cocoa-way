@@ -560,6 +560,176 @@ fn pair() -> (Port, UnixStream) {
     )
 }
 
+#[cfg(any(not(feature = "panel-keymap"), feature = "game-session"))]
+#[test]
+fn panel_choices_are_not_a_generic_or_game_command() {
+    assert!(parse(["offer", "/bin/ls"].into_iter().map(OsString::from)).is_err());
+}
+
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+#[test]
+fn panel_choices_bind_basenames_then_resume_the_plain_panel() {
+    let mut opts = args("offer --layout fr /bin/ls /bin/cat").unwrap();
+    assert_eq!(opts.keymap, Some(Keymap::Panel(Layout::Fr)));
+    assert!(opts.manual_start && opts.pointer && opts.subsurfaces && !opts.panel_clock);
+    assert!(opts.source == Source::Virtio && opts.rows == Rows::Rect);
+    assert_eq!(opts.device, Device::Panel);
+    assert!(opts.program.as_os_str().is_empty() && opts.args.is_empty());
+    let lanes = LIVE | opts.device.required() | cocoa_way_core::transport::TOPLEVELS;
+    let hello = Hello {
+        session: 42,
+        lanes,
+        required: lanes,
+        max_chunk: 256 << 10,
+    }
+    .encode()
+    .unwrap();
+    let (mut control, mut host) = pair();
+    let timeout = Duration::from_secs(2);
+    host.set_read_timeout(Some(timeout)).unwrap();
+    let guest = std::thread::spawn(move || {
+        let link = handshake(&mut control, &mut opts, timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.session(), 42);
+        assert_eq!(opts.program, PathBuf::from("/bin/cat"));
+        assert!(opts.args.is_empty());
+        assert!(opts.offer.as_mut().unwrap().select(b'A').is_err());
+    });
+    let frame = b"CWT1_APPS1\n\x02\x02ls\x03cat";
+    let mut received = [0; 19];
+    host.read_exact(&mut received).unwrap();
+    assert_eq!(&received, frame);
+    host.set_nonblocking(true).unwrap();
+    assert_eq!(
+        host.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    host.set_nonblocking(false).unwrap();
+    host.write_all(b"B").unwrap();
+    let mut ready = vec![0; Device::Panel.greeting().len()];
+    host.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, Device::Panel.greeting());
+    host.write_all(&hello).unwrap();
+    let mut reply = Vec::new();
+    host.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, hello);
+    guest.join().unwrap();
+}
+
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+#[test]
+fn panel_choices_reject_legacy_out_of_range_and_missing_decisions() {
+    for response in [
+        Some(0),
+        Some(1),
+        Some(b'@'),
+        Some(b'B'),
+        Some(b'I'),
+        Some(255),
+        None,
+    ] {
+        let mut opts = args("offer /bin/ls").unwrap();
+        let (mut control, mut host) = pair();
+        if let Some(byte) = response {
+            host.write_all(&[byte]).unwrap();
+        }
+        let result = handshake(&mut control, &mut opts, Duration::from_millis(50));
+        match response {
+            None => assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut),
+            Some(0) => assert_eq!(result.unwrap(), None),
+            _ => assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData),
+        }
+        assert!(opts.program.as_os_str().is_empty());
+        drop(control);
+        let mut wire = Vec::new();
+        host.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire, b"CWT1_APPS1\n\x01\x02ls");
+    }
+    let mut opts = args("offer /bin/ls").unwrap();
+    let (mut control, host) = pair();
+    host.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(handshake(&mut control, &mut opts, Duration::from_secs(1)).is_err());
+    assert!(opts.program.as_os_str().is_empty());
+}
+
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+#[test]
+fn panel_choices_require_a_bounded_explicit_list_and_unchanged_executables() {
+    use std::os::unix::fs::symlink;
+    for bad in [
+        "offer",
+        "offer --layout gb",
+        "offer --layout us --layout fr /bin/ls",
+        "offer --paced /bin/ls",
+        "offer /bin/ls --arg",
+        "offer /bin/ls relative",
+        "offer /bin/ls /bin",
+        "offer /bin/ls /somewhere/LS",
+        "offer /bin/ls /bin/ls",
+        "offer /bin/ls/",
+        "offer /bin/ls/.",
+    ] {
+        assert!(args(bad).is_err());
+    }
+    #[cfg(feature = "app-slot")]
+    assert!(slot_options(&["1".into(), "4096".into(), "offer".into(), "/bin/ls".into()]).is_err());
+
+    // Links let us exercise real resolver changes without executing anything.
+    let root = env::temp_dir().join(format!("cw-panel-choices-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut paths = vec![OsString::from("offer")];
+    for i in 0..9 {
+        let path = root.join(format!("{i}._+-{}", "x".repeat(43)));
+        symlink("/bin/ls", &path).unwrap();
+        paths.push(path.into_os_string());
+    }
+    let offered = |n| parse(paths[..=n].iter().cloned());
+    assert!(offered(9).is_err());
+    let mut eight = offered(8).unwrap().offer.unwrap();
+    assert_eq!(eight.frame().unwrap().len(), 11 + 1 + 8 * 49);
+    assert_eq!(eight.select(b'H').unwrap(), PathBuf::from(&paths[8]));
+    for bad in [
+        ".hidden",
+        "_bad",
+        "-bad",
+        "+bad",
+        "a b",
+        "a:b",
+        "a\nb",
+        &"x".repeat(49),
+    ] {
+        let path = root.join(bad);
+        symlink("/bin/ls", &path).unwrap();
+        assert!(parse(["offer".into(), path.into_os_string()].into_iter()).is_err());
+    }
+    let mut changed = offered(1).unwrap();
+    let mut picked = offered(1).unwrap().offer.unwrap();
+    assert_eq!(picked.select(b'A').unwrap(), PathBuf::from(&paths[1]));
+    let (mut control, mut host) = pair();
+    let timeout = Duration::from_secs(2);
+    host.set_read_timeout(Some(timeout)).unwrap();
+    let guest = std::thread::spawn(move || {
+        let result = handshake(&mut control, &mut changed, timeout);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(changed.program.as_os_str().is_empty());
+    });
+    let mut frame = [0; 11 + 1 + 1 + 48];
+    host.read_exact(&mut frame).unwrap();
+    std::fs::remove_file(&paths[1]).unwrap();
+    symlink("/bin/cat", &paths[1]).unwrap();
+    host.write_all(b"A").unwrap();
+    guest.join().unwrap();
+    assert_eq!(host.read(&mut [0]).unwrap(), 0);
+    #[cfg(target_os = "linux")]
+    assert!(
+        picked
+            .bind(&mut std::process::Command::new(&paths[1]))
+            .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
     for (cmd, greeting, manual) in [
@@ -572,7 +742,7 @@ fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
             true,
         ),
     ] {
-        let opts = args(cmd).unwrap();
+        let mut opts = args(cmd).unwrap();
         let lanes = LIVE | opts.device.required() | cocoa_way_core::transport::TOPLEVELS;
         let hello = Hello {
             session: 42,
@@ -585,7 +755,7 @@ fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
         let (mut control, mut host) = pair();
         let timeout = Duration::from_secs(2);
         host.set_read_timeout(Some(timeout)).unwrap();
-        let guest = std::thread::spawn(move || handshake(&mut control, &opts, timeout));
+        let guest = std::thread::spawn(move || handshake(&mut control, &mut opts, timeout));
         if manual {
             let mut offer = [0; 11];
             host.read_exact(&mut offer).unwrap();
@@ -610,12 +780,12 @@ fn legacy_and_manual_handshakes_preserve_greeting_and_hello() {
 }
 
 fn stopped_start(response: Option<u8>, timeout: Duration) -> io::Result<Option<Link>> {
-    let opts = args("run-virtio --manual-start -- /app").unwrap();
+    let mut opts = args("run-virtio --manual-start -- /app").unwrap();
     let (mut control, mut host) = pair();
     if let Some(byte) = response {
         host.write_all(&[byte]).unwrap();
     }
-    let result = handshake(&mut control, &opts, timeout);
+    let result = handshake(&mut control, &mut opts, timeout);
     drop(control);
     let mut sent = Vec::new();
     host.read_to_end(&mut sent).unwrap();
@@ -633,7 +803,7 @@ fn manual_start_cancel_and_unknown_bytes_never_send_readiness() {
             .to_string()
             .contains("--manual-start")
     );
-    for byte in [0x02, b'1', b'/', 0xff] {
+    for byte in [0x02, b'1', b'/', b'A', b'H', 0xff] {
         assert_eq!(
             stopped_start(Some(byte), timeout).unwrap_err().kind(),
             ErrorKind::InvalidData
@@ -643,11 +813,11 @@ fn manual_start_cancel_and_unknown_bytes_never_send_readiness() {
 
 #[test]
 fn manual_start_disconnect_after_offer_is_not_approval_or_cancellation() {
-    let opts = args("run-virtio --manual-start -- /app").unwrap();
+    let mut opts = args("run-virtio --manual-start -- /app").unwrap();
     let (mut control, mut host) = pair();
     let timeout = Duration::from_secs(2);
     host.set_read_timeout(Some(timeout)).unwrap();
-    let guest = std::thread::spawn(move || handshake(&mut control, &opts, timeout));
+    let guest = std::thread::spawn(move || handshake(&mut control, &mut opts, timeout));
     let mut offer = [0; 11];
     host.read_exact(&mut offer).unwrap();
     assert_eq!(&offer, b"CWT1_OFFER\n");

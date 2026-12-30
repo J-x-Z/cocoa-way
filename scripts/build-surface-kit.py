@@ -26,8 +26,9 @@ def panel_app(guest, release):
     binary = guest.read_bytes()
     if not binary.startswith(b"\x7fELF\x02\x01") or binary[18:20] != b"\xb7\x00":
         raise ValueError("Expected an ARM64 Linux guest bridge.")
-    if not all(field in binary for field in (b"--capabilities", b'"panel_app":', b'"panel_check":')):
-        raise ValueError("Expected a panel bridge with app and check capabilities.")
+    fields = (b"--capabilities", b'"panel_app":', b'"panel_check":', b'"panel_choices":')
+    if not all(field in binary for field in fields):
+        raise ValueError("Expected a panel bridge with app, check and offer capabilities.")
     # Only the OUT_DIR referenced by *this* executable's Cargo dep-info counts.
     # Other builds may have different feature flags or optional XKB data.
     dep = release / "cocoa-way-bridge.d"
@@ -139,6 +140,9 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
         program.chmod(0o700)
 
     app_info = panel_app(guest, bridge["PROBE"] / bridge["ARCH"] / "release")
+    choices = not gtk_fixture and not app_slot
+    if choices:
+        app_info.update(offer="cocoa-way-bridge offer /absolute/first /absolute/second", max_choices=8)
 
     def run(*args):
         subprocess.run(args, cwd=ROOT, check=True, env=dict(os.environ, TMPDIR=str(folder)),
@@ -155,6 +159,7 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
                    "}\n")
     run("xcrun", "--sdk", "macosx", "swiftc", "-O", "-warnings-as-errors", "-D", "SURFACE_KIT",
         *(["-D", "SURFACE_GTK_QA"] if gtk_fixture else []),
+        *(["-D", "CW_PANEL_CHOICES"] if choices else []),
         "-module-cache-path", cache, "-target", "arm64-apple-macosx14.0", "-no-stdlib-rpath",
         "-module-name", "CocoaWayVM", "-framework", "Virtualization", "-framework", "AppKit",
         "-framework", "Security", *sorted(SWIFT.glob("*.swift")),

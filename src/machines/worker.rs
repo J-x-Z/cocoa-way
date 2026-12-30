@@ -47,6 +47,8 @@ pub(crate) struct Limits {
     #[serde(default)]
     pub bridge_media: bool,
     #[serde(default)]
+    pub viewer_choices: bool,
+    #[serde(default)]
     pub data_iso: bool,
     #[serde(default)]
     pub linux_offline: bool,
@@ -192,6 +194,7 @@ impl Limits {
             limits.surface_viewer = false;
             limits.bridge_media = false;
         }
+        limits.viewer_choices &= limits.surface_viewer && limits.bridge_media && limits.arch == "arm64";
         Ok(limits)
     }
 

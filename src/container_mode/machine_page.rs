@@ -176,53 +176,60 @@ impl Cards<'_> {
         self.button_row(parent, &buttons);
     }
 
-    fn machine_actions(&mut self, parent: &NSStackView, row: &Row, view: &machines::View) {
+    fn action_menu<G: PartialEq>(
+        &mut self,
+        caption: &str,
+        choices: Vec<(G, String, Action)>,
+        enabled: bool,
+    ) -> Option<Retained<NSButton>> {
         use objc2_app_kit::{NSLayoutConstraintOrientation as Axis, NSMenuItem};
 
+        if choices.is_empty() {
+            return None;
+        }
+        unsafe {
+            let popup = NSPopUpButton::initWithFrame_pullsDown(
+                self.mtm.alloc(), rect(0., 0., 0., 0.), true,
+            );
+            popup.setAutoenablesItems(false);
+            popup.addItemWithTitle(&NSString::from_str(caption));
+            let menu = popup.menu()?;
+            let mut previous = None;
+            for (group, title, action) in choices {
+                if previous.is_some_and(|old| old != group) {
+                    menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+                }
+                previous = Some(group);
+                // Dispatch by the unique page tag, never by a label or current list index.
+                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    self.mtm.alloc(), &NSString::from_str(&title),
+                    Some(sel!(virtualMachineAction:)), &NSString::from_str(""),
+                );
+                item.setTarget(Some(&*self.handler));
+                item.setTag(self.register(action) as isize);
+                item.setEnabled(enabled);
+                menu.addItem(&item);
+            }
+            popup.setEnabled(enabled);
+            popup.setTranslatesAutoresizingMaskIntoConstraints(false);
+            popup.setContentHuggingPriority_forOrientation(1000., Axis::Horizontal);
+            popup.setContentCompressionResistancePriority_forOrientation(1000., Axis::Horizontal);
+            Some(Retained::into_super(popup))
+        }
+    }
+
+    fn machine_actions(&mut self, parent: &NSStackView, row: &Row, view: &machines::View) {
         let enabled = !view.working;
         let mut primary = Vec::new();
         let mut more = Vec::new();
         for (title, action) in actions(row, view) {
             if let Some(group) = action.secondary() {
-                more.push((group, title, action));
+                more.push((group, tr(title).into_owned(), action));
             } else {
                 primary.push(self.button(title, action, enabled));
             }
         }
-        if !more.is_empty() {
-            unsafe {
-                let popup = NSPopUpButton::initWithFrame_pullsDown(
-                    self.mtm.alloc(), rect(0., 0., 0., 0.), true,
-                );
-                popup.setAutoenablesItems(false);
-                popup.addItemWithTitle(&NSString::from_str(&tr("More…")));
-                if let Some(menu) = popup.menu() {
-                    let mut previous = None;
-                    for (group, title, action) in more {
-                        if previous.is_some_and(|old| old != group) {
-                            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-                        }
-                        previous = Some(group);
-                        // Dispatch by the same unique page tag as a button, never by title or list index.
-                        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                            self.mtm.alloc(), &NSString::from_str(&tr(title)),
-                            Some(sel!(virtualMachineAction:)), &NSString::from_str(""),
-                        );
-                        item.setTarget(Some(&*self.handler));
-                        item.setTag(self.register(action) as isize);
-                        item.setEnabled(enabled);
-                        menu.addItem(&item);
-                    }
-                    popup.setEnabled(enabled);
-                    popup.setTranslatesAutoresizingMaskIntoConstraints(false);
-                    popup.setContentHuggingPriority_forOrientation(1000., Axis::Horizontal);
-                    popup.setContentCompressionResistancePriority_forOrientation(1000., Axis::Horizontal);
-                    primary.push(Retained::into_super(popup));
-                } else {
-                    primary.extend(more.into_iter().map(|(_, t, a)| self.button(t, a, enabled)));
-                }
-            }
-        }
+        primary.extend(self.action_menu(&tr("More…"), more, enabled));
         if !primary.is_empty() {
             self.button_row(parent, &primary);
         }
@@ -1005,17 +1012,39 @@ impl Cards<'_> {
             }
         }
         if let Some(phase) = row.viewer_phase() {
-            let media = view.limits.as_ref().is_some_and(|caps| caps.bridge_media);
-            self.viewer(&body, row, phase, !view.working, media);
+            self.viewer(&body, row, phase, view);
         }
         self.machine_actions(&body, row, view);
         let card = ui::card(&body, mtm);
         ui::arranged(&self.content.body, &card, true);
     }
 
-    fn viewer(&mut self, body: &NSStackView, row: &Row, phase: ViewerPhase, enabled: bool, media: bool) {
+    fn viewer(&mut self, body: &NSStackView, row: &Row, phase: ViewerPhase, view: &machines::View) {
         use ViewerAction::*;
         use ViewerPhase::*;
+        let enabled = !view.working;
+        let caps = view.limits.as_ref();
+        let media = caps.is_some_and(|caps| caps.bridge_media);
+        if phase == Offered && let Some(names) = row.viewer_choices() {
+            let hint = app_text(
+                "Choose only an app you offered in Linux. Linux supplies the names. The selected app can open windows and receive input while focused.",
+                "只选择你刚在 Linux 中提供的应用。名称由客体提供，选中的应用可以打开窗口，并在聚焦时接收键鼠输入。",
+            );
+            self.label(body, hint, TextStyle::Body);
+            let mut buttons = Vec::new();
+            // The command retains the original offer, even if the machine list changes mid-menu.
+            let choices = names.iter().enumerate().filter_map(|(index, name)| {
+                let req = row.viewer_request(Pick(u8::try_from(index).ok()?))?;
+                Some(((), name.clone(), Action::Send(req)))
+            }).collect();
+            let title = app_text("Choose and Allow Once…", "选择并允许一次…");
+            buttons.extend(self.action_menu(title, choices, enabled));
+            if let Some(request) = row.viewer_request(Skip) {
+                buttons.push(self.button("Skip Request", Action::Send(request), enabled));
+            }
+            self.button_row(body, &buttons);
+            return;
+        }
         let (hint, choices): (&str, &[(&str, ViewerAction)]) = match phase {
             Waiting if media => (
                 "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
@@ -1034,6 +1063,13 @@ impl Cards<'_> {
             Released => ("App disconnected. Linux is still running.", &[("Receive Next App", Rearm)]),
         };
         self.label(body, &tr(hint), TextStyle::Body);
+        if phase == Waiting && caps.is_some_and(|caps| caps.viewer_choices) {
+            let tip = app_text(
+                "To choose on this Mac, offer installed programs from Linux (up to 8, no arguments):",
+                "也可以在 Linux 中列出已安装的程序，回到 Mac 选择一个（最多 8 个，不带参数）：",
+            );
+            self.label(body, &format!("{tip}\n./cocoa-way-bridge offer /usr/bin/foot /usr/bin/firefox"), TextStyle::Caption);
+        }
         let buttons = choices.iter().filter_map(|&(caption, decision)| {
             row.viewer_request(decision).map(|req| (caption, Action::Send(req)))
         }).collect();

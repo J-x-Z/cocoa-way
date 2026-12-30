@@ -75,7 +75,8 @@ final class SurfaceHost: NSObject, VZVirtioConsoleDeviceDelegate {
         for channel in channels { shutdown(channel.device.fileDescriptor, SHUT_WR) }
     }
 
-    var ticket: String? { session?.ticket }
+    var decision: SurfaceOfferDecision? { session?.decision }
+    var ticket: String? { decision?.ticket }
     private(set) var round: UInt64 = 1
     var phase: String? {
         guard manualStart != nil else { return nil }

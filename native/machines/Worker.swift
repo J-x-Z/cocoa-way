@@ -69,9 +69,14 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         #if SURFACE_KIT
         if let launch = machine.viewerLaunch {
             showOnStart = false
+            let allowsChoices = launch.allowsChoices
             do {
                 applicationWindow = try launch.watch(on: guest, meter: meter) { [weak self] message, notice in
                     guard let self, !self.finished, !self.disconnected else { return }
+                    if !allowsChoices, let offer = self.applicationWindow?.decision, offer.names != nil {
+                        _ = self.applicationWindow?.decide("viewer-skip " + offer.ticket)
+                        return
+                    }
                     self.status(message, viewerNotice: notice)
                 }
             } catch {
@@ -243,7 +248,9 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         }
         #if SURFACE_KIT
         let active = state == "running" && !shutdown.pending && !forceDue ? applicationWindow : nil
-        let offer = active?.ticket
+        let decision = active?.decision
+        let offer = decision?.ticket
+        let choices = decision?.names
         let phase = active?.phase
         let counters = meter.counters(phase: phase)
         let round = active?.round
@@ -256,6 +263,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         }
         #else
         let offer: String? = nil
+        let choices: [String]? = nil
         let phase: String? = nil
         let counters: [UInt64]? = nil
         let round: UInt64? = nil
@@ -263,7 +271,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         #endif
         ProtocolIO.report(state, message, console: visible,
                           shutdownRequested: shutdown.pending && state == "running", guestCatalog: catalog,
-                          viewerOffer: offer, viewerPhase: phase, viewerRound: round,
+                          viewerOffer: offer, viewerChoices: choices, viewerPhase: phase, viewerRound: round,
                           viewerCounters: counters,
                           viewerNotice: viewerNotice, viewerRetryRound: retry,
                           media: machine?.selectedMedia?.mode, linuxOffline: machine?.linuxOffline == true)
@@ -289,11 +297,12 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         switch command {
         case "status": status()
         #if SURFACE_KIT
-        case _ where command.hasPrefix("viewer-start ") || command.hasPrefix("viewer-skip "):
+        case _ where command.hasPrefix("viewer-start ") || command.hasPrefix("viewer-pick ") ||
+                     command.hasPrefix("viewer-skip "):
             guard vm?.state == .running, !shutdown.pending, !forceDue,
                   applicationWindow?.decide(command) == true else {
-                if vm?.state != .running, let launch = applicationWindow, let ticket = launch.ticket,
-                   command == "viewer-start " + ticket || command == "viewer-skip " + ticket {
+                if vm?.state != .running, let launch = applicationWindow,
+                   launch.decision?.response(to: command) != nil {
                     pausedRequest = (launch.round, "offered")
                 }
                 status("No matching pending application. Check status before trying again.")

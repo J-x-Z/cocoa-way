@@ -680,6 +680,9 @@ impl View {
                     }
                     if let Some(phase) = r.viewer_phase() {
                         machine["viewer_phase"] = json!(phase);
+                        if let Some(choices) = r.viewer_choices() {
+                            machine["viewer_choice_count"] = json!(choices.len());
+                        }
                         if let Some(stats) = r.viewer_counters.and_then(|c| c.summary(phase)) {
                             machine["viewer_metrics"] = stats;
                         }
@@ -988,7 +991,7 @@ impl Owner {
                 data_iso_attached: false,
                 guest_catalog: GuestCatalog::initial(boot),
                 windows_graphics: (boot == Boot::WindowsDiagnostics).then_some(WindowsReport::WAITING),
-                viewer: viewer::Viewer::initial(boot),
+                viewer: viewer::Viewer::initial(boot, limits.viewer_choices),
                 install_percent: None,
                 shutdown_requested: false,
                 message: None,
@@ -1068,18 +1071,19 @@ impl Owner {
                 let previously_available = self.view.viewer_available();
                 self.view.limits = None;
                 let probe = self.limits();
-                if !self.view.viewer_available() {
-                    for viewer in self.sessions.values_mut().filter_map(|s| s.viewer.as_mut()) {
+                let available = self.view.viewer_available();
+                let choices = self.view.limits.as_ref().is_some_and(|l| l.viewer_choices);
+                for session in self.sessions.values_mut() {
+                    let Some(viewer) = &mut session.viewer else { continue };
+                    let choices_restored = viewer.refresh_choices(choices);
+                    if !available {
                         viewer.update(None);
-                    }
-                    self.update_sessions();
-                } else if !previously_available {
-                    // A failed capability probe revoked the UI snapshot.
-                    // Ask once for a fresh offer; don't poll a quiet guest.
-                    for session in self.sessions.values_mut().filter(|s| s.viewer.is_some()) {
+                    } else if !previously_available || choices_restored {
+                        // Ask once for a fresh offer; never replay the old decision.
                         session.child.send("status")?;
                     }
                 }
+                self.update_sessions();
                 probe?;
             }
             Request::Create(draft) => {

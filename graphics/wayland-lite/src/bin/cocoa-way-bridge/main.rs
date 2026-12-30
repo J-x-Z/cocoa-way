@@ -6,6 +6,8 @@ mod app_slot;
 mod clipboard;
 #[cfg(feature = "game-session")]
 mod game;
+#[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+mod offer;
 mod pointer;
 mod port;
 mod session;
@@ -146,6 +148,8 @@ impl Keymap {
 struct Options {
     source: Source,
     manual_start: bool,
+    #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+    offer: Option<offer::Offer>,
     panel_clock: bool,
     #[cfg(feature = "app-slot")]
     slot: std::cell::Cell<Option<cocoa_way_core::raster::slot::Slot>>,
@@ -161,6 +165,30 @@ struct Options {
     keymap: Option<Keymap>,
     output: Option<OutputConfig>,
     viewport_scale: Option<u32>,
+}
+
+fn panel_options(program: PathBuf, layout: Layout) -> Options {
+    Options {
+        source: Source::Virtio,
+        manual_start: true,
+        #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+        offer: None,
+        panel_clock: false,
+        #[cfg(feature = "app-slot")]
+        slot: Default::default(),
+        #[cfg(feature = "app-slot")]
+        private_display: false,
+        pointer: true,
+        subsurfaces: true,
+        device: Device::Panel,
+        rows: Rows::Rect,
+        stats: false,
+        program,
+        args: Vec::new(),
+        keymap: Some(Keymap::Panel(layout)),
+        output: None,
+        viewport_scale: None,
+    }
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -193,6 +221,8 @@ fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options> {
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     let source = match args.next().as_deref().and_then(|a| a.to_str()) {
+        #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+        Some("offer") if cfg!(any(target_os = "linux", test)) => return offer::parse(args),
         Some("app") => {
             let mut args = args.peekable();
             let mut panel_clock = false;
@@ -238,29 +268,19 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
                 ));
             }
             return Ok(Options {
-                source: Source::Virtio,
-                manual_start: true,
                 panel_clock,
                 #[cfg(feature = "app-slot")]
-                slot: Default::default(),
-                #[cfg(feature = "app-slot")]
                 private_display,
-                pointer: true,
-                subsurfaces: true,
                 device: match (window_state, paired) {
                     (true, _) => Device::PanelWindow { paired },
                     (false, true) => Device::PanelMotion,
                     _ => Device::Panel,
                 },
-                rows: Rows::Rect,
                 stats: cfg!(feature = "app-slot")
                     && panel_clock
                     && std::env::var_os("CW_SLOT_PROFILE").is_some_and(|s| s == "1"),
-                program,
                 args: args.collect(),
-                keymap: Some(Keymap::Panel(layout.unwrap_or(Layout::Us))),
-                output: None,
-                viewport_scale: None,
+                ..panel_options(program, layout.unwrap_or(Layout::Us))
             });
         }
         Some("run-fds") => Source::Fds,
@@ -366,6 +386,8 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options
     Ok(Options {
         source,
         manual_start,
+        #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+        offer: None,
         panel_clock: false,
         #[cfg(feature = "app-slot")]
         slot: Default::default(),
@@ -422,36 +444,52 @@ fn negotiate(meta: &mut (impl Read + Write), pointer: bool, device: Device) -> i
     Ok(link)
 }
 
+fn approve(control: &mut Port, options: &mut Options, timeout: Duration) -> io::Result<bool> {
+    if !options.manual_start {
+        return Ok(true);
+    }
+    let frame: &[u8] = START_OFFER;
+    #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+    let frame = match &options.offer {
+        Some(offer) => offer.frame()?,
+        None => frame,
+    };
+    control
+        .write_all(frame)
+        .map_err(stage("send start offer"))?;
+    let byte = control
+        .read_byte_until(Instant::now() + timeout)
+        .map_err(stage("wait for manual start"))?;
+    if byte == 0 {
+        return Ok(false);
+    }
+    #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+    if let Some(offer) = &mut options.offer {
+        options.program = offer.select(byte)?;
+        return Ok(true);
+    }
+    match byte {
+        0x01 => Ok(true),
+        START_UNSUPPORTED => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "enable --manual-start on the VM worker as well as the bridge",
+        )),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid manual start byte",
+        )),
+    }
+}
+
 // None means the host explicitly cancelled, not a transport failure.
 fn handshake(
     control: &mut Port,
-    options: &Options,
+    options: &mut Options,
     start_timeout: Duration,
 ) -> io::Result<Option<Link>> {
     if options.source == Source::Virtio {
-        if options.manual_start {
-            control
-                .write_all(START_OFFER)
-                .map_err(stage("send start offer"))?;
-            match control
-                .read_byte_until(Instant::now() + start_timeout)
-                .map_err(stage("wait for manual start"))?
-            {
-                0x01 => (),
-                0x00 => return Ok(None),
-                START_UNSUPPORTED => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        "enable --manual-start on the VM worker as well as the bridge",
-                    ));
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        "invalid manual start byte",
-                    ));
-                }
-            }
+        if !approve(control, options, start_timeout)? {
+            return Ok(None);
         }
         control
             .write_all(options.device.greeting())
@@ -519,7 +557,10 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
     unprivileged()?;
     #[cfg(feature = "game-session")]
     game::offline()?;
-    if matches!(options.keymap, Some(Keymap::Panel(_))) {
+    let single_panel = matches!(options.keymap, Some(Keymap::Panel(_)));
+    #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+    let single_panel = single_panel && options.offer.is_none();
+    if single_panel {
         panel_program(&options.program)?;
     }
     let keymap = || {
@@ -562,7 +603,7 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
             }
         }
     }
-    let Some(link) = handshake(&mut control, &options, START_TIMEOUT)? else {
+    let Some(link) = handshake(&mut control, &mut options, START_TIMEOUT)? else {
         eprintln!("cocoa-way-bridge: host cancelled manual start; no application launched");
         return Ok(ExitCode::from(2));
     };
@@ -612,6 +653,10 @@ fn slot_options(
     } else {
         Capacity::Small
     };
+    #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+    if args.peek().is_some_and(|verb| verb == "offer") {
+        return Err(invalid("panel choices cannot use a staging slot"));
+    }
     let mut options = parse(args)?;
     if options.private_display {
         return Err(invalid(
@@ -645,6 +690,14 @@ fn main() -> ExitCode {
         match args[0].to_str() {
             Some("--help") => {
                 println!("{USAGE}");
+                #[cfg(all(
+                    target_os = "linux",
+                    feature = "panel-keymap",
+                    not(feature = "game-session")
+                ))]
+                println!(
+                    "Panel kit: cocoa-way-bridge offer [--layout us|gb|de|fr] /absolute/program [...]. Offer 1-8 local applications without arguments for one selection."
+                );
                 return ExitCode::SUCCESS;
             }
             Some("--capabilities") => {
@@ -661,7 +714,7 @@ fn main() -> ExitCode {
                     .map(Layout::name)
                     .collect();
                 println!(
-                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_layouts":{2:?},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
+                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_choices":{1},"panel_layouts":{2:?},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
                     cfg!(target_os = "linux"),
                     cfg!(all(target_os = "linux", feature = "panel-keymap")),
                     layouts
@@ -673,6 +726,11 @@ fn main() -> ExitCode {
     }
     let result = match args.first().and_then(|s| s.to_str()) {
         Some("check") => check_panel(&args[1..]),
+        #[cfg(all(feature = "panel-keymap", not(feature = "game-session")))]
+        Some("offer") => unprivileged()
+            .and_then(|()| parse(args.into_iter()))
+            .and_then(run)
+            .map_err(|e| io::Error::new(e.kind(), "panel offer failed")),
         #[cfg(all(feature = "app-slot", target_os = "linux"))]
         Some("slot-lab") if !cfg!(feature = "game-session") => run_slot(&args[1..]),
         _ => parse(args.into_iter()).and_then(run),

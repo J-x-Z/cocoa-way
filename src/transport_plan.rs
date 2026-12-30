@@ -260,6 +260,12 @@ fn viewer_kit() -> Value {
         "panel_preview":"If limits.surface_viewer and limits.bridge_media are true in the installed Developer Preview, use its Virtual Machines panel directly. A separate kit is not needed.",
         "panel":"Run cocoa-way from the printed kit directory. Virtual Machines > Start + App Windows (ARM64 Linux disk boot). Open Console, request one app in Linux, then Allow Once or Skip Request on that VM. Receive Next App appears after release. No clipboard, sound or app catalog on this boot path.",
         "panel_guest":"./cocoa-way-bridge app /absolute/program",
+        "panel_choices":{
+            "require":"Use only when limits.viewer_choices and the Linux bridge's panel_choices are true. Otherwise use panel_guest for a single app.",
+            "guest":"./cocoa-way-bridge offer /absolute/first /absolute/second",
+            "scope":"As a regular Linux user, offer 1 to 8 installed executables with distinct simple filenames and no arguments. Names are supplied by Linux. In Virtual Machines choose one app to allow once, or Skip Request. The selection expires when the request ends.",
+            "mcp_launch":false
+        },
         "panel_animation":"./cocoa-way-bridge app --paced /absolute/program",
         "panel_motion":"./cocoa-way-bridge app --paired-motion /absolute/program",
         "panel_window":"./cocoa-way-bridge app --window-state /absolute/program",

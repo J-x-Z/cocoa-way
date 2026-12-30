@@ -23,6 +23,7 @@ pub(crate) enum ViewerPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewerAction {
     Accept,
+    Pick(u8),
     Skip,
     Rearm,
 }
@@ -36,16 +37,27 @@ pub(super) fn check_boot(entry: &Entry) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct Snapshot {
     phase: ViewerPhase,
     round: u64,
+    choices: Option<Vec<String>>,
+}
+
+// Rows and requests derive Debug. Guest labels belong only in the local picker.
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.phase.fmt(f)
+    }
 }
 
 impl Snapshot {
     fn allows(&self, action: ViewerAction) -> bool {
         match action {
-            ViewerAction::Accept | ViewerAction::Skip => self.phase == ViewerPhase::Offered,
+            ViewerAction::Accept => self.phase == ViewerPhase::Offered && self.choices.is_none(),
+            ViewerAction::Pick(index) => self.phase == ViewerPhase::Offered
+                && self.choices.as_ref().is_some_and(|names| usize::from(index) < names.len()),
+            ViewerAction::Skip => self.phase == ViewerPhase::Offered,
             ViewerAction::Rearm => self.phase == ViewerPhase::Released && self.round < u64::MAX,
         }
     }
@@ -61,6 +73,10 @@ impl Row {
 
     pub(crate) fn viewer_phase(&self) -> Option<ViewerPhase> {
         Some(self.current_viewer()?.phase)
+    }
+
+    pub(crate) fn viewer_choices(&self) -> Option<&[String]> {
+        self.current_viewer()?.choices.as_deref()
     }
 
     pub(crate) fn viewer_request(&self, action: ViewerAction) -> Option<Request> {
@@ -80,6 +96,8 @@ struct Wire {
     #[serde(default, deserialize_with = "present")]
     viewer_offer: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    viewer_choices: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
     viewer_retry_round: Option<NonZeroU64>,
     #[serde(default)]
     viewer_notice: bool,
@@ -87,6 +105,16 @@ struct Wire {
 
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
+}
+
+fn valid_choices(names: &[String]) -> bool {
+    (1..=8).contains(&names.len()) && names.iter().enumerate().all(|(i, name)| {
+        let bytes = name.as_bytes();
+        (1..=48).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+            && !names[..i].iter().any(|other| name.eq_ignore_ascii_case(other))
+    })
 }
 
 // Deserialize diagnostics independently of the approval protocol. Malformed
@@ -171,10 +199,16 @@ impl Report {
             (ViewerPhase::Offered, _) | (_, Some(_)) => return None,
             _ => {}
         }
+        if let Some(names) = &wire.viewer_choices
+            && (phase != ViewerPhase::Offered || !valid_choices(names))
+        {
+            return None;
+        }
         Some(Self {
             snapshot: Arc::new(Snapshot {
                 phase,
                 round: round.get(),
+                choices: wire.viewer_choices,
             }),
             counters: match phase {
                 ViewerPhase::Accepted | ViewerPhase::Released => serde_json::from_slice(line).ok(),
@@ -189,15 +223,22 @@ impl Report {
 pub(super) struct Viewer {
     round: u64,
     floor: ViewerPhase,
+    choices_at_boot: bool,
+    choices_enabled: bool,
+    // Retain the binding, not permission to click, across pause and command rejection.
+    offered: Option<(String, Arc<Snapshot>)>,
     pending: Option<ViewerAction>,
     current: Option<Report>,
 }
 
 impl Viewer {
-    pub(super) fn initial(boot: Boot) -> Option<Self> {
+    pub(super) fn initial(boot: Boot, choices_enabled: bool) -> Option<Self> {
         (boot == Boot::Viewer).then_some(Self {
             round: 0,
             floor: ViewerPhase::Waiting,
+            choices_at_boot: choices_enabled,
+            choices_enabled,
+            offered: None,
             pending: None,
             current: None,
         })
@@ -211,6 +252,20 @@ impl Viewer {
         self.current.as_ref()?.counters
     }
 
+    // Re-probing can revoke a picker, never upgrade a running legacy helper.
+    // Return true only when this session needs a fresh status report.
+    pub(super) fn refresh_choices(&mut self, supported: bool) -> bool {
+        let enabled = self.choices_at_boot && supported;
+        if self.choices_enabled == enabled {
+            return false;
+        }
+        self.choices_enabled = enabled;
+        if !enabled && self.current.as_ref().is_some_and(|r| r.snapshot.choices.is_some()) {
+            self.current = None;
+        }
+        enabled
+    }
+
     pub(super) fn update(&mut self, mut next: Option<Report>) {
         // Missing/invalid fields or a pause revoke the snapshot, not the
         // progress watermark. A late offer cannot undo a successful send.
@@ -221,6 +276,7 @@ impl Viewer {
                 // Consume the marker so the following status keeps the new token.
                 if snapshot.round != self.round
                     || !self.pending.is_some_and(|action| snapshot.allows(action))
+                    || self.offered.as_ref().map(|(ticket, _)| ticket) != report.offer.as_ref()
                 {
                     return;
                 }
@@ -234,11 +290,25 @@ impl Viewer {
             {
                 return;
             }
+            if let Some(ticket) = &report.offer {
+                // The same ticket cannot change order or switch to/from legacy start.
+                if (snapshot.choices.is_some() && !self.choices_enabled)
+                    || self.offered.as_ref().is_some_and(|(old, bound)| old == ticket && bound != snapshot)
+                {
+                    self.current = None;
+                    return;
+                }
+                if self.offered.as_ref().is_none_or(|(old, _)| old != ticket) {
+                    self.offered = Some((ticket.clone(), snapshot.clone()));
+                }
+            } else {
+                self.offered = None;
+            }
             self.pending = None;
             self.round = snapshot.round;
             self.floor = snapshot.phase;
         }
-        // The phase, round and ticket determine token identity, not metrics.
+        // The phase, round, ticket and ordered choices determine identity, not metrics.
         if let (Some(old), Some(new)) = (&mut self.current, &next) {
             old.counters = new.counters;
         }
@@ -263,6 +333,9 @@ impl Viewer {
         let (command, floor) = match (action, &current.offer) {
             (ViewerAction::Accept, Some(ticket)) => {
                 (format!("viewer-start {ticket}"), ViewerPhase::Accepted)
+            }
+            (ViewerAction::Pick(index), Some(ticket)) => {
+                (format!("viewer-pick {ticket} {index}"), ViewerPhase::Accepted)
             }
             (ViewerAction::Skip, Some(ticket)) => {
                 (format!("viewer-skip {ticket}"), ViewerPhase::Draining)

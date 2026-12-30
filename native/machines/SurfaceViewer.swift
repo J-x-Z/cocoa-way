@@ -10,6 +10,7 @@ struct SurfaceViewer {
     private let channels: [GuestChannel]
     private let viewer: BundleFile
     private let options: SurfaceOptions
+    let allowsChoices: Bool
 
     private static var appContents: URL? {
         guard let bin = Bundle.main.executableURL?.deletingLastPathComponent(),
@@ -62,6 +63,8 @@ struct SurfaceViewer {
          catalog: GuestChannel?) throws {
         self.viewer = viewer
         self.options = options
+        allowsChoices = SurfaceOfferFrame.supportsChoices && options.bridgeMedia && options.manualStart &&
+            options.onDemand && !options.playback && options.clipboard == .off && catalog == nil
         if options.playback { try GuestChannel.attachPlayback(to: config) }
         channels = try GuestChannel.attachDisplay(to: config, text: options.clipboard != .off, catalog: catalog)
     }

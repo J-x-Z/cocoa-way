@@ -1616,6 +1616,8 @@ mod tests {
             assert_eq!(viewer["requires_local_confirmation"], true);
             assert_eq!(viewer["mcp_can_approve"], false);
             assert_eq!(viewer["panel_guest"], "./cocoa-way-bridge app /absolute/program");
+            assert_eq!(viewer["panel_choices"]["mcp_launch"], false);
+            assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");
             assert!(viewer["panel_animation"].as_str().unwrap().contains("app --paced /absolute/program"));
             assert!(viewer["panel_motion"].as_str().unwrap().contains("app --paired-motion /absolute/program"));
             assert!(viewer["panel_window"].as_str().unwrap().contains("app --window-state /absolute/program"));

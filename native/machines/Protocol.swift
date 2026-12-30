@@ -45,7 +45,10 @@ enum ProtocolIO {
             #if SURFACE_KIT && arch(arm64)
             if (try? SurfaceViewer.executable()) != nil {
                 event["surface_viewer"] = true
-                if (try? SurfaceViewer.toolsDisk()) != nil { event["bridge_media"] = true }
+                if (try? SurfaceViewer.toolsDisk()) != nil {
+                    event["bridge_media"] = true
+                    if SurfaceOfferFrame.supportsChoices { event["viewer_choices"] = true }
+                }
             }
             #endif
         case .failure(let error):
@@ -76,7 +79,7 @@ enum ProtocolIO {
                        shutdownRequested: Bool = false, installPercent: Int? = nil,
                        preparedInodes: [UInt64]? = nil,
                        guestCatalog: GuestCatalogState? = nil, viewerOffer: String? = nil,
-                       viewerPhase: String? = nil, viewerRound: UInt64? = nil,
+                       viewerChoices: [String]? = nil, viewerPhase: String? = nil, viewerRound: UInt64? = nil,
                        viewerCounters: [UInt64]? = nil,
                        viewerNotice: Bool = false, viewerRetryRound: UInt64? = nil,
                        windowsGraphics: String? = nil, windowsD3D12: String? = nil,
@@ -98,7 +101,12 @@ enum ProtocolIO {
                 if media == .dataISO { event["data_iso_attached"] = true }
                 if media == .installerOnce { event["installer_once"] = true }
             }
-            if let viewerOffer { event["viewer_offer"] = viewerOffer }
+            if let viewerOffer {
+                event["viewer_offer"] = viewerOffer
+                if state == "running", viewerPhase == "offered", viewerRound != nil, let viewerChoices {
+                    event["viewer_choices"] = viewerChoices
+                }
+            }
             if viewerNotice { event["viewer_notice"] = true }
             if let viewerRetryRound { event["viewer_retry_round"] = viewerRetryRound }
             if let viewerPhase, let viewerRound {

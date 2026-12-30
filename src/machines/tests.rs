@@ -1103,6 +1103,7 @@ fn viewer_event(fields: &str) -> worker::Event {
 }
 
 const OFFER: &str = r#""viewer_phase":"offered","viewer_round":37,"viewer_offer":"0123456789ABCDEF""#;
+const CHOICES: &str = r#""viewer_choices":["First-1","Second.app"]"#;
 
 fn viewer_entry() -> Entry {
     serde_json::from_value(serde_json::json!({
@@ -1117,7 +1118,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
     let mut probe = serde_json::json!({"arch":"arm64","min_cpus":1,"max_cpus":8,
         "min_memory_mib":512,"max_memory_mib":8192});
     let limits: Limits = serde_json::from_value(probe.clone()).unwrap();
-    assert!(!limits.surface_viewer && !limits.bridge_media);
+    assert!(!limits.surface_viewer && !limits.bridge_media && !limits.viewer_choices);
     probe["surface_viewer"] = true.into();
     assert!(serde_json::from_value::<Limits>(probe).unwrap().surface_viewer);
     let mut owner = Owner {
@@ -1136,7 +1137,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
         let line = format!("{{\"state\":\"running\",{OFFER}}}\n");
         let event = worker::read_event(&mut line.as_bytes(), boot, "arm64", false).unwrap().unwrap();
         assert!(event.viewer.is_none());
-        assert!(viewer::Viewer::initial(boot).is_none());
+        assert!(viewer::Viewer::initial(boot, false).is_none());
     }
     for state in [
         r#""state":"paused""#, r#""state":"stopping""#, r#""state":"failed""#,
@@ -1199,7 +1200,7 @@ fn malformed_viewer_fields_revoke_only_the_offer() {
                 "0123456789ABCDEG", "0123456789ABCDE ", r#"0123456789ABCDE\n"#] {
         assert!(viewer_event(&OFFER.replace("0123456789ABCDEF", bad)).viewer.is_none(), "{bad}");
     }
-    let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     viewer.update(viewer_event(OFFER).viewer);
     let expired = viewer.snapshot().unwrap();
     viewer.update(viewer_event(r#""viewer_phase":false"#).viewer);
@@ -1209,9 +1210,119 @@ fn malformed_viewer_fields_revoke_only_the_offer() {
 }
 
 #[test]
+fn viewer_choices_require_a_capable_viewer_and_strict_offered_basenames() {
+    let mut probe = probe_limits();
+    probe["surface_viewer"] = true.into();
+    probe["viewer_choices"] = true.into();
+    assert!(!Limits::from_probe(probe.clone()).unwrap().viewer_choices);
+    probe["bridge_media"] = true.into();
+    let caps = Limits::from_probe(probe.clone()).unwrap();
+    assert_eq!(caps.viewer_choices, caps.arch == "arm64");
+    probe["viewer_choices"] = serde_json::Value::Null;
+    assert!(Limits::from_probe(probe).is_err());
+
+    let fields = format!(r#"{OFFER},{CHOICES}"#);
+    let mut legacy = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
+    assert!(!legacy.refresh_choices(true));
+    legacy.update(viewer_event(&fields).viewer);
+    assert!(legacy.snapshot().is_none());
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+    viewer.update(viewer_event(OFFER).viewer);
+    let plain = viewer.snapshot().unwrap();
+    assert!(viewer.send(&plain, ViewerAction::Pick(0), |_| panic!("legacy")).is_err());
+    for bad in [
+        "null", "true", "[]", "{}", r#""App""#, r#"[null]"#, r#"["a",1]"#,
+        r#"[""]"#, r#"[".hidden"]"#, r#"["_app"]"#, r#"["-a"]"#, r#"["+a"]"#,
+        r#"["a/b"]"#, r#"["a\\b"]"#, r#"["a b"]"#, r#"["a\n"]"#, r#"["a\u0000"]"#,
+        r#"["aé"]"#, r#"["One","Two","oNE"]"#, r#"["1","2","3","4","5","6","7","8","9"]"#,
+        &format!(r#"["{}"]"#, "a".repeat(49)),
+    ] {
+        assert!(viewer_event(&format!(r#"{OFFER},"viewer_choices":{bad}"#)).viewer.is_none());
+    }
+    assert!(viewer_event(&format!("{fields},{CHOICES}")).viewer.is_none());
+    for phase in ["waiting", "accepted", "draining", "released"] {
+        let other = format!(r#""viewer_phase":"{phase}","viewer_round":37,{CHOICES}"#);
+        assert!(viewer_event(&other).viewer.is_none());
+    }
+    let single = format!(r#"{OFFER},"viewer_choices":["{}"]"#, "A".repeat(48));
+    viewer = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+    viewer.update(viewer_event(&single).viewer);
+    let token = viewer.snapshot().unwrap();
+    viewer.send(&token, ViewerAction::Pick(0), |cmd| {
+        assert_eq!(cmd, "viewer-pick 0123456789ABCDEF 0");
+        Ok(())
+    }).unwrap();
+    let eight = format!(r#"{OFFER},"viewer_choices":["0._+-","1","2","3","4","5","6","7"]"#);
+    viewer = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+    viewer.update(viewer_event(&eight).viewer);
+    let token = viewer.snapshot().unwrap();
+    assert!(viewer.send(&token, ViewerAction::Pick(8), |_| panic!("overflow")).is_err());
+    viewer.send(&token, ViewerAction::Pick(7), |cmd| {
+        assert_eq!(cmd, "viewer-pick 0123456789ABCDEF 7");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn viewer_pick_binds_ticket_and_order_and_retries_only_after_explicit_rejection() {
+    use ViewerAction::*;
+    let offer = format!("{OFFER},{CHOICES}");
+    let reordered = format!(r#"{OFFER},"viewer_choices":["Second.app","First-1"]"#);
+    let replaced = offer.replace("ABCDEF", "000001");
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+    viewer.update(viewer_event(&offer).viewer);
+    let revoked = viewer.snapshot().unwrap();
+    assert!(!viewer.refresh_choices(false));
+    assert!(viewer.snapshot().is_none());
+    viewer.update(viewer_event(&offer).viewer);
+    assert!(viewer.snapshot().is_none());
+    assert!(viewer.refresh_choices(true));
+    assert!(!viewer.refresh_choices(true));
+    assert!(viewer.snapshot().is_none());
+    viewer.update(viewer_event(&offer).viewer);
+    assert!(viewer.send(&revoked, Pick(0), |_| panic!("revoked capability")).is_err());
+    let old = viewer.snapshot().unwrap();
+    for changed in [reordered.as_str(), OFFER] {
+        viewer.update(viewer_event(changed).viewer);
+        assert!(viewer.snapshot().is_none());
+    }
+    viewer.update(viewer_event(&offer).viewer);
+    assert!(viewer.send(&old, Pick(0), |_| panic!("revoked")).is_err());
+    let old = viewer.snapshot().unwrap();
+    viewer.update(viewer_event(&replaced).viewer);
+    assert!(viewer.send(&old, Pick(0), |_| panic!("replaced")).is_err());
+
+    for (action, command) in [(Pick(1), "viewer-pick 0123456789ABCDEF 1"), (Skip, "viewer-skip 0123456789ABCDEF")] {
+        let mut viewer = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+        viewer.update(viewer_event(&offer).viewer);
+        let first = viewer.snapshot().unwrap();
+        viewer.update(viewer_event(&offer).viewer);
+        for invalid in [Accept, Pick(2), Pick(255), Rearm] {
+            assert!(viewer.send(&first, invalid, |_| panic!("invalid action")).is_err());
+        }
+        viewer.send(&first, action, |cmd| {
+            assert_eq!(cmd, command);
+            Ok(())
+        }).unwrap();
+        viewer.update(None);
+        viewer.update(viewer_event(&offer).viewer);
+        for stale in [replaced.as_str(), reordered.as_str(), OFFER] {
+            viewer.update(viewer_event(&format!(r#"{stale},"viewer_retry_round":37"#)).viewer);
+            assert!(viewer.snapshot().is_none());
+        }
+        viewer.update(viewer_event(&format!(r#"{offer},"viewer_retry_round":37"#)).viewer);
+        let fresh = viewer.snapshot().unwrap();
+        viewer.update(viewer_event(&offer).viewer);
+        assert!(viewer.send(&first, action, |_| panic!("stale click")).is_err());
+        viewer.send(&fresh, action, |_| Ok(())).unwrap();
+        assert!(viewer.send(&fresh, action, |_| panic!("double click")).is_err());
+    }
+}
+
+#[test]
 fn viewer_commands_are_single_use_and_rearm_only_the_next_round() {
     use ViewerAction::*;
-    let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     let offer = || viewer_event(OFFER).viewer;
     let released = || viewer_event(r#""viewer_phase":"released","viewer_round":37"#).viewer;
     let next = || viewer_event(&OFFER.replace("37", "38")).viewer;
@@ -1272,7 +1383,7 @@ fn viewer_resume_retries_only_the_declined_action_and_requires_another_click() {
     use ViewerAction::*;
     let retry = format!(r#"{OFFER},"viewer_retry_round":37"#);
     for action in [Accept, Skip] {
-        let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+        let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
         viewer.update(viewer_event(OFFER).viewer);
         let old = viewer.snapshot().unwrap();
         viewer.send(&old, action, |_| Ok(())).unwrap();
@@ -1302,7 +1413,7 @@ fn viewer_only_retries_an_explicitly_rejected_pending_rearm_with_a_fresh_snapsho
     use ViewerAction::Rearm;
     const RELEASED: &str = r#""viewer_phase":"released","viewer_round":37"#;
     const REJECTED: &str = r#""viewer_phase":"released","viewer_round":37,"viewer_retry_round":37"#;
-    let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     viewer.update(viewer_event(REJECTED).viewer);
     assert!(viewer.snapshot().is_none());
     viewer.update(viewer_event(RELEASED).viewer);
@@ -1346,7 +1457,7 @@ fn viewer_counters_never_grant_access_or_replace_a_valid_rearm() {
     let report = |phase: &str, counters: &str| {
         viewer_event(&format!(r#""viewer_phase":"{phase}","viewer_round":2,"viewer_counters":{counters}"#)).viewer
     };
-    let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     viewer.update(report("accepted", LIVE));
     let data = viewer.counters().unwrap().summary(ViewerPhase::Accepted).unwrap();
     assert_eq!(data["seat_ack_rtt_us"]["p95"], 40);
@@ -1380,7 +1491,7 @@ fn viewer_counters_never_grant_access_or_replace_a_valid_rearm() {
 #[test]
 fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     use ViewerAction::*;
-    let mut viewer = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut viewer = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     let event = viewer_event(OFFER);
     assert!(!format!("{event:?}").contains("0123456789ABCDEF"));
     viewer.update(event.viewer);
@@ -1409,29 +1520,57 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     };
     let row = &view.rows[0];
     assert_eq!(row.viewer_phase(), Some(ViewerPhase::Offered));
+    assert!(row.viewer_choices().is_none() && row.viewer_request(Pick(0)).is_none());
     assert!(row.viewer_request(Skip).is_some());
     assert!(row.viewer_request(Rearm).is_none());
     let request = row.viewer_request(Accept).unwrap();
     assert!(!format!("{request:?} {row:?}").contains("0123456789ABCDEF"));
     let Request::Viewer(id, 41, token, Accept) = request else { panic!("wrong session") };
     assert_eq!(id, row.entry.spec.id);
-    let mut restarted = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    let mut restarted = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     restarted.update(viewer_event(OFFER).viewer);
     assert!(restarted.send(&token, Accept, |_| panic!("old boot")).is_err());
     let data = view.summary(true);
     assert_eq!(data["limits"]["surface_viewer"], true);
     assert_eq!(data["machines"][0]["viewer_phase"], "offered");
+    assert!(data["machines"][0].get("viewer_choice_count").is_none());
     assert_eq!(data["attention_required"], false);
     assert!(!view.summary(false).to_string().contains("viewer_phase"));
     let text = data.to_string();
     for omitted in ["viewer_round", "viewer_offer", "0123456789ABCDEF", "/private/", &id.to_string()] {
         assert!(!text.contains(omitted));
     }
+    let limits = view.limits.as_mut().unwrap();
+    limits.bridge_media = true;
+    limits.viewer_choices = true;
+    let mut picker = viewer::Viewer::initial(Boot::Viewer, true).unwrap();
+    let event = viewer_event(&format!("{OFFER},{CHOICES}"));
+    let debug = format!("{event:?}");
+    picker.update(event.viewer);
+    view.rows[0].viewer = picker.snapshot();
+    let row = &view.rows[0];
+    assert_eq!(row.viewer_choices().unwrap(), ["First-1", "Second.app"]);
+    assert!(row.viewer_request(Accept).is_none() && row.viewer_request(Pick(2)).is_none());
+    assert!(row.viewer_request(Skip).is_some());
+    let request = row.viewer_request(Pick(1)).unwrap();
+    let data = view.summary(true);
+    assert_eq!(data["limits"]["viewer_choices"], true);
+    assert_eq!(data["machines"][0]["viewer_choice_count"], 2);
+    let redacted = format!("{debug} {row:?} {request:?} {data} {}", view.summary(false));
+    for private in ["First-1", "Second.app", "0123456789ABCDEF", "viewer-pick"] {
+        assert!(!redacted.contains(private));
+    }
+    assert!(!view.summary(false).to_string().contains("viewer_choice_count"));
+    let Request::Viewer(owner, 41, token, Pick(1)) = request else { panic!("wrong choice") };
+    assert_eq!(owner, id);
+    assert!(restarted.send(&token, Pick(1), |_| panic!("wrong session")).is_err());
     let row = &mut view.rows[0];
     row.state = State::Paused;
+    assert!(row.viewer_choices().is_none() && row.viewer_request(Pick(0)).is_none());
     assert!(row.viewer_request(Accept).is_none());
     row.state = State::Running;
     row.shutdown_requested = true;
+    assert!(row.viewer_choices().is_none());
     assert!(row.viewer_phase().is_none());
     row.shutdown_requested = false;
     let sample = r#"[1,1,10,4,6,120,100,110,7,4,2,3,15,40,90]"#;
@@ -1440,6 +1579,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     row.viewer = viewer.snapshot();
     row.viewer_counters = viewer.counters();
     assert_eq!(row.viewer_phase(), Some(ViewerPhase::Released));
+    assert!(row.viewer_choices().is_none());
     assert!(row.viewer_request(Rearm).is_some());
     assert!(row.viewer_request(Skip).is_none());
     let data = view.summary(true);
@@ -1449,7 +1589,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     assert!(!data.to_string().contains("viewer_counters"));
     assert!(!view.summary(false).to_string().contains("viewer_metrics"));
     let row = &mut view.rows[0];
-    restarted = viewer::Viewer::initial(Boot::Viewer).unwrap();
+    restarted = viewer::Viewer::initial(Boot::Viewer, false).unwrap();
     restarted.update(viewer_event(r#""viewer_phase":"released","viewer_round":18446744073709551615"#).viewer);
     row.viewer = restarted.snapshot();
     assert_eq!(row.viewer_phase(), Some(ViewerPhase::Released));
@@ -1978,10 +2118,11 @@ fn qemu_only_probe_gates_vz_and_selects_the_first_compatible_backend() {
     }
     reply["surface_viewer"] = true.into();
     reply["bridge_media"] = true.into();
+    reply["viewer_choices"] = true.into();
     assert!(Limits::from_probe(reply.clone()).is_err());
     reply["windows_tcg"] = serde_json::json!({"available": true});
     let mut limits = Limits::from_probe(reply).unwrap();
-    assert!(!limits.surface_viewer && !limits.bridge_media);
+    assert!(!limits.surface_viewer && !limits.bridge_media && !limits.viewer_choices);
     assert_eq!(limits.first_supported(), Some(4));
     let vz = limits.vz.as_ref().unwrap();
     assert_eq!(vz.reason.as_deref(), Some("Unsupported virtualization capabilities."));
