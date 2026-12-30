@@ -1,0 +1,91 @@
+{
+  "upstream": {
+    "mesa": "https://github.com/utmapp/mesa/tree/68b837cda82b83e4778f60dc40b471b0545ea9c3",
+    "windows": "https://github.com/microsoft/windows-rs/tree/6698008415a748bef55381f348509b480fead0f5",
+    "assets": "LibreQuake lq_e0m1 BSP and gfx/palette.lmp; see the two required notices",
+    "llvm_mingw": "https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215",
+    "sdk": "AetherLang 0.4.1, x86_64-w64-windows-gnu"
+  },
+  "tools": {
+    "llvm": {
+      "bin/clang": "5b3adae66bf3e36a0aa2e90db47e3456d31bf5f992124fd09ae9119b076e00be",
+      "bin/llvm-readobj": "4a786f42a72227cc39ced53335c1515e887d9ddbbc3365915f867c50208fb5e3",
+      "lib/clang/23/include/stdint.h": "5e0ab094f39830fafd0ecde083d329c423378ff325142a52700b17773977f6c3"
+    },
+    "zig": {
+      "bin/zig": "18fbdb9fb852846f0e91008c5b99c9c18db1115671701c2890bf84a44ddc202d",
+      "lib/zig/libc/include/any-windows-any/windows.h": "e931bc163a9980e71982a522879073f41f934c3d94b423d489ee9f387093899f",
+      "lib/zig/libc/include/any-windows-any/d3d12.h": "2078215064bc7bc73a4ccffb72d0f7073e692f43d5f72c33e134175c9b69841c"
+    },
+    "mingw": {
+      "bin/clang-23": "d63ccd1a8d3215b564e6aee897b5597e39ab87d8efd2addf0b76c72d62b6cf2d",
+      "bin/ld.lld": "a2fe24799325938761909d3f1239e83f7962a2de77b4975afa304b0faa46239c",
+      "bin/llvm-ar": "82de3f323540735008a1699302c78c7b893ec69b6743bb4078ae165f18235afc",
+      "bin/llvm-ranlib": "82de3f323540735008a1699302c78c7b893ec69b6743bb4078ae165f18235afc",
+      "bin/llvm-windres": "f2e3088873746cbd4d0759d9c1258c0fabcef09405642be51e2c9c2af0b0fbee",
+      "x86_64-w64-mingw32/include/windows.h": "27989fe84a308dcc876b5860fafe797030b0b68421ef10da814bc867e3f5e549",
+      "x86_64-w64-mingw32/include/d3d12.h": "3baae1bf3b464d7aa2d9fa49f2c6d9beb32593521ea247e7721d97af71adf045",
+      "x86_64-w64-mingw32/include/dxgi1_4.h": "710da4db6ba519893c94e796604e7ad2614212abfd90c13a85b49e92f2352aac",
+      "x86_64-w64-mingw32/lib/libbcrypt.a": "6f6c23b3f46ee45e56bea34d6574a9e9f709c1330c02be947e3269dcb43ba20b",
+      "x86_64-w64-mingw32/lib/libuser32.a": "6b2bea0a02e6a95bcbb684ff4ede16a4a51c8bd0a55e7e15b81255c4467190bb",
+      "x86_64-w64-mingw32/lib/libshell32.a": "9f6072ade1db50f357fd0830b66c79466548ae4a93ecd6cb08a2c8130af2cbd5",
+      "x86_64-w64-mingw32/lib/libkernel32.a": "4effbdd6ae7fb8f9a3ea87e01dd1c3f4d82e99ff2459cd2db6e4b12fd4796081",
+      "x86_64-w64-mingw32/lib/crt2.o": "57ad1bc6de937f025dbe987d4d470b531be091e2b53dc3f4f3c47449cba6fc8c"
+    },
+    "aether": {
+      "aethc-core": "330d55e3637e857ea9b99d80729e8b93e3e13cd3533d1f96012cad7388d5cdea",
+      "manifest.json": "99e3a83c048915b1d0b03572503fe48b72782d82c2994f25929f5a551249b76b"
+    }
+  },
+  "cmake": "64c16ba19481b4e8fa5fc51afa37a7609128d5e5c10236eb1492d16d22d029c4",
+  "ninja": "48761628046784f59bd789f5a72b88da99205c5849e5d19ae4d317854ae09e83",
+  "mesa": {
+    "count": 381,
+    "sha256": "0cce3bc8c05071bb47e589a9b95b300c91231c95cb9d734d02ba89c3ebd382f4",
+    "files": {
+      "docs/license.rst": "0d1a0472ecc81830e75c20d59b0ea02841e3db21255e0ebad97ab682c54d6615",
+      "src/util/bitscan.h": "af9ddd5e1abb0b89f929d7b11407df714d26ac8538962474b7a3796a4a3b32c5",
+      "src/util/compiler.h": "919661909955445d4a0858f56e0ebaabbcaf8b694f5be8906c987979eeaa4fd0",
+      "src/util/detect.h": "a8ea16b111b4e89830aa9084b7915760e13c8be1e96bc240ae31edab2395439a",
+      "src/util/hash_table.h": "6f15fd9e65e9e6be8f9c6cd497099215e13eea9b0eb8392bb2848b7fbb296f89",
+      "src/util/list.h": "bc9fd7abfdb1f1d5c063a3641cc007e5eb894359fe94278a0648d71b42fb6984",
+      "src/util/ralloc.h": "367cc4b53d8d2a97135e7a443cba670fc0af450ee9026cd21ec47bc517155cec",
+      "src/util/simple_mtx.h": "e0efe2ae0e27477ab412fe62b80dab64d22a8a9e96d9abb59a52dbba2b01241b",
+      "src/util/u_math.h": "39ccfb63ac870f533fc698b1882a33fc59b880dd44c51d4310a13f6b431ee828",
+      "src/util/u_memory.h": "8792266c0d8ef9e9765e29c50217dc2bdcf56c6d31e8c0999459fd851ad90f90",
+      "src/virtio/virtio-gpu/wddm_hw.h": "dd969b574a690daae91fe6c7b72ec83fea4ebacacc3287fffb4425e2be715e78"
+    },
+    "headers": {
+      "src/virtio/neptune/nptunix/npt_unixlib.h": "3e56280bdbcc834cbef0c77747536e86c64d9081207115cf1fbc3e6ea782ba10",
+      "src/virtio/virtio-gpu/virgl_hw.h": "6fdba766bc4cfa3af131de86d2625df60f30f834bf5ab2360d2bd7c76dbe021a",
+      "src/virtio/vtest/vtest_protocol.h": "d1f83473cd0c6c79ab6f17fe04b7ac4540b6a26f52a710bd5d7f763d632d9fa7"
+    }
+  },
+  "windows": {
+    "wdk.rs": "fa249b4a786c8bccc8d3516289517cea605fed2b728f7fb32b9fa82f9a31aba5",
+    "windows-license": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+  },
+  "assets": {
+    "ps.bin": "0e82d1e25d76733f08b39ad67cb028f70999a43296eff169ee887759643feeb5",
+    "root.bin": "6bf2ac5a18ac43276f158bf8f22c4d07ce0ecdff537bfb466271d3d646a01f87",
+    "vs.bin": "322f5f676c55151f4ae2c7533082264687284643f54769c45edcb0d5a41b172b",
+    "map.bin": "1d0bda4abd9de6a31272e611c3f5b2450f041b15db923e91c7e9e699eca363af",
+    "pal.bin": "6b20b5bc4ea965ef1852b05670d043ca16148a0ecad4e63028121c8aebc268fe",
+    "checks.inc": "ac521480ce03750e96c6ddad08d0f548ed9edc5c3f7c8c03e0a0999c278fb162",
+    "poses.inc": "6a1bd0080f3a40f03c708fdc665652aa04249cab8f53813def03ffadca532181"
+  },
+  "notices": {
+    "COPYING": "c3426ae10fd52ab1a3c3d4de4f2fae60543403e3cfd09ae5dc2ec16ae4717d28",
+    "README-IMPORTANT-LICENCE-INFO": "121e4f2bbae888f442be76795c7e1b431bbfce9c7dd968407b4da969ccb50eae"
+  },
+  "reference": {
+    "CW12X.DLL": [
+      1004032,
+      "97f779c3e04bd372ab81d0c6984a9dd6c64353fb8bf4f1b03d0c61d3c81c5940"
+    ],
+    "CWSCENE.EXE": [
+      1824256,
+      "fa28938a185adf022b9361de838817544a16a61c3f9ba29f7591b35bf8309756"
+    ]
+  }
+}
