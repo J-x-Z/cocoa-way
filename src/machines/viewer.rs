@@ -11,6 +11,7 @@ use super::{Boot, Entry, Provider, Request, Row, State};
 use crate::config_file::invalid;
 
 pub(super) const NO_CLIPBOARD: &str = "This VM helper does not support manual clipboard.";
+pub(super) const NO_PLAYBACK: &str = "This VM helper does not support audio output for app windows.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,6 +81,11 @@ impl Row {
     // Host opt-in for this boot only, not a guest acknowledgement or transfer.
     pub(crate) fn viewer_clipboard(&self) -> bool {
         self.active() && self.viewer_clipboard
+    }
+
+    // Playback is a VM-wide device; it outlives individual application windows.
+    pub(crate) fn viewer_playback(&self) -> bool {
+        self.active() && self.viewer_playback
     }
 
     pub(crate) fn viewer_choices(&self) -> Option<&[String]> {
@@ -231,6 +237,7 @@ pub(super) struct Viewer {
     round: u64,
     floor: ViewerPhase,
     pub(super) clipboard: bool,
+    pub(super) playback: bool,
     choices_at_boot: bool,
     choices_enabled: bool,
     // Retain the binding, not permission to click, across pause and command rejection.
@@ -241,13 +248,14 @@ pub(super) struct Viewer {
 
 impl Viewer {
     pub(super) fn initial(boot: Boot, choices_enabled: bool) -> Option<Self> {
-        if boot == Boot::ViewerClipboard && !choices_enabled {
+        if (boot.clipboard() || boot.playback()) && !choices_enabled {
             return None;
         }
         boot.is_viewer().then_some(Self {
             round: 0,
             floor: ViewerPhase::Waiting,
-            clipboard: boot == Boot::ViewerClipboard,
+            clipboard: boot.clipboard(),
+            playback: boot.playback(),
             choices_at_boot: choices_enabled,
             choices_enabled,
             offered: None,

@@ -31,6 +31,7 @@ enum Action {
     StopLocal(Arc<machines::PreviewToken>),
     DataIso(Entry),
     InstallerOnce(Entry),
+    ViewerOptions(Entry),
     EditSetup,
     Import,
     Locate(Entry),
@@ -50,7 +51,7 @@ impl Action {
     fn secondary(&self) -> Option<Secondary> {
         use Request::*;
         match self {
-            Self::DataIso(_) | Self::InstallerOnce(_)
+            Self::DataIso(_) | Self::InstallerOnce(_) | Self::ViewerOptions(_)
             | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
             | Self::Confirm(_, _, _, Start(_, Boot::Installer | Boot::ViewerClipboard)) => Some(Secondary::Boot),
             Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
@@ -1007,6 +1008,12 @@ impl Cards<'_> {
                 self.label(&body, &tr(text), TextStyle::Caption);
             }
         }
+        if row.viewer_playback() {
+            self.label(&body, app_text(
+                "VM-wide audio output on this Mac · No microphone",
+                "整台虚拟机共享 Mac 播放输出 · 无麦克风",
+            ), TextStyle::Caption);
+        }
         if let Some(phase) = row.viewer_phase() {
             self.viewer(&body, row, phase, view);
         }
@@ -1258,7 +1265,12 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                 items.push(("Start + Guest Tools", Action::Send(Request::Start(entry.clone(), Boot::GuestTools))));
                 if view.viewer_available() && entry.spec.arch == "arm64" {
                     items.push(("Start + App Windows", Action::Send(Request::Start(entry.clone(), Boot::Viewer))));
-                    if view.viewer_clipboard_available(row) {
+                    if view.viewer_playback_available(row) {
+                        items.push((
+                            app_text("App Windows Startup Options…", "应用窗口启动选项…"),
+                            Action::ViewerOptions(entry.clone()),
+                        ));
+                    } else if view.viewer_clipboard_available(row) {
                         items.push(("Start + Manual Clipboard…", Action::Confirm(
                             "Enable manual clipboard transfers for this boot?",
                             format!("{name}\n\n{}", tr("Allow transfers for trusted Linux apps only. In a focused app window, Cmd+Shift+V sends Mac text to Linux. Cmd+Shift+C replaces the Mac clipboard with the Linux selection. Add Option for PNG. Nothing syncs automatically.")),
@@ -1323,6 +1335,78 @@ fn send(req: Request) {
 
 fn app_text(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
+}
+
+fn viewer_boot(audio: bool, clipboard: bool) -> Boot {
+    match (audio, clipboard) {
+        (true, clipboard) => Boot::ViewerAudio { clipboard },
+        (false, true) => Boot::ViewerClipboard,
+        (false, false) => Boot::Viewer,
+    }
+}
+
+fn start_viewer_options(entry: Entry) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // AppKit can process navigation and worker updates during the modal loop.
+    let available = || {
+        if crate::lifecycle_producers::GLOBAL.closing() || !panel_is_visible()
+            || *SELECTED_NAV.lock().unwrap() != NAV_MACHINES
+        {
+            return None;
+        }
+        let view = machines::snapshot();
+        let row = view.rows.iter().find(|r| r.entry == entry)?;
+        view.viewer_playback_available(row).then(|| view.viewer_clipboard_available(row))
+    };
+    let Some(offer_clipboard) = available() else { return };
+    let title = format!("{} · {}", entry.spec.name, app_text(
+        "App Windows for This Boot", "应用窗口 · 仅本次启动",
+    ));
+    let boot = unsafe {
+        let options = ui::stack(true, 12., mtm);
+        let width = 380.0_f64;
+        ui::constrain(&options, objc2_app_kit::NSLayoutAttribute::Width, None, width);
+        let option = |name: &str, detail: &str| {
+            let group = ui::stack(true, 2., mtm);
+            let check = NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(name), None, None, mtm,
+            );
+            check.setState(0);
+            let note = ui::wrapping_label(detail, TextStyle::Caption, mtm);
+            let _: () = msg_send![&*note, setPreferredMaxLayoutWidth: width - 4.0];
+            ui::arranged(&group, &check, false);
+            ui::arranged(&group, &note, true);
+            ui::arranged(&options, &group, true);
+            check
+        };
+        let audio = option(
+            app_text("Audio Output", "声音输出"),
+            app_text(
+                "Play all audio from this VM on your Mac until shutdown. No microphone access.",
+                "整台虚拟机的声音由 Mac 播放，直到关机。不使用麦克风。",
+            ),
+        );
+        let clipboard = offer_clipboard.then(|| option(
+            app_text("Manual Clipboard", "手动剪贴板"),
+            app_text(
+                "Only for trusted apps started with --clipboard. In the focused window, Cmd+Shift+V sends Mac text to Linux. Cmd+Shift+C replaces the Mac clipboard with the Linux selection. Add Option for PNG. No automatic sync.",
+                "仅限用 --clipboard 启动的可信应用。窗口聚焦时，Cmd+Shift+V 将 Mac 文本传到 Linux，Cmd+Shift+C 用 Linux 选中的内容替换 Mac 剪贴板。加按 Option 传 PNG，不会自动同步。",
+            ),
+        ));
+        options.setFrame(rect(0., 0., width, options.fittingSize().height.ceil()));
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setAccessoryView(Some(&options));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Start")));
+        if alert.runModal() != 1001 {
+            return;
+        }
+        viewer_boot(audio.state() == 1, clipboard.is_some_and(|check| check.state() == 1))
+    };
+    if available() == Some(offer_clipboard) {
+        send(Request::Start(entry, boot));
+    }
 }
 
 const HEAVEN_TITLE: &str = "Heaven 4.0 Basic · WoW64 · DX11";
@@ -1930,6 +2014,7 @@ pub(super) fn dispatch(tag: usize) {
         }
         Action::ChooseLocalApp => choose_local_app(),
         Action::ChooseHeaven => choose_heaven(),
+        Action::ViewerOptions(entry) => start_viewer_options(entry),
         Action::StopLocal(token) => {
             if confirm(
                 app_text("Stop this app?", "停止此应用？"),
@@ -2504,11 +2589,21 @@ mod setup_tests {
     }
 
     #[test]
+    fn viewer_options_are_independent_and_default_to_plain_windows() {
+        assert_eq!(viewer_boot(false, false), Boot::Viewer);
+        assert_eq!(viewer_boot(false, true), Boot::ViewerClipboard);
+        for clipboard in [false, true] {
+            assert_eq!(viewer_boot(true, clipboard), Boot::ViewerAudio { clipboard });
+        }
+    }
+
+    #[test]
     fn machine_actions_keep_routine_boot_and_recovery_accessible() {
         let entry = linux_entry();
         let start = |boot| Action::Send(Request::Start(entry.clone(), boot)).secondary();
         assert!(start(Boot::Disk).is_none());
         assert!(start(Boot::Viewer).is_none());
+        assert!(matches!(Action::ViewerOptions(entry.clone()).secondary(), Some(Secondary::Boot)));
         assert!(matches!(
             Action::Confirm("", String::new(), "", Request::Start(entry.clone(), Boot::ViewerClipboard)).secondary(),
             Some(Secondary::Boot),

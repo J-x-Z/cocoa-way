@@ -22,11 +22,20 @@ pub(crate) fn panel_choices() -> Value {
 
 pub(crate) fn panel_clipboard() -> Value {
     json!({
-        "require":"Only with limits.viewer_clipboard and bridge panel_clipboard. For this boot use Virtual Machines > More > Start + Manual Clipboard… and confirm for a trusted Linux VM.",
+        "require":"Only with limits.viewer_clipboard and bridge panel_clipboard. For a trusted VM use More > App Windows Startup Options > Manual Clipboard (older kits: More > Start + Manual Clipboard).",
         "guest":"./cocoa-way-bridge app --clipboard /absolute/program",
         "choices":"./cocoa-way-bridge offer --clipboard /absolute/first /absolute/second",
         "transfer":"With the app window focused, Cmd+Shift+V sends text to Linux. Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG. Paste separately in the destination. No automatic sync.",
         "default":false, "mcp_transfer":false
+    })
+}
+
+pub(crate) fn panel_playback() -> Value {
+    json!({
+        "require":"limits.viewer_playback and a stopped ARM64 Linux VM. Choose More > App Windows Startup Options > Audio Output in Virtual Machines.",
+        "scope":"Output for the entire VM until shutdown, even after a skipped or closed app. Use the ordinary app or offer command. No guest flag required.",
+        "diagnose":"viewer_playback_requested reports a boot option, not guest readiness. Check /proc/asound/cards and /proc/asound/pcm in Linux. Requires VirtIO sound (CONFIG_SND_VIRTIO) and a working guest audio stack.",
+        "default":false, "microphone":false, "mcp_enable":false
     })
 }
 
@@ -338,6 +347,7 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                     "panel_decorations":panel_decorations(),
                     "panel_choices":panel_choices(),
                     "panel_clipboard":panel_clipboard(),
+                    "panel_playback":panel_playback(),
                     "panel_animation":"Optional in Linux: ./cocoa-way-bridge app --paced /absolute/program for continuous animation. Omit --paced for typing and browsing.",
                     "panel_motion":"Optional: ./cocoa-way-bridge app --paired-motion /absolute/program on a matching kit. If the focused app asks for lock, F8 captures and Esc releases. Unmatched events use regular motion.",
                     "panel_window":"Optional: ./cocoa-way-bridge app --window-state /absolute/program on a matching kit. Use the Mac window controls to zoom, enter fullscreen or restore. This does not let Linux change Spaces.",

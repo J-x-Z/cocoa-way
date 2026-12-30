@@ -497,6 +497,10 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     let clip = &lab["viewer_kit"]["panel_clipboard"];
     assert_eq!(clip["default"], false);
     assert_eq!(clip["guest"], "./cocoa-way-bridge app --clipboard /absolute/program");
+    let sound = &lab["viewer_kit"]["panel_playback"];
+    assert_eq!(sound["default"], false);
+    assert_eq!(sound["microphone"], false);
+    assert!(sound["diagnose"].as_str().unwrap().contains("CONFIG_SND_VIRTIO"));
     assert_eq!(lab["viewer_kit"]["panel_check"], "./cocoa-way-bridge check /absolute/program");
     let keyboard = &lab["viewer_kit"]["panel_keyboard"];
     assert_eq!(keyboard["default"], "us");

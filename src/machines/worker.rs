@@ -51,6 +51,8 @@ pub(crate) struct Limits {
     #[serde(default)]
     pub viewer_clipboard: bool,
     #[serde(default)]
+    pub viewer_playback: bool,
+    #[serde(default)]
     pub data_iso: bool,
     #[serde(default)]
     pub linux_offline: bool,
@@ -198,6 +200,7 @@ impl Limits {
         }
         limits.viewer_choices = limits.supports_viewer_choices();
         limits.viewer_clipboard &= limits.viewer_choices;
+        limits.viewer_playback &= limits.viewer_choices;
         Ok(limits)
     }
 
@@ -207,6 +210,10 @@ impl Limits {
 
     pub(super) fn supports_viewer_clipboard(&self) -> bool {
         self.viewer_clipboard && self.supports_viewer_choices()
+    }
+
+    pub(super) fn supports_viewer_playback(&self) -> bool {
+        self.viewer_playback && self.supports_viewer_choices()
     }
 
     pub fn availability(&self, provider: Provider, translation: Translation) -> Option<&Availability> {
@@ -339,9 +346,7 @@ impl Helper {
     pub(super) fn run_command(&self, entry: &Entry, boot: Boot, limits: &Limits,
                               media: Option<&SelectedMedia>) -> io::Result<Command> {
         boot.check_provider(entry)?;
-        if boot == Boot::ViewerClipboard && !limits.supports_viewer_clipboard() {
-            return Err(invalid(viewer::NO_CLIPBOARD));
-        }
+        boot.check_options(Some(limits))?;
         if boot == Boot::DataIso && !limits.data_iso {
             return Err(invalid("This VM helper does not support data ISO attachment."));
         }
@@ -371,12 +376,15 @@ impl Helper {
             Boot::Installer => { cmd.arg("--installer"); }
             Boot::GuestTools => { cmd.arg("--guest-tools"); }
             Boot::WindowsDiagnostics => { cmd.arg("--windows-diagnostics"); }
-            Boot::Viewer | Boot::ViewerClipboard => {
+            Boot::Viewer | Boot::ViewerClipboard | Boot::ViewerAudio { .. } => {
                 cmd.arg("--surface-viewer");
-                if boot == Boot::ViewerClipboard {
+                if boot.clipboard() {
                     cmd.args(["--clipboard-text", "--clipboard-png"]);
                 }
                 cmd.arg("--on-demand");
+                if boot.playback() {
+                    cmd.arg("--audio-output");
+                }
                 if limits.bridge_media {
                     cmd.arg("--bridge-media");
                 }

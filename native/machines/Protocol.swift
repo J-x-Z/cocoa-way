@@ -47,7 +47,11 @@ enum ProtocolIO {
                 event["surface_viewer"] = true
                 if (try? SurfaceViewer.toolsDisk()) != nil {
                     event["bridge_media"] = true
-                    if SurfaceOfferFrame.supportsChoices { event["viewer_choices"] = true }
+                    if SurfaceOfferFrame.supportsChoices {
+                        event["viewer_choices"] = true
+                        // VZ output is a boot option, not a guest audio readiness report.
+                        event["viewer_playback"] = true
+                    }
                     if SurfaceViewer.manualClipboard { event["viewer_clipboard"] = true }
                 }
             }

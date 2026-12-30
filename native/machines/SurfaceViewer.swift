@@ -69,9 +69,14 @@ struct SurfaceViewer {
         self.viewer = viewer
         self.options = options
         allowsChoices = SurfaceOfferFrame.supportsChoices && options.bridgeMedia && options.manualStart &&
-            options.onDemand && !options.playback && catalog == nil &&
+            options.onDemand && catalog == nil &&
             (options.clipboard == .off || (Self.manualClipboard && options.clipboard == .textAndPNG))
-        if options.playback { try GuestChannel.attachPlayback(to: config) }
+        if options.playback {
+            guard catalog == nil else {
+                throw WorkerError("Audio output cannot be combined with the guest app catalog.")
+            }
+            try GuestChannel.attachPlayback(to: config)
+        }
         channels = try GuestChannel.attachDisplay(to: config, text: options.clipboard != .off, catalog: catalog)
     }
 
@@ -103,7 +108,7 @@ struct SurfaceViewer {
                 report("Application skipped. Linux is still running.", true)
             case .exited(let status):
                 report(status == 0 ? "Application exited. Linux is still running." :
-                    "Application viewer failed. Check --manual-start and clipboard options on both ends. The VM console remains available.",
+                    "The application window closed unexpectedly. Check the app and bridge for errors in Linux. You can still open the VM console.",
                     status == 0)
             case .released:
                 report("Viewer ports released. Send viewer-rearm to allow another application.", true)

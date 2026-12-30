@@ -1622,6 +1622,9 @@ mod tests {
             assert_eq!(viewer["panel_decorations"]["crop_client_frame"], false);
             assert_eq!(viewer["panel_clipboard"]["mcp_transfer"], false);
             assert!(viewer["panel_clipboard"]["require"].as_str().unwrap().contains("limits.viewer_clipboard"));
+            assert_eq!(viewer["panel_playback"]["mcp_enable"], false);
+            assert_eq!(viewer["panel_playback"]["microphone"], false);
+            assert!(viewer["panel_playback"]["require"].as_str().unwrap().contains("limits.viewer_playback"));
             assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");
             assert!(viewer["panel_animation"].as_str().unwrap().contains("app --paced /absolute/program"));
             assert!(viewer["panel_motion"].as_str().unwrap().contains("app --paired-motion /absolute/program"));

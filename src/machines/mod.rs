@@ -55,11 +55,30 @@ pub(crate) enum Boot {
     WindowsDiagnostics,
     Viewer,
     ViewerClipboard,
+    ViewerAudio { clipboard: bool },
 }
 
 impl Boot {
     fn is_viewer(self) -> bool {
-        matches!(self, Self::Viewer | Self::ViewerClipboard)
+        matches!(self, Self::Viewer | Self::ViewerClipboard | Self::ViewerAudio { .. })
+    }
+
+    fn clipboard(self) -> bool {
+        matches!(self, Self::ViewerClipboard | Self::ViewerAudio { clipboard: true })
+    }
+
+    fn playback(self) -> bool {
+        matches!(self, Self::ViewerAudio { .. })
+    }
+
+    fn check_options(self, limits: Option<&Limits>) -> io::Result<()> {
+        if self.playback() && !limits.is_some_and(Limits::supports_viewer_playback) {
+            return Err(invalid(viewer::NO_PLAYBACK));
+        }
+        if self.clipboard() && !limits.is_some_and(Limits::supports_viewer_clipboard) {
+            return Err(invalid(viewer::NO_CLIPBOARD));
+        }
+        Ok(())
     }
 
     fn check_provider(self, entry: &Entry) -> io::Result<()> {
@@ -73,7 +92,7 @@ impl Boot {
             Boot::WindowsDiagnostics if entry.spec.provider != Provider::WindowsHvf
                 || entry.spec.arch != "arm64" || entry.spec.translation != Translation::Native =>
                 Err(invalid("Windows diagnostics require an ARM64 disk boot.")),
-            Boot::Viewer | Boot::ViewerClipboard => viewer::check_boot(entry),
+            _ if self.is_viewer() => viewer::check_boot(entry),
             _ => Ok(()),
         }
     }
@@ -151,6 +170,7 @@ pub(crate) struct Row {
     viewer: Option<Arc<viewer::Snapshot>>,
     viewer_counters: Option<viewer::Counters>,
     viewer_clipboard: bool,
+    viewer_playback: bool,
     generation: Option<u64>,
 }
 
@@ -563,10 +583,17 @@ impl View {
         self.limits.as_ref().is_some_and(|limits| limits.surface_viewer && limits.arch == "arm64")
     }
 
-    pub(crate) fn viewer_clipboard_available(&self, row: &Row) -> bool {
+    fn can_choose_viewer(&self, row: &Row) -> bool {
         !self.working && row.can_choose_boot() && row.entry.spec.provider == Provider::Linux
-            && self.supports(&row.entry)
-            && self.limits.as_ref().is_some_and(Limits::supports_viewer_clipboard)
+            && row.entry.spec.arch == "arm64" && self.supports(&row.entry)
+    }
+
+    pub(crate) fn viewer_clipboard_available(&self, row: &Row) -> bool {
+        self.can_choose_viewer(row) && self.limits.as_ref().is_some_and(Limits::supports_viewer_clipboard)
+    }
+
+    pub(crate) fn viewer_playback_available(&self, row: &Row) -> bool {
+        self.can_choose_viewer(row) && self.limits.as_ref().is_some_and(Limits::supports_viewer_playback)
     }
 
     pub fn guest_catalog(&self, source: (ProfileId, u64)) -> Option<&GuestCatalog> {
@@ -681,6 +708,8 @@ impl View {
                     "saved_installer_present":r.can_install,
                     "installer_once_available":self.installer_once_available(r),
                     "viewer_clipboard_available":self.viewer_clipboard_available(r),
+                    "viewer_playback_available":self.viewer_playback_available(r),
+                    "viewer_playback_requested":r.viewer_playback(),
                     "data_iso_attached":r.data_iso_attached,
                     "install_percent":r.install_percent,
                     "console_visible":r.console,"shutdown_requested":r.shutdown_requested,
@@ -885,6 +914,7 @@ impl Owner {
                     viewer: None,
                     viewer_counters: None,
                     viewer_clipboard: false,
+                    viewer_playback: false,
                     shutdown_requested: false,
                     console: false,
                     installer: false,
@@ -923,6 +953,7 @@ impl Owner {
                 row.guest_catalog = session.guest_catalog.clone();
                 row.windows_graphics = session.windows_graphics;
                 row.viewer_clipboard = session.viewer.as_ref().is_some_and(|v| v.clipboard);
+                row.viewer_playback = session.viewer.as_ref().is_some_and(|v| v.playback);
                 let viewer = session.viewer.as_ref().filter(|_| viewer_available);
                 row.viewer = viewer.and_then(viewer::Viewer::snapshot);
                 row.viewer_counters = viewer.and_then(viewer::Viewer::counters);
@@ -949,26 +980,24 @@ impl Owner {
     fn boot(&mut self, entry: Entry, boot: Boot, media: Option<worker::SelectedMedia>) -> io::Result<()> {
         self.idle(&entry)?;
         boot.check_provider(&entry)?;
-        if boot == Boot::ViewerClipboard
-            && !self.view.limits.as_ref().is_some_and(Limits::supports_viewer_clipboard)
-        {
-            return Err(invalid(viewer::NO_CLIPBOARD));
-        }
-        if matches!(boot, Boot::InstallerOnce | Boot::ViewerClipboard)
+        boot.check_options(self.view.limits.as_ref())?;
+        let chose_options = boot.clipboard() || boot.playback();
+        if (boot == Boot::InstallerOnce || chose_options)
             && !self.view.rows.iter().any(|row| row.entry == entry && row.can_choose_boot())
         {
             return Err(invalid("The machine state changed. Reload and try again."));
         }
         let limits = if entry.offline
-            || matches!(boot, Boot::DataIso | Boot::InstallerOnce | Boot::ViewerClipboard)
+            || chose_options || matches!(boot, Boot::DataIso | Boot::InstallerOnce)
         {
             // The helper can be replaced while a chooser or confirmation is open.
             let current = self.helper.probe()?;
-            if boot == Boot::ViewerClipboard && !current.supports_viewer_clipboard() {
+            if let Err(error) = boot.check_options(Some(&current)) {
                 if let Some(cached) = self.view.limits.as_mut() {
-                    cached.viewer_clipboard = false;
+                    cached.viewer_clipboard &= current.supports_viewer_clipboard();
+                    cached.viewer_playback &= current.supports_viewer_playback();
                 }
-                return Err(invalid(viewer::NO_CLIPBOARD));
+                return Err(error);
             }
             if entry.offline && !current.linux_offline {
                 if let Some(cached) = self.view.limits.as_mut() {
@@ -1238,6 +1267,7 @@ impl Owner {
                     row.viewer = None;
                     row.viewer_counters = None;
                     row.viewer_clipboard = false;
+                    row.viewer_playback = false;
                     row.install_percent = None;
                     row.issue = failure;
                     if let Ok(info) = row.entry.inspect() {

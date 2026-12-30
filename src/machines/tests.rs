@@ -872,6 +872,7 @@ fn guest_tools_and_viewer_are_separate_one_shot_linux_disk_boots() {
         bridge_media: true,
         viewer_choices: true,
         viewer_clipboard: true,
+        viewer_playback: true,
         ..limits.clone()
     };
     for translation in [Translation::Native, Translation::Rosetta] {
@@ -885,7 +886,8 @@ fn guest_tools_and_viewer_are_separate_one_shot_linux_disk_boots() {
             }
             match boot {
                 Boot::GuestTools => expected.push("--guest-tools".into()),
-                Boot::WindowsDiagnostics | Boot::DataIso | Boot::InstallerOnce | Boot::ViewerClipboard => unreachable!(),
+                Boot::WindowsDiagnostics | Boot::DataIso | Boot::InstallerOnce | Boot::ViewerClipboard
+                | Boot::ViewerAudio { .. } => unreachable!(),
                 Boot::Viewer => expected.extend(["--surface-viewer", "--on-demand", "--manual-start"].map(String::from)),
                 Boot::Installer => expected.push("--installer".into()),
                 Boot::Disk => {}
@@ -906,6 +908,22 @@ fn guest_tools_and_viewer_are_separate_one_shot_linux_disk_boots() {
             "--surface-viewer", "--clipboard-text", "--clipboard-png",
             "--on-demand", "--bridge-media", "--manual-start",
         ].map(std::ffi::OsStr::new)));
+        for clipboard in [false, true] {
+            let boot = Boot::ViewerAudio { clipboard };
+            let cmd = helper.run_command(&entry, boot, &kit, None).unwrap();
+            let mut expected = vec!["--surface-viewer"];
+            if clipboard {
+                expected.extend(["--clipboard-text", "--clipboard-png"]);
+            }
+            expected.extend(["--on-demand", "--audio-output", "--bridge-media", "--manual-start"]);
+            assert!(cmd.get_args().skip(3 + usize::from(translation == Translation::Rosetta))
+                .eq(expected.into_iter().map(std::ffi::OsStr::new)));
+            let session = viewer::Viewer::initial(boot, true).unwrap();
+            assert!(session.playback);
+            assert_eq!(session.clipboard, clipboard);
+            let silent = Limits { viewer_playback: false, ..kit.clone() };
+            assert!(helper.run_command(&entry, boot, &silent, None).is_err());
+        }
     }
     entry.spec.translation = Translation::Native;
     for unsupported in [
@@ -916,12 +934,16 @@ fn guest_tools_and_viewer_are_separate_one_shot_linux_disk_boots() {
         Limits { arch: "x86_64".into(), ..kit.clone() },
     ] {
         assert!(helper.run_command(&entry, Boot::ViewerClipboard, &unsupported, None).is_err());
+        assert!(helper.run_command(&entry, Boot::ViewerAudio { clipboard: true }, &unsupported, None).is_err());
+        let playback = helper.run_command(&entry, Boot::ViewerAudio { clipboard: false }, &unsupported, None);
+        assert_eq!(playback.is_ok(), unsupported.supports_viewer_playback());
     }
     for provider in [Provider::MacOS, Provider::WindowsHvf, Provider::WindowsTcg] {
         entry.spec.provider = provider;
         assert!(helper.run_command(&entry, Boot::GuestTools, &limits, None).is_err());
         assert!(helper.run_command(&entry, Boot::Viewer, &limits, None).is_err());
         assert!(helper.run_command(&entry, Boot::ViewerClipboard, &kit, None).is_err());
+        assert!(helper.run_command(&entry, Boot::ViewerAudio { clipboard: false }, &kit, None).is_err());
     }
     entry.spec.provider = Provider::Linux;
     entry.spec.arch = "x86_64".into();
@@ -1162,6 +1184,10 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
     assert_eq!(owner.action(Request::Start(viewer_entry(), Boot::ViewerClipboard))
         .unwrap_err().to_string(), viewer::NO_CLIPBOARD);
     assert!(viewer::Viewer::initial(Boot::ViewerClipboard, false).is_none());
+    let audio = Boot::ViewerAudio { clipboard: false };
+    assert!(!owner.view.limits.as_ref().unwrap().viewer_playback);
+    assert!(viewer::Viewer::initial(audio, false).is_none());
+    assert_eq!(owner.action(Request::Start(viewer_entry(), audio)).unwrap_err().to_string(), viewer::NO_PLAYBACK);
     assert_eq!(owner.serial, 0);
     for boot in [Boot::Disk, Boot::Installer, Boot::GuestTools] {
         let line = format!("{{\"state\":\"running\",{OFFER}}}\n");
@@ -1244,16 +1270,19 @@ fn viewer_choices_require_a_capable_viewer_and_strict_offered_basenames() {
     let mut probe = probe_limits();
     probe["surface_viewer"] = true.into();
     probe["viewer_clipboard"] = true.into();
+    probe["viewer_playback"] = true.into();
     probe["bridge_media"] = true.into();
     assert!(!Limits::from_probe(probe.clone()).unwrap().viewer_clipboard);
     probe["bridge_media"] = false.into();
     probe["viewer_choices"] = true.into();
     let missing_media = Limits::from_probe(probe.clone()).unwrap();
     assert!(!missing_media.viewer_choices && !missing_media.viewer_clipboard);
+    assert!(!missing_media.viewer_playback);
     probe["bridge_media"] = true.into();
     let caps = Limits::from_probe(probe.clone()).unwrap();
     assert_eq!(caps.viewer_choices, caps.arch == "arm64");
     assert_eq!(caps.viewer_clipboard, caps.viewer_choices);
+    assert_eq!(caps.viewer_playback, caps.viewer_choices);
     probe["viewer_clipboard"] = serde_json::Value::Null;
     assert!(Limits::from_probe(probe.clone()).is_err());
     probe["viewer_clipboard"] = false.into();
@@ -1553,6 +1582,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
             viewer: viewer.snapshot(),
             viewer_counters: viewer.counters(),
             viewer_clipboard: viewer.clipboard,
+            viewer_playback: viewer.playback,
             generation: Some(41),
         }],
         limits: Some(Limits { arch: "arm64".into(), surface_viewer: true, ..Limits::default() }),
@@ -1561,6 +1591,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     let row = &view.rows[0];
     assert_eq!(row.viewer_phase(), Some(ViewerPhase::Offered));
     assert!(!row.viewer_clipboard());
+    assert!(!row.viewer_playback());
     assert!(row.viewer_choices().is_none() && row.viewer_request(Pick(0)).is_none());
     assert!(row.viewer_request(Skip).is_some());
     assert!(row.viewer_request(Rearm).is_none());
@@ -1586,14 +1617,18 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     limits.viewer_choices = true;
     limits.viewer_clipboard = true;
     assert!(!view.rows[0].viewer_clipboard()); // Probing does not change the current boot.
-    let mut picker = viewer::Viewer::initial(Boot::ViewerClipboard, true).unwrap();
+    limits.viewer_playback = true;
+    assert!(!view.rows[0].viewer_playback());
+    let combined = Boot::ViewerAudio { clipboard: true };
+    let mut picker = viewer::Viewer::initial(combined, true).unwrap();
     let line = format!("{{\"state\":\"running\",{OFFER},{CHOICES}}}\n");
-    let event = worker::read_event(&mut line.as_bytes(), Boot::ViewerClipboard, "arm64", false)
+    let event = worker::read_event(&mut line.as_bytes(), combined, "arm64", false)
         .unwrap().unwrap();
     let debug = format!("{event:?}");
     picker.update(event.viewer);
     view.rows[0].viewer = picker.snapshot();
     view.rows[0].viewer_clipboard = picker.clipboard;
+    view.rows[0].viewer_playback = picker.playback;
     let row = &view.rows[0];
     assert!(row.viewer_clipboard());
     assert_eq!(row.viewer_choices().unwrap(), ["First-1", "Second.app"]);
@@ -1604,6 +1639,8 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     assert_eq!(data["limits"]["viewer_choices"], true);
     assert_eq!(data["limits"]["viewer_clipboard"], true);
     assert_eq!(data["machines"][0]["viewer_clipboard_available"], false);
+    assert_eq!(data["machines"][0]["viewer_playback_requested"], true);
+    assert_eq!(data["machines"][0]["viewer_playback_available"], false);
     assert!(data["machines"][0].get("viewer_clipboard").is_none());
     assert_eq!(data["machines"][0]["viewer_choice_count"], 2);
     let redacted = format!("{debug} {row:?} {request:?} {data} {}", view.summary(false));
@@ -1648,9 +1685,11 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
     row.generation = None;
     assert!(row.viewer_phase().is_none());
     assert!(!row.viewer_clipboard());
+    assert!(!row.viewer_playback());
     row.state = State::Stopped;
     assert!(matches!(row.shortcut(true), Some(Request::Start(_, Boot::Disk))));
     assert_eq!(view.summary(true)["machines"][0]["viewer_clipboard_available"], true);
+    assert_eq!(view.summary(true)["machines"][0]["viewer_playback_available"], true);
     view.working = true;
     assert!(!view.viewer_clipboard_available(&view.rows[0]));
     view.working = false;
@@ -1988,6 +2027,7 @@ fn shutdown_request_remains_distinct_from_a_stopped_machine() {
             viewer: None,
             viewer_counters: None,
             viewer_clipboard: false,
+            viewer_playback: false,
             generation: (event.state != State::Stopped).then_some(1),
         };
         let data = View {
@@ -2036,6 +2076,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
             viewer: None,
             viewer_counters: None,
             viewer_clipboard: false,
+            viewer_playback: false,
             generation: None,
         }],
         limits: Some(limits),
