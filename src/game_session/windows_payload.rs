@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 pub(crate) mod assets;
 #[path = "windows_payload/catalog.rs"]
 mod catalog;
+#[path = "windows_payload/graphics.rs"]
+mod graphics;
+pub(crate) use graphics::{Graphics, inspect_graphics};
 
 const ENTRY: &str = "game.exe";
 const MAX_FILES: usize = 2048;
@@ -319,10 +322,16 @@ fn source(root: &File, layout: &Layout<'_>, name: &str) -> io::Result<(File, Met
     Ok((file, meta))
 }
 
-fn check_pe(layout: &Layout<'_>, file: &File, base: u64, size: u64) -> io::Result<()> {
-    let (machine, magic, minimum, error) = match layout {
-        Layout::Selected { .. } => (0x8664, 0x20b, 112, BAD_PE),
-        Layout::Catalog(_) => (0x014c, 0x10b, 96, "Expected an i386 PE32 application."),
+struct PeHeader {
+    optional_offset: u64,
+    optional_bytes: u64,
+    sections: u64,
+}
+
+fn check_pe(x64: bool, file: &File, base: u64, size: u64) -> io::Result<PeHeader> {
+    let (machine, magic, minimum, error) = match x64 {
+        true => (0x8664, 0x20b, 112, BAD_PE),
+        false => (0x014c, 0x10b, 96, "Expected an i386 PE32 application."),
     };
     require(size >= 256, error)?;
     let mut dos = [0; 64];
@@ -345,11 +354,16 @@ fn check_pe(layout: &Layout<'_>, file: &File, base: u64, size: u64) -> io::Resul
             && offset + 24 + optional + sections * 40 <= size
             && word(22) & 0x2002 == 2
             // The WoW64 entry must not be an IMAGE_FILE_SYSTEM image.
-            && (!matches!(layout, Layout::Catalog(_)) || word(22) & 0x1000 == 0)
+            && (x64 || word(22) & 0x1000 == 0)
             && word(24) == magic
             && matches!(word(92), 2 | 3),
         error,
-    )
+    )?;
+    Ok(PeHeader {
+        optional_offset: base + offset + 24,
+        optional_bytes: optional,
+        sections,
+    })
 }
 
 fn executable(bytes: &[u8]) -> bool {
@@ -605,7 +619,7 @@ fn pack_files(
             require(meta.len() == size, bad_pin)?;
         }
         if name == layout.entry() {
-            check_pe(&layout, &file, 0, meta.len())?;
+            check_pe(matches!(layout, Layout::Selected { .. }), &file, 0, meta.len())?;
             entry = Some((total, meta.len()));
         }
         total += meta.len();
@@ -664,7 +678,7 @@ fn pack_files(
         CHANGED,
     )?;
     // Check the actual image too, independent of source timestamp granularity.
-    check_pe(&layout, &input, body + entry_start, entry_len)?;
+    check_pe(matches!(layout, Layout::Selected { .. }), &input, body + entry_start, entry_len)?;
     let sha256 = transfer(&mut input, io::sink(), bytes, &mut buffer, false, &active)?;
     input.rewind()?;
 

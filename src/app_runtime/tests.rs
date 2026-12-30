@@ -207,6 +207,54 @@ fn planner_is_closed_and_conditional() {
 }
 
 #[test]
+fn directx_hints_only_use_complete_mapped_imports() {
+    let base = Path::new("target/qa-app-runtime");
+    fs::create_dir_all(base).unwrap();
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let path = dir.path().join("private-name.exe");
+    let check = |pe: &[u8], expected: &str| {
+        fs::write(&path, pe).unwrap();
+        let value = directx(&path).unwrap();
+        assert_eq!(value["directx_imports"], expected);
+        assert_eq!(value["executed"], false);
+        assert!(!value.to_string().contains("private"));
+    };
+    let mut pe = windows(0x8664, 0x20b);
+    // A raw section past the normal header-only inspection budget.
+    let raw = HEADER_LIMIT + 512;
+    pe.resize(raw + 512, 0);
+    put32(&mut pe, 152 + 108, 16);
+    for (i, n) in [512, 0x3000, 512, raw as u32].into_iter().enumerate() {
+        put32(&mut pe, 392 + 8 + 4 * i, n);
+    }
+    pe[raw + 200..raw + 210].copy_from_slice(b"D3D12.dll\0");
+    pe[raw + 210..raw + 220].copy_from_slice(b"d3d11.DLL\0");
+    check(&pe, "unknown");
+    // API names elsewhere in the image do not count.
+    put32(&mut pe, 152 + 120, 0x3000);
+    put32(&mut pe, 152 + 124, 40);
+    put32(&mut pe, raw + 12, 0x3000 + 200);
+    check(&pe, "dx12");
+    assert!(inspect(&path).unwrap().get("directx_imports").is_none());
+    put32(&mut pe, 152 + 216, 0x3040);
+    put32(&mut pe, 152 + 220, 64);
+    put32(&mut pe, raw + 64, 1);
+    put32(&mut pe, raw + 68, 0x3000 + 210);
+    check(&pe, "both");
+    put32(&mut pe, raw + 12, 0x3000 + 210);
+    check(&pe, "dx11");
+    // Do not guess just from a valid prefix of a malformed directory.
+    put32(&mut pe, raw + 68, 0x31ff);
+    check(&pe, "unknown");
+    put32(&mut pe, raw + 68, u32::MAX);
+    check(&pe, "unknown");
+    put32(&mut pe, 152 + 124, 20);
+    check(&pe, "unknown");
+    fs::write(&path, windows(0xaa64, 0x20b)).unwrap();
+    assert!(directx(&path).is_err());
+}
+
+#[test]
 fn local_inspection_is_bounded_redacted_and_read_only() {
     let scratch = Path::new("target/qa-app-runtime");
     fs::create_dir_all(scratch).unwrap();

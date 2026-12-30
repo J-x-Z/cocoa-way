@@ -32,8 +32,13 @@ Never ask for game files, a local path or credentials through MCP.
 
 For a trusted standalone Windows x64 executable, call `cocoa_way_app_preview`
 with no arguments. Only offer installed DX11 or DX12 entries. The owner
-selects the EXE in Virtual Machines, reviews up to 2,047 data files and
-enters one literal ASCII argument per line. The local CLI form is
+selects the EXE in Virtual Machines, reviews the available API and session
+choices, then adds up to 2,047 data files and one literal ASCII argument
+per line. The local-only `cocoa-wayctl --json app-inspect --directx FILE.exe`
+reports `dx11`, `dx12`, `both` or `unknown` from direct and delay imports.
+This is a hint, not a compatibility check. For both or unknown, use the API
+the application actually needs. No file inspection through MCP.
+The local CLI launch form is
 `cocoa-wayctl app-run [--session] dx11|dx12 EXE` with `--asset RELATIVE_FILE`
 or `--asset-dir SUBFOLDER` under the EXE's directory, then `--` before
 arguments. Only explicitly selected subfolders include visible files

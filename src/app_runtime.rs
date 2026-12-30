@@ -102,6 +102,18 @@ pub(crate) fn regular_file(path: &Path) -> Result<File, &'static str> {
 
 /// Local CLI only. Even failures deliberately omit filenames, OS error text,
 /// file contents, user-supplied identifiers and launch strings.
+pub fn directx(path: &Path) -> Result<Value, String> {
+    let file = regular_file(path)?;
+    use crate::game_session::windows_payload::{Graphics, inspect_graphics};
+    let imports: Graphics = inspect_graphics(&file)
+        .map_err(|_| "Expected a readable standalone Windows x64 executable.")?;
+    Ok(json!({
+        "format":"pe", "arch":"x86_64", "directx_imports":imports,
+        "scope":"direct_and_delay_imports", "compatibility_verified":false,
+        "executed":false
+    }))
+}
+
 pub fn inspect(path: &Path) -> Result<Value, String> {
     let file = regular_file(path)?;
     let mut header = Vec::new();

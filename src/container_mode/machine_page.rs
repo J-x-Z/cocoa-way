@@ -6,6 +6,7 @@ use objc2_foundation::{NSArray, NSURL};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
 use super::*;
+use crate::game_session::windows_payload::Graphics;
 use crate::machines::{self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation};
 use crate::machines::{ViewerAction, ViewerPhase};
 
@@ -25,7 +26,7 @@ enum Action {
     ChooseAppLibrary,
     RestoreAppLibrary,
     ReloadAppLibrary,
-    ChooseLocalApp(bool),
+    ChooseLocalApp,
     ChooseHeaven,
     StopLocal(Arc<machines::PreviewToken>),
     DataIso(Entry),
@@ -441,34 +442,29 @@ impl Cards<'_> {
                 return;
             }
         }
-        let [dx11, dx12] = view.local_modes.map(app_mode_options);
-        let options = match (dx11, dx12) {
-            (Some(a), Some(b)) if a != b => Some(format!("DX11: {a} · DX12: {b}")),
-            (Some(label), _) | (_, Some(label)) => Some(label.to_owned()),
-            _ => None,
+        let api = match view.local_modes.map(|m| m.preview || m.session) {
+            [true, true] => Some("DX11 / DX12"),
+            [true, false] => Some("DX11"),
+            [false, true] => Some("DX12"),
+            [false, false] => None,
         };
-        if let Some(options) = &options {
-            self.label(&body, &format!("Windows x64 · {options}"), TextStyle::Body);
+        if let Some(api) = api {
+            self.label(&body, &format!("Windows x64 · {api}"), TextStyle::Body);
             let long = view.local_modes.iter().any(|m| m.session);
             let short = view.local_modes.iter().any(|m| m.preview);
             self.label(&body, session_note(short, long), TextStyle::Caption);
         }
-        let mut choices = Vec::new();
-        for (dx12, slot) in [false, true].into_iter().zip(&view.local_apps) {
-            let Some(state) = slot else { continue };
-            if let Preview::Finished(stats) = state {
-                self.local_app_result(&body, if dx12 { "DX12" } else { "DX11" }, stats);
+        for (label, slot) in ["DX11", "DX12"].into_iter().zip(&view.local_apps) {
+            if let Some(Preview::Finished(stats)) = slot {
+                self.local_app_result(&body, label, stats);
             }
-            let caption = if dx12 {
-                app_text("Choose DX12 .exe...", "选择 DX12 .exe…")
-            } else {
-                app_text("Choose DX11 .exe...", "选择 DX11 .exe…")
-            };
-            choices.push((caption, Action::ChooseLocalApp(dx12)));
         }
-        self.buttons(&body, choices, enabled);
+        if api.is_some() {
+            let choose = app_text("Choose Windows .exe…", "选择 Windows .exe…");
+            self.buttons(&body, vec![(choose, Action::ChooseLocalApp)], enabled);
+        }
         if let Some(state) = &view.heaven {
-            let limits = if options.is_some() {
+            let limits = if api.is_some() {
                 app_text(
                     "Experimental WoW64 (DX11). Choose the original Windows installation.",
                     "实验性 WoW64（DX11），请选择原版 Windows 安装目录。",
@@ -1429,50 +1425,92 @@ fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
 
 fn app_requirements() -> &'static str {
     app_text(
-        "Choose a standalone Windows x64 .exe, not an installer. You can add data files, subfolders and arguments before running.",
-        "选择独立运行的 Windows x64 .exe，不要选择安装程序。运行前可按需添加数据文件、子目录和参数。",
+        "Choose a standalone Windows x64 .exe, not an installer. Next, choose a mode and optionally add data or arguments.",
+        "请选择独立运行的 Windows x64 .exe，不要选择安装程序。下一步选择运行模式，可按需添加数据和参数。",
     )
 }
 
 fn session_note(preview: bool, session: bool) -> &'static str {
     match (preview, session) {
         (false, true) => app_text(
-            "Runs offline in a Linux VM with audio and optional gamepad input. Changes are discarded on exit.",
-            "在离线 Linux 虚拟机中运行，支持声音和手柄。退出后不保留更改。",
+            "Long session in an offline Linux VM. Audio output and optional gamepad. Changes are discarded on exit.",
+            "离线 Linux 虚拟机长会话，支持音频输出和可选手柄，退出不保存。",
         ),
         (true, false) => app_text(
-            "Runs silently in an offline Linux VM. Changes are discarded on exit.",
-            "在离线 Linux 虚拟机中静音预览。退出后不保留更改。",
+            "Silent preview in an offline Linux VM, up to 78 seconds. Changes are discarded on exit.",
+            "离线 Linux 虚拟机静音预览，最长约 78 秒，退出不保存。",
         ),
-        _ => app_limits(),
+        _ => app_text(
+            "Offline Linux VM, not Windows. Changes are discarded on exit.\nPreview: silent, up to 78 s. Long session: audio output and optional gamepad.",
+            "离线 Linux 虚拟机，非原生 Windows，退出不保存。\n短预览静音，最长约 78 秒。长会话支持音频输出和可选手柄。",
+        ),
     }
-}
-
-fn app_limits() -> &'static str {
-    app_text(
-        "Offline Proton on Linux, not Windows. Changes are discarded on exit. Preview is silent. Long sessions add audio output and an optional gamepad.",
-        "通过离线 Linux 虚拟机中的 Proton 运行，非原生 Windows，退出不保存。短预览静音，长会话可播放声音并可选接入手柄。",
-    )
 }
 
 fn app_mode_name(continuous: bool) -> &'static str {
     if continuous {
         app_text("Long session", "长会话")
     } else {
-        app_text("Preview (up to 78 s)", "短预览（最长约 78 秒）")
+        app_text("Preview", "短预览")
     }
 }
 
-fn app_mode_options(modes: machines::LocalModes) -> Option<&'static str> {
-    match (modes.preview, modes.session) {
-        (true, true) => Some(app_text(
-            "Preview (up to 78 s) or long session",
-            "短预览（最长约 78 秒）或长会话",
-        )),
-        (true, false) => Some(app_mode_name(false)),
-        (false, true) => Some(app_mode_name(true)),
-        (false, false) => None,
+fn app_modes(installed: [machines::LocalModes; 2]) -> Vec<machines::LocalMode> {
+    let mut modes = Vec::with_capacity(4);
+    for (dx12, kits) in [false, true].into_iter().zip(installed) {
+        for continuous in [false, true] {
+            if kits.supports(continuous) {
+                modes.push(machines::LocalMode { dx12, continuous });
+            }
+        }
     }
+    modes
+}
+
+// An explicit import is a hint, never a compatibility check or an API fallback.
+fn app_mode_hint(graphics: Graphics, modes: &[machines::LocalMode]) -> (Option<usize>, &'static str) {
+    let selected = modes.iter().position(|m| matches!(
+        (graphics, m.dx12), (Graphics::Dx11, false) | (Graphics::Dx12, true)
+    ));
+    let hint = match graphics {
+        Graphics::Both => app_text(
+            "The EXE imports both DX11 and DX12. Choose a mode.",
+            "EXE 同时导入 DX11 和 DX12，请手动选择模式。",
+        ),
+        Graphics::Unknown => app_text(
+            "Could not determine the graphics API from this EXE. Choose a mode.",
+            "无法从此 EXE 判断图形接口，请手动选择模式。",
+        ),
+        Graphics::Dx11 if selected.is_none() => app_text(
+            "The EXE imports DX11, but no DX11 runtime is available. Choose manually or cancel.",
+            "EXE 导入了 DX11，但没有可用的 DX11 运行包。请手动选择或取消。",
+        ),
+        Graphics::Dx12 if selected.is_none() => app_text(
+            "The EXE imports DX12, but no DX12 runtime is available. Choose manually or cancel.",
+            "EXE 导入了 DX12，但没有可用的 DX12 运行包。请手动选择或取消。",
+        ),
+        Graphics::Dx11 => app_text(
+            "DX11 import detected. Compatibility not verified.",
+            "检测到 DX11 导入，未验证兼容性。",
+        ),
+        Graphics::Dx12 => app_text(
+            "DX12 import detected. Compatibility not verified.",
+            "检测到 DX12 导入，未验证兼容性。",
+        ),
+    };
+    (selected, hint)
+}
+
+fn app_mode_items(modes: &[machines::LocalMode], manual: bool) -> Vec<(Option<machines::LocalMode>, String)> {
+    let mut items = Vec::with_capacity(modes.len() + 1);
+    if manual {
+        items.push((None, app_text("Choose a mode…", "选择运行模式…").to_owned()));
+    }
+    for &mode in modes {
+        let api = if mode.dx12 { "DX12" } else { "DX11" };
+        items.push((Some(mode), format!("{api} · {}", app_mode_name(mode.continuous))));
+    }
+    items
 }
 
 fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
@@ -1655,42 +1693,30 @@ fn app_text_box(parent: &NSView, frame: NSRect, value: &str, editable: bool, mtm
 }
 
 fn confirm_local_app(
-    dx12: bool,
-    modes: machines::LocalModes,
     app: &mut machines::SelectedApp,
+    graphics: Graphics,
+    modes: &[machines::LocalMode],
     available: impl Fn() -> bool,
     mtm: MainThreadMarker,
-) -> Option<bool> {
-    let question = if dx12 {
-        app_text("Trust this selection and run once with DX12?", "信任所选内容并使用 DX12 运行一次？")
-    } else {
-        app_text("Trust this selection and run once with DX11?", "信任所选内容并使用 DX11 运行一次？")
-    };
+) -> Option<machines::LocalMode> {
     let name = app.exe().file_name()?;
-    let selectable = modes.preview && modes.session;
-    let mut continuous = !modes.preview;
-    let mut details = format!("{name:?}\n\n{}", app_limits());
-    if !selectable {
-        details.push('\n');
-        details.push_str(app_mode_name(continuous));
-    }
+    let (preferred, hint) = app_mode_hint(graphics, modes);
+    let limits = session_note(
+        modes.iter().any(|m| !m.continuous),
+        modes.iter().any(|m| m.continuous),
+    );
+    let details = format!("{name:?}\n{hint}\n\n{limits}");
+    let items = app_mode_items(modes, preferred.is_none());
+    let labels: Vec<_> = items.iter().map(|(_, text)| text.as_str()).collect();
+    let mut selected = preferred.unwrap_or(0);
+    let mut needs_mode = false;
     let mut args = String::new();
     while available() {
         let count = app.assets().len();
-        let list_height = if count > 4 { 136. } else { 62. };
+        let list_height = if count > 4 { 120. } else { 62. };
         let fields = if count == 0 { 86. } else { 118. + list_height };
-        let height = fields + if selectable { 38. } else { 0. };
-        let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., height)) };
-        // Keep the selected mode across Add Files, Clear List and validation retries.
-        let picker = selectable.then(|| {
-            add_popup(
-                &view,
-                rect(0., fields + 6., 440., 30.),
-                &[app_mode_name(false), app_mode_name(true)],
-                usize::from(continuous),
-                mtm,
-            )
-        });
+        let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., fields + 40.)) };
+        let picker = add_popup(&view, rect(0., fields + 8., 440., 30.), &labels, selected, mtm);
         if count != 0 {
             let label = app_text("Data files", "数据文件");
             let total = app_text("total", "合计");
@@ -1716,6 +1742,11 @@ fn confirm_local_app(
         let label = app_text("Optional arguments · one ASCII value per line, no shell", "可选参数 · 每行一个 ASCII 参数，原样传入，不经 shell 解析");
         add_label(&view, label, rect(0., 66., 440., 20.), mtm, TextStyle::Caption);
         let editor = app_text_box(&view, rect(0., 0., 440., 62.), &args, true, mtm);
+        let question = if needs_mode {
+            app_text("Choose a mode before running", "请先选择运行模式")
+        } else {
+            app_text("Trust this selection and run once?", "信任所选内容并运行一次？")
+        };
         let reply = unsafe {
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(question));
@@ -1733,13 +1764,9 @@ fn confirm_local_app(
         if !available() || !matches!(reply, 1001..=1003) {
             return None;
         }
-        if let Some(picker) = picker {
-            continuous = match popup_index(&picker) {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-        }
+        // Keep the selection across Add Data, Clear List and validation retries.
+        selected = usize::try_from(popup_index(&picker)).ok()?;
+        let mode = items.get(selected)?.0;
         let input = unsafe { editor.string() };
         let length: usize = unsafe { msg_send![&*input, length] };
         if length > 8192 + 64 {
@@ -1747,9 +1774,13 @@ fn confirm_local_app(
             return None;
         }
         args = input.to_string();
+        needs_mode = reply == 1001 && mode.is_none();
+        if needs_mode {
+            continue;
+        }
         let result = match reply {
             1001 => match app.set_arguments(&args) {
-                Ok(()) => return (available() && modes.supports(continuous)).then_some(continuous),
+                Ok(()) => return mode.filter(|_| available()),
                 Err(error) => Err(error),
             },
             1002 => match pick_app_data(app, mtm) {
@@ -1841,31 +1872,27 @@ fn choose_heaven() {
     }
 }
 
-fn choose_local_app(dx12: bool) {
+fn choose_local_app() {
     // Every modal loop can deliver shutdown, navigation and worker events.
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let modes = machines::snapshot().local_modes[usize::from(dx12)];
+    let installed = machines::snapshot().local_modes;
+    let modes = app_modes(installed);
+    if modes.is_empty() {
+        return;
+    }
     let available = || {
         let current = machines::snapshot();
         !crate::lifecycle_producers::GLOBAL.closing()
             && panel_is_visible()
             && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
-            && current.local_modes[usize::from(dx12)] == modes
-            && current.can_pick_app(machines::LocalMode {
-                dx12,
-                continuous: !modes.preview,
-            })
+            && current.local_modes == installed
+            && modes.iter().all(|&mode| current.can_pick_app(mode))
     };
     if !available() {
         return;
     }
-    let title = if dx12 {
-        app_text("Choose a DX12 application", "选择 DX12 应用")
-    } else {
-        app_text("Choose a DX11 application", "选择 DX11 应用")
-    };
+    let title = app_text("Choose Windows .exe…", "选择 Windows .exe…");
     let result = machines::choose_local_app(
-        dx12,
         || {
             let path = choose_panel(
                 title,
@@ -1875,7 +1902,7 @@ fn choose_local_app(dx12: bool) {
             )?;
             available().then_some(path)
         },
-        |app| confirm_local_app(dx12, modes, app, available, mtm),
+        |app, graphics| confirm_local_app(app, graphics, &modes, available, mtm),
     );
     if let Err(error) = result
         && !crate::lifecycle_producers::GLOBAL.closing()
@@ -1901,7 +1928,7 @@ pub(super) fn dispatch(tag: usize) {
         Action::ChooseAppLibrary | Action::RestoreAppLibrary | Action::ReloadAppLibrary => {
             change_app_library(action)
         }
-        Action::ChooseLocalApp(dx12) => choose_local_app(dx12),
+        Action::ChooseLocalApp => choose_local_app(),
         Action::ChooseHeaven => choose_heaven(),
         Action::StopLocal(token) => {
             if confirm(
@@ -2364,6 +2391,31 @@ fn checked_setup(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn app_mode_picker_prefers_only_a_matching_import_and_installed_preview() {
+        use machines::{LocalMode, LocalModes};
+        let both = LocalModes { preview: true, session: true };
+        let session = LocalModes { preview: false, session: true };
+        let modes = app_modes([session, both]);
+        assert_eq!(modes, [
+            LocalMode { dx12: false, continuous: true },
+            LocalMode { dx12: true, continuous: false },
+            LocalMode { dx12: true, continuous: true },
+        ]);
+        assert_eq!(app_mode_hint(Graphics::Dx11, &modes).0, Some(0));
+        assert_eq!(app_mode_hint(Graphics::Dx12, &modes).0, Some(1));
+        assert_eq!(app_mode_items(&modes, false)[1].0, Some(modes[1]));
+
+        let only = app_modes([LocalModes::default(), session]);
+        for hint in [Graphics::Both, Graphics::Unknown, Graphics::Dx11] {
+            assert!(app_mode_hint(hint, &only).0.is_none());
+        }
+        let manual = app_mode_items(&only, true);
+        assert_eq!(manual[0].0, None);
+        assert_eq!(manual[1].0, Some(only[0]));
+        assert!(app_modes([LocalModes::default(); 2]).is_empty());
+    }
 
     #[test]
     fn app_library_distinguishes_default_missing_external_offline_and_matching() {

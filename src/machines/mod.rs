@@ -1903,9 +1903,8 @@ pub(crate) fn choose_heaven(
 }
 
 pub(crate) fn choose_local_app(
-    dx12: bool,
     choose: impl FnOnce() -> Option<PathBuf>,
-    confirm: impl FnOnce(&mut SelectedApp) -> Option<bool>,
+    confirm: impl FnOnce(&mut SelectedApp, crate::game_session::windows_payload::Graphics) -> Option<LocalMode>,
 ) -> Result<(), String> {
     if objc2_foundation::MainThreadMarker::new().is_none() || crate::lifecycle_producers::GLOBAL.closing() {
         return Ok(());
@@ -1915,10 +1914,14 @@ pub(crate) fn choose_local_app(
     if app.total_bytes() > crate::game_session::windows_payload::MAX_BYTES {
         return Err(LOCAL_APP_SIZE.into());
     }
-    let Some(continuous) = confirm(&mut app) else {
+    if !app.exe.held_unchanged() {
+        return Err(LOCAL_APP_SELECTION.into());
+    }
+    let hint = crate::game_session::windows_payload::inspect_graphics(&app.exe.file)
+        .map_err(|_| LOCAL_APP_BAD_PE)?;
+    let Some(mode) = confirm(&mut app, hint) else {
         return Ok(());
     };
-    let mode = LocalMode { dx12, continuous };
     if crate::lifecycle_producers::GLOBAL.closing() || !snapshot().can_pick_app(mode) {
         return Ok(());
     }

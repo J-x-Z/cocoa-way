@@ -1379,6 +1379,8 @@ mod tests {
         };
         let app = query("cocoa_way_app_preview", json!({})).unwrap();
         assert_eq!(app["library"]["storage"], "not_checked");
+        assert_eq!(app["graphics_hint"]["mcp_reads_files"], false);
+        assert_eq!(app["graphics_hint"]["auto_run"], false);
         for key in ["vm_started", "network", "mcp_can_launch", "payload_verified", "persistent_disk"] {
             assert_eq!(app[key], false);
         }

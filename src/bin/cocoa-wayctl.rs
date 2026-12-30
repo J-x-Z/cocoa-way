@@ -209,6 +209,9 @@ fn run() -> Result<ControlResponse, String> {
             "--owner-console" if positional == ["game-run", "sopwith", "qa", "windows"] => {
                 positional.push(arguments[index].clone());
             }
+            "--directx" if positional == ["app-inspect"] => {
+                positional.push(arguments[index].clone());
+            }
             option if option.starts_with('-') => {
                 return Err(format!("unknown option: {option}"));
             }
@@ -324,7 +327,8 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
         ("machine-plan", [] | [_]) => runtime_guide::machine(args.first().map(String::as_str))?,
         ("app-plan", []) => runtime_guide::catalog(),
         ("app-plan", [format, arch]) => runtime_guide::plan(format, arch)?,
-        ("app-inspect", [path]) => app_runtime::inspect(path.as_ref())?,
+        ("app-inspect", [path]) if path != "--directx" => app_runtime::inspect(path.as_ref())?,
+        ("app-inspect", [flag, path]) if flag == "--directx" => app_runtime::directx(path.as_ref())?,
         #[cfg(feature = "desktop-seat-lab")]
         ("desktop-seat", [intent]) if intent == "info" => desktop_seat::guide(),
         #[cfg(feature = "desktop-seat-lab")]
@@ -362,7 +366,7 @@ fn print_help() {
         "cocoa-wayctl [--json] [--socket PATH] [--limit N] COMMAND [ARGS...]\n\n\
          Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching external APFS runtime without copying files)\n  app-preview (check matching runtimes and temporary storage; no launch or download)\n  app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Trusted standalone x64 .exe and selected data (512 MiB, 2047 additional files). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline, temporary Linux VM with Proton; no saved changes. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
          Optional local game preview (macOS arm64):\n  game-preview (offline entry check)\n  game-run sopwith play|qa [portable|q2|gamepad] (boots a diskless guest; portable by default; Escape ends play; qa uses synthetic input)\n  In gamepad play, focus the window: P cycles controllers, Return selects, 0 returns to keyboard only.\n  game-run sopwith play|qa windows (private Windows ARM copy; manual console start and shutdown even in qa)\n  game-run sopwith play windows-ready (prewarm the game window; interactive Windows console only)\n  game-run sopwith play|qa windows-direct (local console approval required even in scripted qa)\n  game-run sopwith qa windows --owner-console (developer TTY; inspect frame before each fixed QA action)\n  game-run sopwith qa proton (x64 D3D12 via Proton 11 in a temporary Linux guest; automatic 301-frame check)\n  game-run scene12 play linux-x64-umu (local x64 D3D12 workload via Proton 11 in a temporary offline Linux guest)\n  game-run librequake play|qa (temporary Linux guest; WASD, mouse, Space; quit via the game menu; qa uses a separate scripted viewer)\n  game-run librequake play|qa x64 (FTE for Windows via Proton 11, FEX and DXVK in a temporary offline Linux guest; click and move inside the game, F8 captures the mouse, Esc releases it, F10 quits)\n  game-run librequake qa audio (muted 48 kHz focus/transport check; separate local kit, no playback or capture)\n  game-run librequake qa x64-sustain (dedicated offline 92-step movement and frame pacing check)\n  game-run librequake qa x64-audio (x64 game and muted PCM lane; QA only, no playback or capture)\n\n\
-         Offline commands (no VM startup or installation):\n  machine-plan [PROFILE] (install media, GUI-only read-only data ISO and device limits)\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
+         Offline commands (no VM startup or installation):\n  machine-plan [PROFILE] (install media, GUI-only read-only data ISO and device limits)\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  app-inspect --directx FILE (local x64 PE import hint, no launch)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
          Commands:\n  status\n  debug-snapshot\n  performance\n  clipboard\n  applications\n  sessions (compatibility alias)\n  running\n  displays\n  machines\n  images\n  volumes\n  runtimes\n  tasks\n  environment\n  features\n  diagnostics [APPLICATION]\n  logs APPLICATION\n  open-panel [applications|displays|machines|diagnostics]\n  check APPLICATION\n  launch APPLICATION\n  stop APPLICATION\n  display-create [NAME]\n  display-close NAME\n\n\
          debug-snapshot returns redacted cached status, applications, running, displays and features without subprocess probes or VM startup. performance reports sampled status/display performance and cursor paths, not end-to-end latency or proof of physical presentation. clipboard returns metadata only, never clipboard contents. These three read commands take no selector.\n\n\
          open-panel queues a GUI panel request; its optional page is passed as the selector. Check, launch, stop and display commands also queue actions: acceptance is not completion or success. Inspect status, tasks, running and displays afterward.\n\n\
@@ -749,6 +753,7 @@ fn local_guides_validate_arity_before_any_socket_request() {
     let linux = local("machine-plan", &["linux".into()]).unwrap().unwrap();
     assert_eq!(linux["profiles"][0]["network_policy"]["choices"], serde_json::json!(["nat","offline"]));
     assert!(local("app-inspect", &[]).is_err());
+    assert!(local("app-inspect", &["--directx".into()]).is_err());
     let tcg = local("machine-plan", &["windows-tcg".into()]).unwrap().unwrap();
     assert_eq!(tcg["profiles"][0]["data_iso"]["mcp_can_attach"], false);
     assert_eq!(tcg["profiles"][0]["installer_once"]["requires_local_confirmation"], true);

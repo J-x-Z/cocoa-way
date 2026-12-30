@@ -4,6 +4,32 @@ use serde_json::{Value, json};
 #[path = "game_preview/windows_qa.rs"]
 pub(crate) mod windows_qa;
 
+pub(crate) fn panel_decorations() -> Value {
+    json!({
+        "require":"Linux bridge panel_decorations and a client that negotiates zxdg_decoration_manager_v1 in app or offer mode. Not available with --window-state or --paired-motion.",
+        "mode":"server_side", "crop_client_frame":false
+    })
+}
+
+pub(crate) fn panel_choices() -> Value {
+    json!({
+        "require":"Use only when limits.viewer_choices and the Linux bridge's panel_choices are true. Otherwise use panel_guest for a single app.",
+        "guest":"./cocoa-way-bridge offer /absolute/first /absolute/second",
+        "scope":"As a regular Linux user, offer 1 to 8 installed executables with distinct simple filenames and no arguments. Names are supplied by Linux. In Virtual Machines choose one app to allow once, or Skip Request. The selection expires when the request ends.",
+        "mcp_launch":false
+    })
+}
+
+pub(crate) fn panel_clipboard() -> Value {
+    json!({
+        "require":"Only with limits.viewer_clipboard and bridge panel_clipboard. For this boot use Virtual Machines > More > Start + Manual Clipboard… and confirm for a trusted Linux VM.",
+        "guest":"./cocoa-way-bridge app --clipboard /absolute/program",
+        "choices":"./cocoa-way-bridge offer --clipboard /absolute/first /absolute/second",
+        "transfer":"With the app window focused, Cmd+Shift+V sends text to Linux. Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG. Paste separately in the destination. No automatic sync.",
+        "default":false, "mcp_transfer":false
+    })
+}
+
 pub(crate) fn app_preview(
     entries: crate::game_preview::library::Entries,
     selected: bool,
@@ -50,6 +76,11 @@ pub(crate) fn app_preview(
                    "paired_directory":paired, "readiness":readiness, "storage":space,
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
+        "graphics_hint":{
+            "local_cli":"cocoa-wayctl --json app-inspect --directx FILE.exe",
+            "mcp_reads_files":false, "auto_run":false,
+            "panel":"Choose a Windows .exe and review the available modes. Direct and delay imports can suggest DX11 or DX12, not prove compatibility. For both or unknown, choose the API supported by the program."
+        },
         "dx11":{"pinned_entry":dx11,"driver":"DXVK",
                 "launch":(suggest && dx11).then_some("cocoa-wayctl app-run dx11 FILE.exe")},
         "dx12":{"pinned_entry":dx12,"driver":"VKD3D-Proton",
@@ -304,6 +335,9 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                     "panel":"Check limits.surface_viewer in Virtual Machines. In a paired Developer Preview or the standalone --panel kit, choose Start + App Windows on an installed ARM64 Linux VM.",
                     "preview_build":"For a local build append --surface-kit DIR --surface-kit-sha256 KIT_JSON_SHA256 to native/guest/proton/prepare.py --preview-app with its other required inputs.",
                     "panel_guest":"./cocoa-way-bridge app /absolute/program",
+                    "panel_decorations":panel_decorations(),
+                    "panel_choices":panel_choices(),
+                    "panel_clipboard":panel_clipboard(),
                     "panel_animation":"Optional in Linux: ./cocoa-way-bridge app --paced /absolute/program for continuous animation. Omit --paced for typing and browsing.",
                     "panel_motion":"Optional: ./cocoa-way-bridge app --paired-motion /absolute/program on a matching kit. If the focused app asks for lock, F8 captures and Esc releases. Unmatched events use regular motion.",
                     "panel_window":"Optional: ./cocoa-way-bridge app --window-state /absolute/program on a matching kit. Use the Mac window controls to zoom, enter fullscreen or restore. This does not let Linux change Spaces.",
