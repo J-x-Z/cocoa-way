@@ -97,14 +97,14 @@ def _primary(text, entry):
 
 
 def _launcher(text, entry, pins):
-    marker = '    mv kit/app kit/unused'
+    marker = '    source /host/Ready/cold.sh\n    trial_prepare'
     text = _replace(text, marker, f'''    (cd /host/Ready && sha256sum --quiet --strict -c - <<'CW_WOW'
 {pins["wow64.tar.gz"]}  wow64.tar.gz
 {pins["winewayland.drv"]}  winewayland.drv
 CW_WOW
     ) || fail '32-bit component digest'
     tar --no-same-owner --no-same-permissions --keep-old-files -C kit -xzf /host/Ready/wow64.tar.gz
-    [[ ! -e kit/files/lib/wine/i386-windows/winewayland.drv ]] || fail 'conflicting PE32 driver'
+    [[ ! -e kit/files/lib/wine/i386-windows/winewayland.drv && ! -L kit/files/lib/wine/i386-windows/winewayland.drv ]] || fail 'conflicting PE32 driver'
     install -m 0444 /host/Ready/winewayland.drv kit/files/lib/wine/i386-windows/winewayland.drv
 ''' + marker)
     marker = '    for dll in "$win"/*; do'

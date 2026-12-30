@@ -1,0 +1,436 @@
+Subject: [PATCH] winewayland: retain visible Vulkan parents, virtual SDR and confirmed pointer capture
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+Cocoa-Way changes to ValveSoftware/wine e60892cc2398b0a83c332a2078c7b85e47bdb42b.
+Keep the upstream attribution and license of each modified source file.
+The EDID describes only the matching software output, not a physical monitor.
+
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -443,6 +443,7 @@
+     struct wayland_surface *toplevel_surface;
+     struct wayland_client_surface *client;
+     struct wayland_win_data *data, *toplevel_data;
++    BOOL client_root = FALSE;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+@@ -460,7 +461,19 @@
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+ 
+-    if (!surface)
++    /* Wine may drop the GDI window surface after
++     * vkCreateWin32SurfaceKHR. Do not orphan the visible client in that
++     * case. Let the ordinary xdg path configure and commit the parent. */
++    if (!surface && data->client_surface && toplevel == hwnd && !toplevel_surface && managed)
++    {
++        DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++        DWORD exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
++        client_root = (style & WS_VISIBLE) && !(style & (WS_CHILD | WS_MINIMIZE)) &&
++                      !(exstyle & WS_EX_LAYERED) && !(swp_flags & SWP_HIDEWINDOW) &&
++                      NtUserIsWindowVisible(hwnd);
++    }
++
++    if (!surface && !client_root)
+     {
+         if ((client = data->client_surface))
+         {
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -209,6 +209,19 @@
+                                        void *param, struct output_info *output_info)
+ {
+     struct gdi_monitor monitor = {0};
++    /* Virtual sRGB, zero physical size, no CTA or HDR, no new display modes. */
++    extern BOOL cw_virtual_sdr(struct wayland_output_state *);
++    unsigned char virtual_edid[128] =
++    {
++        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x0e, 0xf6, 0x60, 0x01, 0x00, 0x00, 0x00, 0x00,
++        0xff, 0x88, 0x01, 0x04, 0xa0, 0x00, 0x00, 0x78, 0x06, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
++        0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x62, 0x45, 0x80, 0xa0, 0x70, 0x38, 0x3b, 0x40, 0x30, 0x20,
++        0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x43, 0x57, 0x20,
++        0x56, 0x49, 0x52, 0x54, 0x55, 0x41, 0x4c, 0x0a, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe3,
++    };
+ 
+     SetRect(&monitor.rc_monitor, output_info->x, output_info->y,
+             output_info->x + output_info->output->current_mode->width,
+@@ -220,6 +233,11 @@
+     TRACE("name=%s rc_monitor=rc_work=%s\n",
+           output_info->output->name, wine_dbgstr_rect(&monitor.rc_monitor));
+ 
++    if (!output_info->x && !output_info->y && cw_virtual_sdr(output_info->output))
++    {
++        monitor.edid = virtual_edid;
++        monitor.edid_len = sizeof(virtual_edid);
++    }
+     device_manager->add_monitor(&monitor, param);
+ }
+ 
+--- a/dlls/winewayland.drv/wayland_output.c
++++ b/dlls/winewayland.drv/wayland_output.c
+@@ -31,6 +31,34 @@
+ #include <stdlib.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
++
++#include <string.h>
++
++/* A single Cocoa-Way virtual output. Access serialized by output_mutex. */
++static struct wayland_output *cw_owner;
++static unsigned int cw_fields;
++
++static void cw_note(struct wayland_output *output, unsigned field, BOOL ok)
++{
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    if (!cw_owner) cw_owner = output;
++    if (output != cw_owner || !ok || (cw_fields & field)) cw_fields |= 8;
++    cw_fields |= field;
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++}
++
++/* Called with output_mutex held by WAYLAND_UpdateDisplayDevices. */
++BOOL cw_virtual_sdr(struct wayland_output_state *state)
++{
++    return cw_fields == 7 && cw_owner && &cw_owner->current == state &&
++           process_wayland.output_list.next == &cw_owner->link &&
++           process_wayland.output_list.prev == &cw_owner->link &&
++           !state->logical_x && !state->logical_y &&
++           state->logical_w == 1920 && state->logical_h == 1080 &&
++           state->modes_count == 1 && state->current_mode &&
++           state->current_mode->width == 1920 && state->current_mode->height == 1080 &&
++           state->current_mode->refresh == 74973;
++}
+ 
+ static const int32_t default_refresh = 60000;
+ static uint32_t next_output_id = 0;
+@@ -200,6 +228,9 @@
+                                    const char *make, const char *model,
+                                    int32_t output_transform)
+ {
++    cw_note(data, 1, !x && !y && !physical_width && !physical_height &&
++            subpixel == WL_OUTPUT_SUBPIXEL_UNKNOWN && output_transform == WL_OUTPUT_TRANSFORM_NORMAL &&
++            make && model && !strcmp(make, "Cocoa-Way") && !strcmp(model, "Virtual"));
+ }
+ 
+ static void output_handle_mode(void *data, struct wl_output *wl_output,
+@@ -209,6 +240,8 @@
+     struct wayland_output *output = data;
+ 
+     /* Windows apps don't expect a zero refresh rate, so use a default value. */
++    cw_note(data, 2, flags == (WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED) &&
++            width == 1920 && height == 1080 && refresh == 74973);
+     if (refresh == 0) refresh = default_refresh;
+ 
+     wayland_output_state_add_mode(&output->pending, width, height, refresh,
+@@ -231,6 +264,7 @@
+ static void output_handle_scale(void *data, struct wl_output *wl_output,
+                                 int32_t scale)
+ {
++    cw_note(data, 4, scale == 1 || scale == 2);
+ }
+ 
+ static const struct wl_output_listener output_listener = {
+@@ -368,6 +402,7 @@
+ void wayland_output_destroy(struct wayland_output *output)
+ {
+     pthread_mutex_lock(&process_wayland.output_mutex);
++    if (cw_owner == output) { cw_owner = NULL; cw_fields |= 8; }
+     wl_list_remove(&output->link);
+     pthread_mutex_unlock(&process_wayland.output_mutex);
+ 
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -109,6 +109,66 @@
+     {riched20_cursors, {'r','i','c','h','e','d','2','0','.','d','l','l',0}}
+ };
+ 
++/* Protected by process_wayland.pointer.mutex. A persistent request and its
++ * relative subscription can outlive any number of confirmed grabs. */
++static BOOL lock_confirmed;
++
++static void pointer_set_locked(struct wayland_pointer *pointer, BOOL locked)
++{
++    lock_confirmed = locked && pointer->focused_hwnd &&
++                     pointer->focused_hwnd == pointer->constraint_hwnd;
++    pointer->accum_x = pointer->accum_y = 0;
++}
++
++static BOOL pointer_relative_active(struct wayland_pointer *pointer)
++{
++    return lock_confirmed && pointer->zwp_locked_pointer_v1 && pointer->zwp_relative_pointer_v1 &&
++           pointer->focused_hwnd && pointer->focused_hwnd == pointer->constraint_hwnd &&
++           !pointer->cursor.wl_surface && !pointer->wp_cursor_shape_device_v1;
++}
++
++static void locked_pointer_locked(void *data, struct zwp_locked_pointer_v1 *lock)
++{
++    struct wayland_pointer *pointer = data;
++
++    pthread_mutex_lock(&pointer->mutex);
++    if (lock == pointer->zwp_locked_pointer_v1) pointer_set_locked(pointer, TRUE);
++    pthread_mutex_unlock(&pointer->mutex);
++}
++
++static void locked_pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *lock)
++{
++    struct wayland_pointer *pointer = data;
++
++    pthread_mutex_lock(&pointer->mutex);
++    if (lock == pointer->zwp_locked_pointer_v1) pointer_set_locked(pointer, FALSE);
++    pthread_mutex_unlock(&pointer->mutex);
++}
++
++static const struct zwp_locked_pointer_v1_listener locked_pointer_listener =
++{
++    locked_pointer_locked,
++    locked_pointer_unlocked
++};
++
++static void pointer_destroy_lock(struct wayland_pointer *pointer)
++{
++    /* Destroying a lock does not deliver unlocked. Retire the subscription
++     * with the request so queued motion cannot cross to a new target. */
++    pointer_set_locked(pointer, FALSE);
++    if (pointer->zwp_relative_pointer_v1)
++    {
++        zwp_relative_pointer_v1_destroy(pointer->zwp_relative_pointer_v1);
++        pointer->zwp_relative_pointer_v1 = NULL;
++    }
++    if (pointer->zwp_locked_pointer_v1)
++    {
++        zwp_locked_pointer_v1_destroy(pointer->zwp_locked_pointer_v1);
++        pointer->zwp_locked_pointer_v1 = NULL;
++    }
++    pointer->constraint_hwnd = NULL;
++}
++
+ static HWND wayland_pointer_get_focused_hwnd(void)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+@@ -129,9 +189,13 @@
+     POINT screen;
+     struct wayland_surface *surface;
+     struct wayland_win_data *data;
+-
+-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+-    if (!(data = wayland_win_data_get(hwnd))) return;
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
++    pthread_mutex_lock(&pointer->mutex);
++    hwnd = pointer_relative_active(pointer) ? NULL : pointer->focused_hwnd;
++    pthread_mutex_unlock(&pointer->mutex);
++
++    if (!hwnd || !(data = wayland_win_data_get(hwnd))) return;
+     if (!(surface = data->wayland_surface))
+     {
+         wayland_win_data_release(data);
+@@ -160,21 +224,12 @@
+     input.mi.dy = screen.y;
+     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+ 
+-    TRACE("hwnd=%p wayland_xy=%.2f,%.2f screen_xy=%d,%d\n",
+-          hwnd, wl_fixed_to_double(sx), wl_fixed_to_double(sy),
+-          screen.x, screen.y);
+-
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+ 
+ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
+                                   uint32_t time, wl_fixed_t sx, wl_fixed_t sy)
+ {
+-    struct wayland_pointer *pointer = &process_wayland.pointer;
+-
+-    /* Ignore absolute motion events if in relative mode. */
+-    if (pointer->zwp_relative_pointer_v1) return;
+-
+     pointer_handle_motion_internal(sx, sy);
+ }
+ 
+@@ -197,6 +252,7 @@
+     TRACE("hwnd=%p\n", hwnd);
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    if (pointer->focused_hwnd != hwnd) pointer_set_locked(pointer, FALSE);
+     pointer->focused_hwnd = hwnd;
+     pointer->enter_serial = serial;
+     pthread_mutex_unlock(&pointer->mutex);
+@@ -223,6 +279,7 @@
+     TRACE("hwnd=%p\n", wl_surface_get_user_data(wl_surface));
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    pointer_set_locked(pointer, FALSE);
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+@@ -267,8 +324,6 @@
+                              serial : 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+-    TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+-
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+ 
+@@ -313,8 +368,6 @@
+         break;
+     default: break;
+     }
+-
+-    TRACE("hwnd=%p axis=%u discrete=%d\n", hwnd, axis, discrete);
+ 
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+@@ -360,6 +413,11 @@
+     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
++    if (!data->wayland_surface)
++    {
++        wayland_win_data_release(data);
++        return;
++    }
+     wayland_motion_delta_to_window(data->wayland_surface,
+                                    wl_fixed_to_double(dx),
+                                    wl_fixed_to_double(dy),
+@@ -368,6 +426,13 @@
+ 
+     pthread_mutex_lock(&pointer->mutex);
+ 
++    if (pointer->zwp_relative_pointer_v1 != zwp_relative_pointer_v1 ||
++        pointer->focused_hwnd != hwnd || !pointer_relative_active(pointer))
++    {
++        pthread_mutex_unlock(&pointer->mutex);
++        return;
++    }
++
+     pointer->accum_x += screen_x;
+     pointer->accum_y += screen_y;
+ 
+@@ -381,10 +446,6 @@
+ 
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+-    TRACE("hwnd=%p wayland_dxdy=%.2f,%.2f accum_dxdy=%d,%d\n",
+-          hwnd, wl_fixed_to_double(dx), wl_fixed_to_double(dy),
+-          input.mi.dx, input.mi.dy);
+-
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+ 
+@@ -415,16 +476,8 @@
+         zwp_confined_pointer_v1_destroy(pointer->zwp_confined_pointer_v1);
+         pointer->zwp_confined_pointer_v1 = NULL;
+     }
+-    if (pointer->zwp_locked_pointer_v1)
+-    {
+-        zwp_locked_pointer_v1_destroy(pointer->zwp_locked_pointer_v1);
+-        pointer->zwp_locked_pointer_v1 = NULL;
+-    }
+-    if (pointer->zwp_relative_pointer_v1)
+-    {
+-        zwp_relative_pointer_v1_destroy(pointer->zwp_relative_pointer_v1);
+-        pointer->zwp_relative_pointer_v1 = NULL;
+-    }
++    pointer_destroy_lock(pointer);
++    pointer->pending_warp = FALSE;
+     if (pointer->wp_cursor_shape_device_v1)
+     {
+         wp_cursor_shape_device_v1_destroy(pointer->wp_cursor_shape_device_v1);
+@@ -898,9 +951,7 @@
+     if (!needs_lock && pointer->zwp_locked_pointer_v1)
+     {
+         TRACE("Unlocking from hwnd=%p\n", pointer->constraint_hwnd);
+-        zwp_locked_pointer_v1_destroy(pointer->zwp_locked_pointer_v1);
+-        pointer->zwp_locked_pointer_v1 = NULL;
+-        pointer->constraint_hwnd = NULL;
++        pointer_destroy_lock(pointer);
+     }
+ 
+     if (needs_confine)
+@@ -946,8 +997,7 @@
+ 
+         if (!pointer->zwp_locked_pointer_v1 || pointer->constraint_hwnd != hwnd)
+         {
+-            if (pointer->zwp_locked_pointer_v1)
+-                zwp_locked_pointer_v1_destroy(pointer->zwp_locked_pointer_v1);
++            if (pointer->zwp_locked_pointer_v1) pointer_destroy_lock(pointer);
+             pointer->zwp_locked_pointer_v1 =
+                 zwp_pointer_constraints_v1_lock_pointer(
+                     process_wayland.zwp_pointer_constraints_v1,
+@@ -955,6 +1005,13 @@
+                     pointer->wl_pointer,
+                     NULL,
+                     ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
++            if (!pointer->zwp_locked_pointer_v1 ||
++                zwp_locked_pointer_v1_add_listener(pointer->zwp_locked_pointer_v1,
++                                                   &locked_pointer_listener, pointer))
++            {
++                pointer_destroy_lock(pointer);
++                return;
++            }
+             pointer->constraint_hwnd = hwnd;
+             TRACE("Locking to hwnd=%p\n", pointer->constraint_hwnd);
+         }
+@@ -967,7 +1024,8 @@
+         return;
+     }
+ 
+-    needs_relative = !is_visible && pointer->constraint_hwnd &&
++    /* Subscribe before confirmation so the first delta after locked is not lost. */
++    needs_relative = !is_visible && pointer->zwp_locked_pointer_v1 && pointer->constraint_hwnd &&
+                      pointer->constraint_hwnd == pointer->focused_hwnd;
+ 
+     if (needs_relative && !pointer->zwp_relative_pointer_v1)
+@@ -977,14 +1035,20 @@
+             zwp_relative_pointer_manager_v1_get_relative_pointer(
+                 process_wayland.zwp_relative_pointer_manager_v1,
+                 pointer->wl_pointer);
+-        zwp_relative_pointer_v1_add_listener(pointer->zwp_relative_pointer_v1,
+-                                             &relative_pointer_v1_listener, NULL);
++        if (!pointer->zwp_relative_pointer_v1 ||
++            zwp_relative_pointer_v1_add_listener(pointer->zwp_relative_pointer_v1,
++                                                 &relative_pointer_v1_listener, NULL))
++        {
++            pointer_destroy_lock(pointer);
++            return;
++        }
+         TRACE("Enabling relative motion\n");
+     }
+     else if (!needs_relative && pointer->zwp_relative_pointer_v1)
+     {
+         zwp_relative_pointer_v1_destroy(pointer->zwp_relative_pointer_v1);
+         pointer->zwp_relative_pointer_v1 = NULL;
++        pointer->accum_x = pointer->accum_y = 0;
+         TRACE("Disabling relative motion\n");
+     }
+ }
+@@ -1012,7 +1076,7 @@
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+ 
+     pthread_mutex_lock(&pointer->mutex);
+-    if (pointer->zwp_relative_pointer_v1)
++    if (pointer_relative_active(pointer))
+     {
+         pthread_mutex_unlock(&pointer->mutex);
+         return FALSE;
+@@ -1020,7 +1084,6 @@
+     pointer->pending_warp = TRUE;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+-    TRACE("warping to %d,%d\n", x, y);
+     reapply_cursor_clipping();
+     return TRUE;
+ }
+@@ -1076,8 +1139,6 @@
+         data = wayland_win_data_get(hwnd);
+         wl_surface_commit(wl_surface);
+         wayland_win_data_release(data);
+-        TRACE("position hint hwnd=%p wayland_xy=%d,%d screen_xy=%d,%d\n",
+-                hwnd, warp_x, warp_y, cursor_pos.x, cursor_pos.y);
+         pthread_mutex_lock(&pointer->mutex);
+     }
+ 

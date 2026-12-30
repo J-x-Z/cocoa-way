@@ -15,6 +15,10 @@ RUNNER = {
     "proton": "ccb67e21ef0d81cc4142ee3af74a16702292623bad11ec7047dbd6c97be62eed",
     "filelock.py": "c50e07ad2bc2245c30037034f940581ad18b15d084b0702b33242fff7015ee34",
 }
+WAYLAND = {
+    "files/lib/wine/aarch64-unix/winewayland.so": (172000, "b4cff7a4cbf4ef9c175873bc2ea51b3afbf1c9668b4dab9eaaaf0e9e10b9ee84"),
+    "files/lib/wine/aarch64-windows/winewayland.drv": (27136, "b64368c4b22eee5fe6f22a33d8032794bb7d46cc3604f76811bec12d49d200ad"),
+}
 DXVK = {
     "d3d11.dll": "eda4d175dfdc5822380f1339b69894980c973539c50ade87a85082d412025636",
     "dxgi.dll": "c971b1435e74d3a871dec12e08d6650ad67b209f72c48f731a960a40f11ebd92",
@@ -234,7 +238,10 @@ def prepare(doc, source, kit, stage):
     for name in compiler:
         regular(os.path.join(kit, name), 128 << 20)
     pins = {**RUNNER, **compiler, CWA: archive_pin(),
-            "files/lib/wine/aarch64-unix/winewayland.so": "19639b4f2b1f0640099f546fd57d7923a9773b116720e7b7e285196959f5afb7", **{"app/" + name: info["sha256"] for name, info in files.items()}}
+            **{"app/" + name: info["sha256"] for name, info in files.items()}}
+    for name, (size, pin) in WAYLAND.items():
+        require(regular(os.path.join(kit, name), size).st_size == size, "Wayland module size")
+        pins[name] = pin
     checks = "".join(f"{pin}  {name}\n" for name, pin in pins.items()).encode("ascii")
     result = subprocess.run([SUM, "--strict", "--quiet", "-c", "-"], cwd=kit, input=checks,
                             env={"LC_ALL": "C"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

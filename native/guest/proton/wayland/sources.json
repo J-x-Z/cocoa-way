@@ -1,0 +1,220 @@
+{
+  "sources": {
+    "wine": "https://github.com/ValveSoftware/wine/tree/e60892cc2398b0a83c332a2078c7b85e47bdb42b",
+    "umu": "https://github.com/Open-Wine-Components/umu-proton/tree/3240600a809a8cac7c3ffc90f883f977c4eec75d",
+    "runtime": "https://github.com/Open-Wine-Components/umu-proton/releases/download/UMU-Proton-11.0-2e/UMU-Proton-11.0-2e-aarch64.tar.gz",
+    "wayland": "https://gitlab.freedesktop.org/wayland/wayland/-/tree/1.26.0/src",
+    "sysroot": "Arch Linux ARM aarch64 (Wayland, XKB, Linux UAPI)",
+    "libc": "Debian arm64 libc6_2.41-12+deb13u6_arm64.deb",
+    "headers": "Zig 0.17.0 lib/libc/include",
+    "toolchain": "LLVM and LLD 23.1.2; macOS Command Line Tools",
+    "arm64x_imports": "Common exports of aarch64-windows ARM64X/ARM64EC providers in the pinned runtime. Order: win32u, user32, kernel32, ntdll, ucrtbase.",
+    "license": "Wine LGPL-2.1-or-later; preserve Wine AUTHORS, COPYING.LIB, LICENSE, UMU notices and the individual XML notices."
+  },
+  "packages": {
+    "libxkbcommon-1.13.3-1-aarch64.pkg.tar.xz": "6ddc0c90bd0368ad3825761a2b2fdb4c9fd07e5c09e5e6cbad230765a46969d0",
+    "wayland-1.26.0-1-aarch64.pkg.tar.xz": "9382b38f97ee3841597f89aa6ca1fceea3d968ae759151eaab9c4b5373d1ce72",
+    "linux-api-headers-7.3-1-aarch64.pkg.tar.xz": "134ec46c9c6f5f639a2090d9b2e4b854cdab30444cdc2ba5bc104f84d86c075e",
+    "UMU-Proton-11.0-2e-aarch64.tar.gz": "ba50374a2c0a6898074e1481f51802e2cfb3b617d1a9c40fe8a56dfc88da690e",
+    "libc6_2.41-12+deb13u6_arm64.deb": "ebcfd639bfc151e63d4826ea573aebc2a1cda2e0558b544fe712ea0fbd58ac30"
+  },
+  "include": {
+    "count": 684,
+    "sha256": "616b06c2a3c31600ca0e8999aec5f36d5aabc588b12431406313b311879f940a"
+  },
+  "wine": {
+    "dlls/win32u/vulkan.c": "bacf0e55052b16f1d82115f5fa771bc67fc4a70cd2b56f25ada7b36dc76dffaf",
+    "dlls/winecrt0/arm64ec.c": "1398e7ff0370aed7f32530c6a8eb618efdb25ce80140e2b1445957bab8dddb0b",
+    "dlls/winecrt0/crt_dllmain.c": "25736a05b3ff540c8c40b18cd4bd9408f9028373c56a8c05662807dcbc61de94",
+    "dlls/winecrt0/debug.c": "72f580951b61847e4e8df26a71a489ccd2b6ad7e88c89a74bc2f25d104cb95b1",
+    "dlls/winecrt0/unix_lib.c": "04ee9a989fbca50a00764145d8d5a60f51817a41691376d5968882dcde38bdf9",
+    "dlls/winevulkan/make_vulkan": "364ba7312b9ae23106e4e2e950ad7566991ffbd83700cca1917cf604db01cc28",
+    "dlls/winevulkan/video.xml": "4480ab87c8ee6d561376fa83820af1071f85ff7fa1a26b21f521717fa04d5809",
+    "dlls/winevulkan/vk.xml": "d0f6e9c672ce40fc3f16bbfb605e31bd14afca904b1a022c7aaec78ec26ee046",
+    "dlls/winevulkan/winevk.xml": "1c2aa61f82f21a5fdedd29e9f36e1139308906990dc5e009b483d2e202962144",
+    "dlls/winewayland.drv/cursor-shape-v1.xml": "bb57d91e53a79dadab7c612dab87c233393cee73673feefa7442cfbfdd9aed2f",
+    "dlls/winewayland.drv/display.c": "bb5bbe29f39c776e59cb5298a676c6db95765445775694450f338a9fe52107e1",
+    "dlls/winewayland.drv/dllmain.c": "de6379f3a358bde511f72e39069e8f39282d2356c786ce93df10696eac7757aa",
+    "dlls/winewayland.drv/opengl.c": "dde4bb11a56e89876212d356e3f07497b005d49b7f85e03a46c6aaa734b12985",
+    "dlls/winewayland.drv/pointer-constraints-unstable-v1.xml": "92553c58baa04931afcd409a9d947518b70bc986b847ccb1ef74f377779b0b5d",
+    "dlls/winewayland.drv/relative-pointer-unstable-v1.xml": "ab4930dd3084f732b6fdd12ee6dbd0a112a758ed8a57b170366391dbeb1a22ff",
+    "dlls/winewayland.drv/text-input-unstable-v3.xml": "49048087a67011a8840bca889cd2b0ba374382be1ed54ec98adf7837fdca1982",
+    "dlls/winewayland.drv/unixlib.h": "4ed55dffa3e86acd03055145d7153c5bb474a1e8c1112600c314505c9ea9d5de",
+    "dlls/winewayland.drv/version.rc": "3adbf3247b7722b3551b4efc2533cb9d74c67be6a6f924e7b30a844f6188ab76",
+    "dlls/winewayland.drv/viewporter.xml": "b327b824ff2799032aa852d9607f8db8f0f672474444812a3b0997d87aa5dd0b",
+    "dlls/winewayland.drv/vulkan.c": "9eb7ea58de8926935a8587ed9a1eed0585f7c58d9550f0a786e2bfbdd39552e7",
+    "dlls/winewayland.drv/wayland.c": "fe787d81dfc9df7ed850a8cce827ca53fce331079aac49691763f1d9f4db3c7e",
+    "dlls/winewayland.drv/wayland_data_device.c": "2840aef73013ef5e13e71d074cbaa1d3e68318c866771dc70cd16e24a890175b",
+    "dlls/winewayland.drv/wayland_keyboard.c": "b6bfe69bfa4e1649cc9c22bddd35c060450f6f49d79cfc9d5f93face2cb081e4",
+    "dlls/winewayland.drv/wayland_output.c": "3b29de0bdb535b2dd8259a832f2615be08418193d11f7db6f7ad00df200ef2fe",
+    "dlls/winewayland.drv/wayland_pointer.c": "decf73aeb883cf281d77314af74e4f6fef1486d2c6523ef8eada378aa0f39505",
+    "dlls/winewayland.drv/wayland_surface.c": "ba437e184ef2c8e5c765c8fc94ab935ee7d0c1fecdfa8fa81b414cc6125e9451",
+    "dlls/winewayland.drv/wayland_text_input.c": "da95cdc1d0ea0f151965130603d12d3c760bf1fc8fc59118a015074bbe402e8e",
+    "dlls/winewayland.drv/waylanddrv.h": "3147531386a113b4c7f19282861a799ba5078b007d5583ed8d4f4d3d96141e9e",
+    "dlls/winewayland.drv/waylanddrv_dll.h": "57e7544b88b84759b31281ea4b37b075a76c17542d51761dd02003db981f602c",
+    "dlls/winewayland.drv/waylanddrv_main.c": "d8cf5c292d0696258da84dd15c4208da1277665b1ffc509d6b7eb1ef6a30f324",
+    "dlls/winewayland.drv/window.c": "2dcc2ff1d363bd7ef7ddd800e4abbedb3f08c7d7d26bc83da9ef47780acf2c37",
+    "dlls/winewayland.drv/window_surface.c": "5fec0f201930bec12b8c4a08fd91c57efa4edbea404380022cbb4c82a649b219",
+    "dlls/winewayland.drv/wlr-data-control-unstable-v1.xml": "5ac39552975b28d0ea42f636a79b7fc8e2d1fcfa31cbe173f549bd4b044ae2de",
+    "dlls/winewayland.drv/xdg-output-unstable-v1.xml": "bfa8b1b5c4d1dab96f317c52b218cb09f59caf747ff59c87d1870c7feeadcecb",
+    "dlls/winewayland.drv/xdg-shell.xml": "96383d998ee1739263d08f30079477760b52e3d9351719ac13ee527841e50570",
+    "dlls/winewayland.drv/xdg-toplevel-icon-v1.xml": "791dbfed89280c1b8031689955a03e9b2da55601be3c5854a6198e38cea4978f",
+    "server/protocol.def": "374e775740ec5c1d165f1939876759f4c51004adde0ae5cf805d232a326f3e6c",
+    "server/request_handlers.h": "5513af5a0a5632e24edc4ed3a159c415c78992ae6271f8c80b19e41bf072a5af",
+    "server/request_trace.h": "7d3b32a4dc6eee42228b164ba8eb31524f4ac08f27658c3907596e22e6c77c46",
+    "tools/make_requests": "15537c7dc65a6b6a0bd7d770fd003f223746f632bce6e463ee96903d25f26dc0",
+    "tools/tools.h": "668d2a50a8452e5e1c659d802eeae7e6429fd692f54c89b133ecd1dd9a3858a6",
+    "tools/winebuild/build.h": "6da7fc70f06599d60a7622bbef93a3dd7aacc076e465c60709b18414ffa2ef65",
+    "tools/winebuild/import.c": "28caad1167d8df3c9858473611a09f8eb72c6a75e5e1a6dc85f9c977035dd783",
+    "tools/winebuild/main.c": "3332a43c3d44c32288e949c9dbff746685c72409e30df84b049d9f87d32a965c",
+    "tools/winebuild/parser.c": "383861193b5b3fd8b2573b6c0b6be96fdb5b0003ebc1cde9cacb0c45897e5ff2",
+    "tools/winebuild/relay.c": "4cf270fa533b4fe9c3c81a95673cb72bad34be7cae015a44a594507db6522514",
+    "tools/winebuild/res16.c": "27e68e3b35a2cdd246c4220e3b0de6d90294bdffb7dd67d9f75c60066c2fbc74",
+    "tools/winebuild/res32.c": "5a7b470f9f03ecf23ba814b265b4f22ededfc8b2522963257c878b9fa68e3de3",
+    "tools/winebuild/spec16.c": "565f8ab25fbf67dda52ae51f71a72218e087f2fa7d046d416c1e74c9afd5e815",
+    "tools/winebuild/spec32.c": "0adf6e380b0b60561dec26dbf427ff11521208ef2ba8c41df61120d91aed72c6",
+    "tools/winebuild/utils.c": "b6bb652e366d864b86833718221cc93b790ce335644d6c96a215a3287fa56904"
+  },
+  "umu": [
+    [
+      "patches/wine-hotfixes/upstream/winevulkan-pass-vkGetInstanceProcAddr-to-device-callback.patch",
+      "bbd6c07d0d9e6cc4946f5766f8be6d09f42f0e6dbce024d98f553fc1c27eede2"
+    ],
+    [
+      "patches/wine-hotfixes/upstream/win32u-avoid-crash-without-openxr-device-extensions-env.patch",
+      "59913554e5d07e730b29a02bb3d3c3bd8e28549531febf884627396dc18fc1a4"
+    ],
+    [
+      "patches/wine-hotfixes/pending/winewayland-advertise-openvr-openxr-device-extensions.patch",
+      "8a4ba5225fc2dabc86396def32bd647a8108f2b9662178f9a662682280a8f9ed"
+    ]
+  ],
+  "scanner": {
+    "scanner.c": "e910994bf08f13c83495bb8539e80bbb5374e987e473cf7850853dc843026785",
+    "wayland-private.h": "cb49b334d1d48d08a6cb92c5bacdc9e18dfac943c745936f1a38a5bc6745f398",
+    "wayland-util.c": "bbe24437bc939eeba3a89224239102f1e1c3757dbf9ea363fc22e3903c90206d"
+  },
+  "sysroot": {
+    "usr/include/asm-generic/bitsperlong.h": "3a8e58cc67210c5a2b3bf24c84a96328e974dfe94206c74e5478d3142c991cf7",
+    "usr/include/asm-generic/int-ll64.h": "d5812a5b146927c557f106dd1648794b3b433d4e37e26410abbbb351837a649b",
+    "usr/include/asm-generic/posix_types.h": "f9b2bcd020a7041ca71acdc66ed04113d37d4141eba74a26f9a9fd81286c14fe",
+    "usr/include/asm-generic/types.h": "09b4477d655ddd2c5657e83a0761700d6706f012c7365f310a6b0a6696936a10",
+    "usr/include/asm/bitsperlong.h": "84fc9dd6bb62530cda94516a8cc023483dcfc29ba55566c0a551b98159da400e",
+    "usr/include/asm/posix_types.h": "ef6ce264aa33309c5b69ad09c2bd293c9bb79a6fc2c3cd22f34dbbd8f5acfb1f",
+    "usr/include/asm/types.h": "b6bdcd528bce555b2ecb58e8a1624e3e13e09312c31318023c4e86b957e2b01f",
+    "usr/include/linux/input-event-codes.h": "cb5b8c90d09f31bb6ffeb96d430c36c40726514b0f484928b5341358536677cd",
+    "usr/include/linux/input.h": "b897ee97661da7f134a6ea8cc62f9592bbfae43cdf3335c2ad6e8d3b7312d4d1",
+    "usr/include/linux/posix_types.h": "bc68636a383418f235d3457e4b21cf27cefc7c7f3edea4c1f6706f1018db196f",
+    "usr/include/linux/stddef.h": "8de0ac8eae3695cbf769f27069f44dd622f9bb4ba2ca8e35e4af8c2a14f0bf5f",
+    "usr/include/linux/types.h": "03cba5fa5bd26f706db74707d3175d7f931b16a4c2a13b958ab8df71ff50cd73",
+    "usr/include/wayland-client-core.h": "936e6d191144358aec15edf1271781ea333a15da96e81bb9c99d137292a8403b",
+    "usr/include/wayland-client-protocol.h": "09d49cd7a692a122a76d0bf5cc1dabd5b5f84c2af634353ffbe67d4ee23fb0e4",
+    "usr/include/wayland-client.h": "e9dd1fb014aa6ad848cb7d241cc223b1a70fc0b17fed5997262024e4c05532f7",
+    "usr/include/wayland-egl-core.h": "07cd540e327a028066da1dc79dc25126641509857a4478560471540cf1b35c42",
+    "usr/include/wayland-egl.h": "e33be2aa8a700a508d175106c12ea5713faf1c9d9f189d6f8af951849a504abd",
+    "usr/include/wayland-util.h": "f336a00a03fcf442a59dc9e5fcce3fc94b2cbfcbcf0befba018be3657b7ea381",
+    "usr/include/wayland-version.h": "35578b408ab6a91bea914a1b6e462c5b85018ee1c4f83ce89ddc5b36d4ad74ed",
+    "usr/include/xkbcommon/xkbcommon-compat.h": "fb0384a704897c0dcfcc49f021ad38fadbbedc3307d5390f4f0d1019e3d1a4d9",
+    "usr/include/xkbcommon/xkbcommon-keysyms.h": "13023369f65a17411606084e3e09557b4886aeb15f89affba4aaa86490a463f3",
+    "usr/include/xkbcommon/xkbcommon-names.h": "a5b0ed01c8b1816da8b5ed29cf776eb2ad1f707cf03ff74e62e36a5ca9009f61",
+    "usr/include/xkbcommon/xkbcommon.h": "17e58db5edc299d13b4365adce6c6d805e16642977ffaacf98d9be0c4c7071ff",
+    "usr/include/xkbcommon/xkbregistry.h": "4705340282e29406aa20fa4008cabc65bec672af9fbaf370666b3238de991717",
+    "usr/lib/libwayland-client.so": "ccae8b4a09ec07ce893cf276697bab766d7e406efe4c42e0149680c755b96437",
+    "usr/lib/libwayland-egl.so": "40f8c72ba7675193d014946dcee8da6f33b904667c22e1fefe8ca3cfc0d3dc4f",
+    "usr/lib/libxkbcommon.so": "43a31c6b983d972ba24eef78e4d022dc60fce08dfb8a51b352248a5e170f2227",
+    "usr/lib/libxkbregistry.so": "e3810bd6e137ebbcc98c832e2c7440c67aba01ab12e4af8d3cf3b966c5a26e93"
+  },
+  "unix": {
+    "win32u.so": "30724be33c2231ad431d220e7282551714214b79098b050a025d34f36a2d79f2",
+    "ntdll.so": "5e9af4c85f7e707e1b9740d9a3ba7be43dee62b5b25ec026daafbb3e859382f8"
+  },
+  "glibc": {
+    "libc.so.6": "fc40e38df5df54fccfaa4fc3040dba6e299721a3d3e7b1024da8ae0ccd584170",
+    "libm.so.6": "a8afb2d1f4a0c5e14c0fc82f794ec839eafe29738907aa92895410f57630bbe2"
+  },
+  "providers": {
+    "kernel32": "c1e7e0f93fa51a86dfc0733778013a6272020d7b8f8ce1134cd7297fc763df54",
+    "ntdll": "74f850c16e21934b7d09dbe19adc8a66d38fc77fb38c1b4a38ca0a2eafbce71e",
+    "ucrtbase": "050efcd4d1d03b99baa192033266c8e59962a115032a8019325e65ea8313742c",
+    "user32": "1389b8c131491fbfe6331e364cbbba547dbc383f34d36b8f305ade3940017ff0",
+    "win32u": "e148551ea18889f8a80b98d89fdeb0c6659348aea2a01fa218afa764118d0317"
+  },
+  "imports": {
+    "kernel32": [
+      "CloseHandle",
+      "CreateThread",
+      "DisableThreadLibraryCalls",
+      "GetModuleHandleW",
+      "GetProcAddress",
+      "GetTickCount",
+      "HeapAlloc",
+      "HeapReAlloc",
+      "QueryPerformanceCounter",
+      "QueryPerformanceFrequency",
+      "SwitchToThread",
+      "TerminateProcess"
+    ],
+    "ntdll": [
+      "LdrGetDllHandle",
+      "NtQueryVirtualMemory",
+      "RtlFindExportedRoutineByName",
+      "memcmp",
+      "memcpy",
+      "memmove",
+      "memset",
+      "strchr",
+      "strcmp",
+      "strcpy",
+      "strcspn",
+      "strlen"
+    ],
+    "ucrtbase": [
+      "__acrt_iob_func",
+      "__stdio_common_vsprintf",
+      "_strdup",
+      "free",
+      "fwrite",
+      "getenv"
+    ],
+    "user32": [
+      "CreateWindowExW",
+      "DefWindowProcW",
+      "DispatchMessageW",
+      "GetMessageW",
+      "RegisterClassW",
+      "UnregisterClassW"
+    ],
+    "win32u": [
+      "NtUserMessageCall"
+    ]
+  },
+  "local": {
+    "loadcfg.S": "72896179feac9aabce0df297507e07c3e482728906a83f632f4dd5ed97828edc",
+    "exports.map": "6ad693b0b63e1ebb760a6527a4447c53113b5eca76f2f3b0d7abb927428a59ed",
+    "winewayland.patch": "865937ad1763bcb1128aa2d1623f3f211ba8980b72503c78ddd2063ebbda7c7b"
+  },
+  "derived": {
+    "dlls/winewayland.drv/display.c": "a3a5f3e36a7567dc9103d79291a353ce2dacd314a397f932121f507faf163157",
+    "dlls/winewayland.drv/wayland_output.c": "52a949c18d49a534ec2364aebeee78c13655f097d11c3305d36196f02edeb9b3",
+    "dlls/winewayland.drv/window.c": "93ff926e6c35b2e950962d6ba50f61ab9c6c89d7610bf3bcd2a433e598e132ef",
+    "dlls/win32u/vulkan.c": "9b7356e6c67d1bff36fd2b81602b252670bf083f3d68aedd9cdbdb33c281a351",
+    "dlls/winevulkan/winevk.xml": "79dfe00f85d557eb62e4b742abf21df1ff5d8ac47ca9185f40ec9aa052d08e97",
+    "dlls/winewayland.drv/vulkan.c": "3443eaebcb1fe1225b68dcb24ae59353d02f2da661eac9b1c5f19edacdcf57ff",
+    "dlls/winewayland.drv/wayland_pointer.c": "3c2843a3e09efc433d1d95609570cfcc6fd3a01d3af38bd8de3628d512d53702",
+    "include/wine/server_protocol.h": "acaf87f5988b8c1b6cab07f28889aeb577770fce92424ce355457aba9a500a27",
+    "include/wine/vulkan.h": "1f9fbb6a541acfdf04cf30b9a6738be24ba62b601ef116f455858b9a63c816fc"
+  },
+  "version_resource": "658d2099d72a6e306497470fdeb6b53645e2d62e9a233bbabc84f3d8d5753cde",
+  "edid": "b708a042c357abca1230d21252f321db82f67d4f46b11d5228c9052b943dbebd",
+  "arm64x": "b64368c4b22eee5fe6f22a33d8032794bb7d46cc3604f76811bec12d49d200ad",
+  "dynamic_symbols_sha256": "441e27146c32c0a09688b3662bc82e161f65a2a83ec2578d146a4c23c7b2a141",
+  "needed": [
+    "win32u.so",
+    "ntdll.so",
+    "libwayland-client.so.0",
+    "libwayland-egl.so.1",
+    "libxkbcommon.so.0",
+    "libxkbregistry.so.0",
+    "libc.so.6"
+  ]
+}

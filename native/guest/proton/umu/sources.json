@@ -1,0 +1,109 @@
+{
+  "components": {
+    "dxvk": "doitsujin/dxvk/a6764047e587178283fcde4073ae6e1410af594f",
+    "fex": "FEX-Emu/FEX/1cc4b93e7a71c883ec021b71359f136394dc1f3c",
+    "proton": "ValveSoftware/Proton/db9e6ffbf24a95b104fb699dd62532c70a2f9a51",
+    "umu-proton": "Open-Wine-Components/umu-proton/3240600a809a8cac7c3ffc90f883f977c4eec75d",
+    "wine": "ValveSoftware/wine/e60892cc2398b0a83c332a2078c7b85e47bdb42b"
+  },
+  "ubuntu": {
+    "signing_key": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+    "arm64_noble_inrelease": "https://ports.ubuntu.com/ubuntu-ports/dists/noble/InRelease",
+    "arm64_noble_inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+    "arm64_main_packages_xz": "https://ports.ubuntu.com/ubuntu-ports/dists/noble/main/binary-arm64/Packages.xz",
+    "arm64_main_packages_xz_sha256": "4a1901e6124fb0a111f5dffc8f5c14474f449e2ecfa71f2eaf0b29917edb53f9",
+    "amd64_universe_packages_xz": "https://archive.ubuntu.com/ubuntu/dists/resolute/universe/binary-amd64/Packages.xz",
+    "amd64_universe_packages_xz_sha256": "1587be86d66d38542325215e0e109f75bd695c8f24d793ace2762038a6ad581e"
+  },
+  "inputs": {
+    "COPYING.LIB": {
+      "bytes": 26434,
+      "sha256": "e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c",
+      "url": "https://raw.githubusercontent.com/ValveSoftware/wine/e60892cc2398b0a83c332a2078c7b85e47bdb42b/COPYING.LIB"
+    },
+    "LICENSE.DXVK": {
+      "bytes": 1074,
+      "sha256": "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64",
+      "url": "https://raw.githubusercontent.com/doitsujin/dxvk/a6764047e587178283fcde4073ae6e1410af594f/LICENSE"
+    },
+    "LICENSE.FEX": {
+      "bytes": 1094,
+      "sha256": "f34a779f56b36d22b20e1b990d23e583a6a7ca071331925fa46156441c77a1ee",
+      "url": "https://raw.githubusercontent.com/FEX-Emu/FEX/1cc4b93e7a71c883ec021b71359f136394dc1f3c/LICENSE"
+    },
+    "LICENSE.proton": {
+      "bytes": 1493,
+      "sha256": "eb61fb9ebaf41402d2d1a21fde9eae0c87e164daa20e388eac7c1a8099401a7a",
+      "url": "https://raw.githubusercontent.com/ValveSoftware/Proton/db9e6ffbf24a95b104fb699dd62532c70a2f9a51/LICENSE.proton"
+    },
+    "UMU-Proton-11.0-2e-aarch64.sha512sum": {
+      "bytes": 164,
+      "sha256": "bd9519080dfbd676035e70d839e01d743ea8bc6db2422f262ccc2d989daa6be5",
+      "url": "https://github.com/Open-Wine-Components/umu-proton/releases/download/UMU-Proton-11.0-2e/UMU-Proton-11.0-2e-aarch64.sha512sum"
+    },
+    "UMU-Proton-11.0-2e-aarch64.tar.gz": {
+      "bytes": 592003589,
+      "sha256": "ba50374a2c0a6898074e1481f51802e2cfb3b617d1a9c40fe8a56dfc88da690e",
+      "sha512": "7044a55ef61029155b13c156cceb580e2c8d1c030aca06c917dba62d7e94f9180dfb4192702cb2a5e9f325934c1fe879ae060b019ccfc7eb22ffebdbd0e7900a",
+      "url": "https://github.com/Open-Wine-Components/umu-proton/releases/download/UMU-Proton-11.0-2e/UMU-Proton-11.0-2e-aarch64.tar.gz"
+    },
+    "dxvk-wine64.deb": {
+      "bytes": 2424162,
+      "sha256": "03ae9e65b76e48a817a0640b3a80dca0aa384d8d4c21245bdbb281babd782b62",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/d/dxvk/dxvk-wine64_2.6+ds-1_amd64.deb",
+      "version": "2.6+ds-1"
+    },
+    "filelock.py": {
+      "bytes": 12778,
+      "sha256": "c50e07ad2bc2245c30037034f940581ad18b15d084b0702b33242fff7015ee34",
+      "url": "https://raw.githubusercontent.com/ValveSoftware/Proton/db9e6ffbf24a95b104fb699dd62532c70a2f9a51/filelock.py"
+    },
+    "libfontconfig1.deb": {
+      "bytes": 141868,
+      "sha256": "4df2aefa7395140499033b339a96164925f1fd3039df52669b87acb6bec20f19",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/f/fontconfig/libfontconfig1_2.15.0-1.1ubuntu2_arm64.deb",
+      "version": "2.15.0-1.1ubuntu2"
+    },
+    "libfreetype6.deb": {
+      "bytes": 393228,
+      "sha256": "7f61d8fb0e17b94344454211ba910c6d63752a63d628f2e86344e54583948dae",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/f/freetype/libfreetype6_2.13.2+dfsg-1build3_arm64.deb",
+      "version": "2.13.2+dfsg-1build3"
+    },
+    "libpng16-16t64.deb": {
+      "bytes": 184944,
+      "sha256": "5c13f372e60f1e183f3c9426dee24a0dbecaaee762d3a12d9cbe6296b40e5801",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libp/libpng1.6/libpng16-16t64_1.6.43-5build1_arm64.deb",
+      "version": "1.6.43-5build1"
+    },
+    "libpython3.12-minimal.deb": {
+      "bytes": 828606,
+      "sha256": "905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb",
+      "version": "3.12.3-1"
+    },
+    "libpython3.12-stdlib.deb": {
+      "bytes": 2036086,
+      "sha256": "f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb",
+      "version": "3.12.3-1"
+    },
+    "libunwind8.deb": {
+      "bytes": 53452,
+      "sha256": "21d211481f312227e111c51889470ca90b9e7a31cf996c16d9bcb236e5db614f",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libu/libunwind/libunwind8_1.6.2-3build1_arm64.deb",
+      "version": "1.6.2-3build1"
+    },
+    "proton": {
+      "bytes": 93103,
+      "sha256": "ccb67e21ef0d81cc4142ee3af74a16702292623bad11ec7047dbd6c97be62eed",
+      "url": "https://raw.githubusercontent.com/ValveSoftware/Proton/db9e6ffbf24a95b104fb699dd62532c70a2f9a51/proton"
+    },
+    "python3.12-minimal.deb": {
+      "bytes": 2251184,
+      "sha256": "c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb",
+      "version": "3.12.3-1"
+    }
+  }
+}

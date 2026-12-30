@@ -92,13 +92,15 @@ trial_prepare() {
         [[ ! -e kit/files/lib/wine/$rel && ! -L kit/files/lib/wine/$rel ]] || fail 'mixed Wine distribution'
         if [[ $rel == aarch64-unix/winewayland.so ]]; then
             install -m 0444 /host/Ready/winewayland.so "kit/files/lib/wine/$rel"
-            sha256sum --quiet --strict -c - <<'CW_WSI_PIN' || fail 'Wine Wayland ABI'
-19639b4f2b1f0640099f546fd57d7923a9773b116720e7b7e285196959f5afb7  kit/files/lib/wine/aarch64-unix/winewayland.so
-CW_WSI_PIN
         else
             cp "addon/$rel" "kit/files/lib/wine/$rel"
         fi
     done
+    # The ARM64 driver lives in the add-on. Ready/winewayland.drv is i386-only.
+    sha256sum --quiet --strict -c - <<'CW_WSI_PIN' || fail 'Wine Wayland ABI'
+b4cff7a4cbf4ef9c175873bc2ea51b3afbf1c9668b4dab9eaaaf0e9e10b9ee84  kit/files/lib/wine/aarch64-unix/winewayland.so
+b64368c4b22eee5fe6f22a33d8032794bb7d46cc3604f76811bec12d49d200ad  kit/files/lib/wine/aarch64-windows/winewayland.drv
+CW_WSI_PIN
     prepare
     env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$state/home" \
         "LD_LIBRARY_PATH=$unix:$state/addon/usr/lib:$kit/arm-libs:/usr/lib" \
@@ -397,6 +399,7 @@ inner() {
 }
 
 stage_inputs() {
+    [[ ! -e kit && ! -L kit ]] || fail 'preexisting kit'
     mkdir addon
     local args=(--zstd --no-same-owner --no-same-permissions --keep-old-files)
     tar "${args[@]}" -xf - <&3
@@ -404,9 +407,9 @@ stage_inputs() {
     (cd addon && sha256sum --strict --quiet -c - <&5)
     exec 3<&- 4<&- 5<&-
     (cd kit && sha256sum --strict --quiet -c SHA256SUMS)
-    [[ -d kit/app && ! -L kit/app && ! -e kit/unused ]] || fail 'app directory'
-    mv kit/app kit/unused
-    mkdir -m 0700 kit/app
+    [[ -d kit && ! -L kit && -O kit && -d kit/app && ! -L kit/app && -O kit/app &&
+       $(stat -c %a -- kit/app) == 700 ]] || fail 'app directory'
+    (shopt -s dotglob nullglob; set -- kit/app/*; (( $# == 0 ))) || fail 'nonempty app directory'
     source /host/Ready/cold.sh
     trial_prepare
 }

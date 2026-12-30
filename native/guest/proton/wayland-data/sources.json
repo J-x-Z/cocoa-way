@@ -1,0 +1,64 @@
+{
+  "wine": "ValveSoftware/wine/e60892cc2398b0a83c332a2078c7b85e47bdb42b",
+  "umu": "Open-Wine-Components/umu-proton/3240600a809a8cac7c3ffc90f883f977c4eec75d",
+  "drivers": {
+    "aarch64-unix/winewayland.so": "dd8146a300098625375a575b2459726d8c188623fa6f4bc48a38111a4debd0e0",
+    "aarch64-windows/winewayland.drv": "b64368c4b22eee5fe6f22a33d8032794bb7d46cc3604f76811bec12d49d200ad"
+  },
+  "preview": {
+    "winewayland.so": "b4cff7a4cbf4ef9c175873bc2ea51b3afbf1c9668b4dab9eaaaf0e9e10b9ee84",
+    "wayland-umu.sha256": [36657, "22af3bc1da143da4f9344ef4b3ba8441fa82098ffd07f03d5c2426a05a929972"],
+    "wayland-umu.tar.zst": [1457415, "67bef2c370df52ea6dc06515b56511fcbdd8db1dc583625c5e8edfcc994c90f6"]
+  },
+  "packages": {
+    "libxkbcommon-1.13.3-1-aarch64.pkg.tar.xz": "6ddc0c90bd0368ad3825761a2b2fdb4c9fd07e5c09e5e6cbad230765a46969d0",
+    "xkeyboard-config-2.49-1-any.pkg.tar.xz": "56e9d10d3beaa0f868c88af397818ff8bd080a7563e39dfdf748d76168e89f7f",
+    "alsa-lib-1.2.16.1-1-aarch64.pkg.tar.xz": "fe32910ecf90d24b4662b9d437b3ac8f638786eef3719b558f7f98dc9e299a16"
+  },
+  "alsa": {
+    "usr/lib/libasound.so.2": "5ab60457a31f4f47ff5bfa9d6541631828eb826e71bd49672949b4444b4ff92e",
+    "usr/lib/libasound_module_pcm_cwqa.so": "c6b772be2e829326118864879245b32dae19c21b58486d393086dd11148a39e9"
+  },
+  "xkeyboard-config": {
+    "members": 299,
+    "sha256sums": "2b18e566787eda3b9a2be840b1493ff6dbd09e85c7e087c9983abd69724b27ac"
+  },
+  "libxkbcommon": {
+    "usr/lib/libxkbcommon.so.0": "43a31c6b983d972ba24eef78e4d022dc60fce08dfb8a51b352248a5e170f2227",
+    "usr/lib/libxkbregistry.so.0": "e3810bd6e137ebbcc98c832e2c7440c67aba01ab12e4af8d3cf3b966c5a26e93",
+    "usr/share/licenses/libxkbcommon/LICENSE": "adc51b75e2824b6153555e6452b98654c11b537c42dda65ec6d3858e9dd14f5a"
+  },
+  "notices": {
+    "protocols/cursor-shape-v1.xml": "bb57d91e53a79dadab7c612dab87c233393cee73673feefa7442cfbfdd9aed2f",
+    "protocols/pointer-constraints-unstable-v1.xml": "92553c58baa04931afcd409a9d947518b70bc986b847ccb1ef74f377779b0b5d",
+    "protocols/relative-pointer-unstable-v1.xml": "ab4930dd3084f732b6fdd12ee6dbd0a112a758ed8a57b170366391dbeb1a22ff",
+    "protocols/text-input-unstable-v3.xml": "49048087a67011a8840bca889cd2b0ba374382be1ed54ec98adf7837fdca1982",
+    "protocols/viewporter.xml": "b327b824ff2799032aa852d9607f8db8f0f672474444812a3b0997d87aa5dd0b",
+    "protocols/wlr-data-control-unstable-v1.xml": "5ac39552975b28d0ea42f636a79b7fc8e2d1fcfa31cbe173f549bd4b044ae2de",
+    "protocols/xdg-output-unstable-v1.xml": "bfa8b1b5c4d1dab96f317c52b218cb09f59caf747ff59c87d1870c7feeadcecb",
+    "protocols/xdg-shell.xml": "96383d998ee1739263d08f30079477760b52e3d9351719ac13ee527841e50570",
+    "protocols/xdg-toplevel-icon-v1.xml": "791dbfed89280c1b8031689955a03e9b2da55601be3c5854a6198e38cea4978f",
+    "umu/LICENSE": "216d230e098800b1e8f8814f20d4057f4a7a0b484a9132809f2c9a1eb921cac7",
+    "umu/LICENSE.proton": "eb61fb9ebaf41402d2d1a21fde9eae0c87e164daa20e388eac7c1a8099401a7a",
+    "wine/AUTHORS": "4e2f062fd9c658b60ba7c0000f88f08d2b8f1333fa7b1c37ec27859ecb2de59d",
+    "wine/COPYING.LIB": "e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c",
+    "wine/LICENSE": "ae025f125a5d639f0f7abe5146efa1e3d7453cc10b744b2910806fa3f46626ef"
+  },
+  "modules": {
+    "aarch64-unix/winealsa.so": "3bc378e39144885c54c34fa1ac6e03d7e4a6c0be3b9a611010cd47d900d60b1c",
+    "aarch64-unix/winebus.so": "02b4544b195fced0410c29f8e22cd989480016f7c2d88ab6812b2a97406a72c0",
+    "aarch64-windows/audioses.dll": "a5a4f5148fd5088d74a9ecfd1e0e0f3ff684095384ec7f9c29bb236579ee1b9b",
+    "aarch64-windows/winealsa.drv": "3af3719f1650835a0ef4c2ddfd951bff433bfb3cca29879fc75131fdb9b6d582",
+    "aarch64-windows/winehid.sys": "a5059b2ba0008088fb3e8aef1c83bbd03101d220d7457b2636b538c6c0373afd",
+    "aarch64-windows/winexinput.sys": "8fedf428234eb6269e5fa0453c93384545d40316bc0a231b5903831e609847ba",
+    "aarch64-windows/xinput1_1.dll": "3ab232ff371755f7b1c5b69f588f1cfa8650feb347a21277d123c2776baa137c",
+    "aarch64-windows/xinput1_2.dll": "a9dfff01a12f917811006fb573eca70b8747e59490a862ad55ba66e9292d5cb5",
+    "aarch64-windows/xinput1_3.dll": "75251cb8b7f22672df54ebab2804d80a06eabe2fee076997195a934be409e010",
+    "aarch64-windows/xinput1_4.dll": "59f6ca45439302b0895fbdb04353f1ea415e3707e94a09c132a3b48093359417",
+    "aarch64-windows/xinput9_1_0.dll": "ac3fca9d4ca4c1f649004de4d0ad3cd688308a00458c67e0c5f69a14c5892d1a",
+    "drive_c/windows/inf/input.inf": "78daa0afdfe8e2e00e94f56afa217b15d877b6f96b9549f0432c9dc7b0a23b5f",
+    "drive_c/windows/inf/winebus.inf": "96a1322e7d59d90471397a919fdb68aa0d215789fdf03ea6a89b9ee8ac249e1a",
+    "drive_c/windows/inf/winehid.inf": "9bf1d4183b5f2f2150679751c91fdd77275088994711a9d5b1277583e56abce6",
+    "drive_c/windows/inf/winexinput.inf": "151d69a0beba2eb8c8f6d8d67450f8df9c95409b13907c04264018b43afdf3f8"
+  }
+}
