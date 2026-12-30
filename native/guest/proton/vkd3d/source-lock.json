@@ -1,0 +1,56 @@
+{
+  "veneer.tar.gz": {
+    "repo": "Benehiko/veneer",
+    "commit": "3dbfdaa7b0cdad774890ad504bfc92025e3d9a8b",
+    "sha256": "fa0a7f6e1717c5e5ac96d497e3e995489ff79a925850239929a37e92a218b15e",
+    "directory": "veneer-3dbfdaa7b0cdad774890ad504bfc92025e3d9a8b"
+  },
+  "vkd3d.tar.gz": {
+    "repo": "HansKristian-Work/vkd3d-proton",
+    "commit": "16ff748bd71a8662ac993fdf66f79370357608c4",
+    "sha256": "14daab9ce224b1b613e03413d2a4da6ba05fa3f564f3af2adb3d51523f31d033",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4"
+  },
+  "dxil.tar.gz": {
+    "repo": "HansKristian-Work/dxil-spirv",
+    "commit": "7ce4a2d2aae92fd4a078c10a59178bafa0668af0",
+    "sha256": "94886d30708cfcd1dfd3704543a5364712d44e28d7dffccf0eaa9c1b7727a10f",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4/subprojects/dxil-spirv"
+  },
+  "vulkan.tar.gz": {
+    "repo": "KhronosGroup/Vulkan-Headers",
+    "commit": "ee2ec5fd83dafce291024683b50dc89219333076",
+    "sha256": "df7a152381a7fdaf98e36de7716b8d6d6ead776764bc76d1a1aef9049d1bca89",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4/khronos/Vulkan-Headers"
+  },
+  "spirv.tar.gz": {
+    "repo": "KhronosGroup/SPIRV-Headers",
+    "commit": "f88a2d766840fc825af1fc065977953ba1fa4a91",
+    "sha256": "028424e4934f2ed8567319939e79d0a87e529ac7c504501b8b406f98598bdadd",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4/khronos/SPIRV-Headers"
+  },
+  "dxbc.tar.gz": {
+    "repo": "doitsujin/dxbc-spirv",
+    "commit": "ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e",
+    "sha256": "e18c95c4784b32e447dccc3d61d731c26103ceb8850ba5911eb8f5b1b56178a4",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4/subprojects/dxil-spirv/subprojects/dxbc-spirv"
+  },
+  "dxspv.tar.gz": {
+    "repo": "KhronosGroup/SPIRV-Headers",
+    "commit": "f6f78c717057ac7f5f3ea021f3f962aaf9d4da7e",
+    "sha256": "310e2629c52ec63e37dcb01588283a685b639d4c01522bc91b282fd3b737c581",
+    "directory": "vkd3d-proton-16ff748bd71a8662ac993fdf66f79370357608c4/subprojects/dxil-spirv/third_party/spirv-headers"
+  },
+  "mingw.tar.xz": {
+    "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-macos-universal.tar.xz",
+    "sha256": "b4351e7d29b9b0a706802a29e9006b0c617e06608d8d781d521d463c783bf46c"
+  },
+  "glslang.tar.gz": {
+    "url": "https://ghcr.io/v2/homebrew/core/glslang/blobs/sha256:eeb20947e6d846a2f40ac4d4afce571b906baec2438aba538c7a4e3ebd2c23d7",
+    "sha256": "eeb20947e6d846a2f40ac4d4afce571b906baec2438aba538c7a4e3ebd2c23d7"
+  },
+  "spirv-tools.tar.gz": {
+    "url": "https://ghcr.io/v2/homebrew/core/spirv-tools/blobs/sha256:a2043c527c13c8de21da81c96a67202b364dc3c938c15aa54d0cfc64b4af94ef",
+    "sha256": "a2043c527c13c8de21da81c96a67202b364dc3c938c15aa54d0cfc64b4af94ef"
+  }
+}
