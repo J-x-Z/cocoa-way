@@ -20,7 +20,10 @@ use crate::State;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
-const MAX_POOL_BYTES: u64 = 256 * 1024 * 1024;
+// Scrollable clients such as foot reserve a sparse file and move their
+// buffer within it. We retain the fd, not the mapping; reads and allocations
+// remain bounded by the visible rectangle and MAX_FRAME_BYTES.
+const MAX_POOL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_POOLS: usize = 32;
 
 /// Native-endian 32-bit words; ARGB alpha is premultiplied, XRGB is opaque.

@@ -48,7 +48,7 @@
 //! Damage is a hint unless [Provider::incremental] explicitly opts into
 //! packed updates. Dropped intermediates require a full snapshot. Reads use positioned
 //! file I/O, not mmap. Producers must not modify pixels before release.
-//! Limits: 128 surfaces, 32 live pools of up to 256 MiB each, 16,384 pixels per
+//! Limits: 128 surfaces, 32 live pools of up to 512 MiB each, 16,384 pixels per
 //! dimension, 64 MiB per snapshot, 64 pending callbacks per surface and 32
 //! outstanding configures per toplevel. Intended for cooperating local clients;
 //! not a complete compositor or a sandbox for arbitrary peers.

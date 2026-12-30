@@ -721,6 +721,30 @@ fn rejects_invalid_buffer_layouts_formats_and_resize() {
 }
 
 #[test]
+fn scroll_pool_is_an_address_range_not_a_frame_allocation() {
+    use std::os::unix::fs::FileExt;
+    const SIZE: i32 = 512 << 20;
+    let backing = file(&[]);
+    backing.set_len(SIZE as u64).unwrap();
+    let mut p = Pair::new(false);
+    let surface = p.surface();
+    let pool = p.pool(&backing, SIZE);
+    for (offset, pixel) in [(SIZE / 4, 0x15), (SIZE - 16, 0xf3)] {
+        backing.write_all_at(&[pixel; 16], offset as u64).unwrap();
+        let buffer = pool.create_buffer(offset, 2, 2, 8, Format::Xrgb8888, &p.q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 2, 2);
+        surface.commit();
+        assert_eq!(p.sync(), [Event::Release(buffer.id().protocol_id())]);
+        assert_eq!(p.frames.borrow_mut().pop().unwrap().pixels, [pixel; 16]);
+        buffer.destroy();
+    }
+    backing.set_len(SIZE as u64 + 1).unwrap();
+    pool.resize(SIZE + 1);
+    p.rejected("wl_shm", wl_shm::Error::InvalidStride as u32);
+}
+
+#[test]
 fn rejects_oversized_frame_even_when_pool_is_large_enough() {
     let p = Pair::new(false);
     let backing = file(&[]);
