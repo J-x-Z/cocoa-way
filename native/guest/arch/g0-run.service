@@ -1,0 +1,12 @@
+[Unit]
+Description=Cocoa-Way graphics session
+ConditionKernelCommandLine=g2.phase=venus-icd
+RequiresMountsFor=/host
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /host/Arch/guest-run.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity
