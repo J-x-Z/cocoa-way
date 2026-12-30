@@ -271,8 +271,8 @@ impl Stats {
         let t = cocoa_way_core::cadence::Intervals::finish(&mut self.presented)?;
         Some(format!(
             concat!(
-                r#""cadence_ns":{{"span":{},"p50":{},"p95":{},"p99":{},"#,
-                r#""longest":{},"slow_1":{},"slow_01":{}}},"#,
+                r#""cadence_span_ns":{},"cadence_p50_ns":{},"cadence_p95_ns":{},"cadence_p99_ns":{},"#,
+                r#""cadence_longest_ns":{},"cadence_slow_1_ns":{},"cadence_slow_01_ns":{},"#,
             ),
             t.span, t.p50, t.p95, t.p99, t.longest, t.slow_1, t.slow_01
         ))
@@ -432,12 +432,11 @@ mod tests {
         stats.mixed_roots = true;
         assert!(stats.cadence(0).is_none());
         stats.mixed_roots = false;
-        assert!(
-            stats
-                .cadence(0)
-                .unwrap()
-                .contains(r#""span":10000000,"p50":10000000"#)
-        );
+        let fields = stats.cadence(0).unwrap();
+        // The launcher's event journal rejects nested and duplicate fields.
+        assert!(!fields.contains(['{', '}']));
+        assert_eq!(fields.matches("\":").count(), 7);
+        assert!(fields.contains(r#""cadence_span_ns":10000000,"cadence_p50_ns":10000000"#));
     }
 
     #[test]

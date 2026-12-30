@@ -40,15 +40,14 @@ fn observed_cadence(video: &serde_json::Value, unique: u64) -> Option<super::cad
     if video["rx_to_presented_samples"] != unique || video["rx_to_presented_truncated"] != false {
         return None;
     }
-    let gaps = &video["cadence_ns"];
     super::cadence::Rate::from_intervals(unique, cocoa_way_core::cadence::Intervals {
-        span: gaps["span"].as_u64()?,
-        p50: gaps["p50"].as_u64()?,
-        p95: gaps["p95"].as_u64()?,
-        p99: gaps["p99"].as_u64()?,
-        longest: gaps["longest"].as_u64()?,
-        slow_1: gaps["slow_1"].as_u64()?,
-        slow_01: gaps["slow_01"].as_u64()?,
+        span: video["cadence_span_ns"].as_u64()?,
+        p50: video["cadence_p50_ns"].as_u64()?,
+        p95: video["cadence_p95_ns"].as_u64()?,
+        p99: video["cadence_p99_ns"].as_u64()?,
+        longest: video["cadence_longest_ns"].as_u64()?,
+        slow_1: video["cadence_slow_1_ns"].as_u64()?,
+        slow_01: video["cadence_slow_01_ns"].as_u64()?,
     })
 }
 
@@ -636,8 +635,10 @@ mod tests {
     fn only_complete_observed_intervals_have_a_presentation_rate() {
         let mut video = json!({
             "rx_to_presented_samples": 101, "rx_to_presented_truncated": false,
-            "cadence_ns": {"span": 2_020_000_000_u64, "p50": 20_000_000, "p95": 20_000_000,
-                "p99": 20_000_000, "longest": 40_000_000, "slow_1": 40_000_000, "slow_01": 0}
+            "cadence_span_ns": 2_020_000_000_u64, "cadence_p50_ns": 20_000_000,
+            "cadence_p95_ns": 20_000_000, "cadence_p99_ns": 20_000_000,
+            "cadence_longest_ns": 40_000_000, "cadence_slow_1_ns": 40_000_000,
+            "cadence_slow_01_ns": 0
         });
         let rate = observed_cadence(&video, 101).unwrap();
         assert_eq!(rate.average_millifps, 49_505);
@@ -646,7 +647,7 @@ mod tests {
         video["rx_to_presented_truncated"] = json!(true);
         assert!(observed_cadence(&video, 101).is_none());
         video["rx_to_presented_truncated"] = json!(false);
-        video["cadence_ns"]["slow_1"] = json!(0);
+        video["cadence_slow_1_ns"] = json!(0);
         assert!(observed_cadence(&video, 101).is_none());
     }
 

@@ -371,13 +371,13 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
 }
 
 static BOOL counters(NSDictionary *p) {
-    NSDictionary *gaps = p[@"cadence_ns"];
-    if (p.count != (gaps ? 13 : 12)) return NO;
-    if (gaps) {
-        if (![gaps isKindOfClass:[NSDictionary class]] || gaps.count != 7 ||
-            number(p[@"unique_presented"]) < 2 || number(p[@"unique_presented"]) > 65536) return NO;
-        for (NSString *key in words(@"span p50 p95 p99 longest slow_1 slow_01"))
-            if (number(gaps[key]) == UINT64_MAX) return NO;
+    BOOL cadence = p[@"cadence_span_ns"] != nil;
+    if (p.count != (cadence ? 19 : 12)) return NO;
+    if (cadence) {
+        if (number(p[@"unique_presented"]) < 2 || number(p[@"unique_presented"]) > 65536) return NO;
+        for (NSString *key in words(@"cadence_span_ns cadence_p50_ns cadence_p95_ns cadence_p99_ns "
+                                    @"cadence_longest_ns cadence_slow_1_ns cadence_slow_01_ns"))
+            if (number(p[key]) == UINT64_MAX) return NO;
     }
     for (NSString *k in words(@"surface_frames mtl_submitted presented_nonzero presented_missing unique_presented receipt_pending receipt_overflow rx_to_presented_samples"))
         if (number(p[k]) == UINT64_MAX) return NO;
