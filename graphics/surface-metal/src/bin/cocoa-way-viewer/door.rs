@@ -43,6 +43,34 @@ fn fail() -> io::Error {
     io::Error::other("unexpected private viewer traffic")
 }
 
+#[cfg(feature = "game-session")]
+pub(super) fn check_gamepad() -> io::Result<()> {
+    // Borrow only. The native adapter takes ownership on the first resume.
+    let mut kind: libc::c_int = 0;
+    let mut len = size_of_val(&kind) as libc::socklen_t;
+    let mut peer = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut size = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    unsafe {
+        if libc::fcntl(7, libc::F_GETFD) < 0
+            || libc::getpeername(7, peer.as_mut_ptr().cast(), &mut size) < 0
+            || libc::getsockopt(
+                7,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&raw mut kind).cast(),
+                &mut len,
+            ) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if peer.assume_init().ss_family as libc::c_int != libc::AF_UNIX || kind != libc::SOCK_STREAM
+        {
+            return Err(io::Error::other("expected a private gamepad stream"));
+        }
+    }
+    Ok(())
+}
+
 /// The Receiver holds one authoritative raster. Ownership moves, never the pixels.
 pub struct Update {
     pub commit: Commit,
@@ -91,7 +119,11 @@ fn read_device(control: &mut UnixStream) -> io::Result<Device> {
             "Linux requested --manual-start but the VM worker did not",
         ));
     }
-    Device::parse(&ready).map_err(|_| fail())
+    let device = Device::parse(&ready).map_err(|_| fail())?;
+    if (device == Device::ManagedGame) != cfg!(feature = "game-session") {
+        return Err(fail());
+    }
+    Ok(device)
 }
 
 #[cfg(feature = "app-slot")]
@@ -409,6 +441,8 @@ enum Packet {
     Input(Outgoing),
     Pair(RelativePair),
     Window(WindowAction),
+    #[cfg(feature = "game-session")]
+    StopSession,
 }
 impl Packet {
     fn merged(self, previous: Self) -> Option<Self> {
@@ -462,6 +496,8 @@ impl Packet {
 
 #[derive(Default)]
 struct Queue {
+    #[cfg(feature = "game-session")]
+    local: [u64; 5],
     timing: Option<Box<metrics::Input>>,
     packets: VecDeque<(Key, Packet)>,
     sent: u64,
@@ -616,6 +652,10 @@ impl Sender {
         }
         self.post(key, Packet::Window(action))
     }
+    #[cfg(feature = "game-session")]
+    pub fn stop_session(&self, root: Key) -> io::Result<()> {
+        self.post(root, Packet::StopSession)
+    }
     fn post(&self, key: Key, event: Packet) -> io::Result<()> {
         self.0
             .queue
@@ -678,9 +718,26 @@ impl Pipe {
                 .map_err(|_| fail())?;
             let (target, packet) = q.packets.pop_front().ok_or_else(fail)?;
             q.sent = q.sent.checked_add(1).ok_or_else(fail)?;
+            #[cfg(feature = "game-session")]
+            match packet {
+                Packet::Pair(_) => q.local[2] += 1,
+                Packet::Input(p) => match p.event {
+                    Event::Key {
+                        down: true,
+                        repeat: false,
+                        ..
+                    } => q.local[0] += 1,
+                    Event::Button { down: true, .. } => q.local[1] += 1,
+                    Event::Relative { .. } => q.local[2] += 1,
+                    Event::Lock(true) => q.local[3] += 1,
+                    Event::Focus(true) => q.local[4] += 1,
+                    _ => (),
+                },
+                Packet::Window(_) | Packet::StopSession => (),
+            }
             let serial = q.sent;
             if let Some(timing) = &mut q.timing {
-                timing.begin(serial, !matches!(packet, Packet::Window(_)));
+                timing.begin(serial, matches!(packet, Packet::Input(_) | Packet::Pair(_)));
             }
             drop(q);
             let packet = match packet {
@@ -690,6 +747,18 @@ impl Pipe {
                         RelativePair::KIND,
                         &pair.encode(target, serial),
                     )?;
+                    continue;
+                }
+                #[cfg(feature = "game-session")]
+                Packet::StopSession => {
+                    let bytes = WindowRequest {
+                        target,
+                        serial,
+                        action: WindowAction::Close,
+                    }
+                    .encode()
+                    .map_err(|_| fail())?;
+                    lane.send(&mut socket, cocoa_way_core::transport::GAME_STOP, &bytes)?;
                     continue;
                 }
                 Packet::Window(action) => {
@@ -751,12 +820,26 @@ impl Pipe {
                     }
                     self.ready.notify_one();
                 }
-                (3, 8) => {
+                (kind, 8)
+                    if kind == 3
+                        || (cfg!(feature = "game-session")
+                            && kind == cocoa_way_core::transport::GAME_STOPPED) =>
+                {
+                    if kind == cocoa_way_core::transport::GAME_STOPPED {
+                        println!("CW_SESSION_STOPPED events={value}");
+                    }
+                    #[cfg(feature = "game-session")]
+                    let ([keys, buttons, relative, locks, focus], sent, answered, rejected) =
+                        (q.local, q.sent, q.answered, q.rejected);
                     let done = Notice::Finished {
                         sent: q.sent,
                         acks: q.answered - q.rejected,
                     };
                     drop(q);
+                    #[cfg(feature = "game-session")]
+                    println!(
+                        "\nCW_LOCAL_INPUT keys={keys} buttons={buttons} relative={relative} locks={locks} focus={focus} sent={sent} answered={answered} rejected={rejected}"
+                    );
                     let (seen, _) = self
                         .drained
                         .wait_timeout_while(
@@ -783,7 +866,27 @@ impl Pipe {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "app-slot")]
+    #[test]
+    fn session_stop_is_not_a_regular_window_capability() {
+        let panel = Device::PanelWindow { paired: true };
+        for (greeting, managed) in [
+            (panel.greeting(), false),
+            (cocoa_way_core::transport::MANAGED_GAME, true),
+        ] {
+            let (mut guest, mut viewer) = UnixStream::pair().unwrap();
+            guest.write_all(greeting).unwrap();
+            assert_eq!(
+                read_device(&mut viewer).ok(),
+                (managed == cfg!(feature = "game-session")).then_some(if managed {
+                    Device::ManagedGame
+                } else {
+                    panel
+                })
+            );
+        }
+    }
+
+    #[cfg(all(feature = "app-slot", not(feature = "game-session")))]
     #[test]
     fn slot_preambles_must_match_both_endpoints() {
         for request in [None, Some(Device::PanelSlot), Some(Device::GameSlot)] {

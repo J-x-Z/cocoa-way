@@ -4,6 +4,8 @@
 #[path = "../../../../app_slot.rs"]
 mod app_slot;
 mod clipboard;
+#[cfg(feature = "game-session")]
+mod game;
 mod pointer;
 mod port;
 mod session;
@@ -24,6 +26,9 @@ use std::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+#[cfg(feature = "game-session")]
+use game::USAGE;
+#[cfg(not(feature = "game-session"))]
 const USAGE: &str = "cocoa-way-bridge --capabilities | (run-fds | run-virtio [--manual-start]) [--pointer | --cursor-images [--clipboard-text [--clipboard-png]] [--popups] [--subsurfaces]] [--row-diff | --row-reuse | --rect-diff | --regions | --fused] [--capture-stats] [--keymap FILE] [--output W H SCALE MILLIHZ [--viewport-scale N]] -- /absolute/program [args...]\n\
 Run unprivileged on Linux. One Wayland connection via WAYLAND_SOCKET.\n\
 Panel kit: cocoa-way-bridge app [--layout us|gb|de|fr] [--paced] [--paired-motion] [--window-state] /absolute/program [args...]. Requests approval on the Mac, defaults to US and has no host clipboard.\n\
@@ -166,7 +171,27 @@ fn stage(label: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("{label}: {e}"))
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
+fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options> {
+    #[cfg(feature = "game-session")]
+    {
+        let argv: Vec<_> = args.collect();
+        if !game::prepared(&argv) {
+            return Err(invalid(USAGE));
+        }
+        let mut options = parse_options(argv.into_iter())?;
+        if !options.private_display
+            || !matches!(options.device, Device::PanelWindow { paired: true })
+        {
+            return Err(invalid("expected private game display"));
+        }
+        options.device = Device::ManagedGame;
+        Ok(options)
+    }
+    #[cfg(not(feature = "game-session"))]
+    parse_options(args)
+}
+
+fn parse_options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     let source = match args.next().as_deref().and_then(|a| a.to_str()) {
         Some("app") => {
             let mut args = args.peekable();
@@ -196,7 +221,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
             if !program.is_absolute() {
                 return Err(invalid("app requires an absolute Linux executable path"));
             }
-            #[cfg(feature = "app-slot")]
+            #[cfg(all(feature = "app-slot", not(feature = "game-session")))]
             if private_display
                 && (!cfg!(any(target_os = "linux", test))
                     || !window_state
@@ -474,6 +499,10 @@ fn check_layout(args: &[OsString]) -> io::Result<Layout> {
 }
 
 fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
+    #[cfg(feature = "game-session")]
+    if !matches!(args, [program] if program == "/bin/bash") {
+        return Err(invalid(USAGE));
+    }
     let layout = check_layout(args)?;
     unprivileged()?;
     Keymap::Panel(layout).open()?;
@@ -488,6 +517,8 @@ fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
 
 fn run(mut options: Options) -> io::Result<ExitCode> {
     unprivileged()?;
+    #[cfg(feature = "game-session")]
+    game::offline()?;
     if matches!(options.keymap, Some(Keymap::Panel(_))) {
         panel_program(&options.program)?;
     }
@@ -542,6 +573,8 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
             .map_err(stage("read panel display mode"))?;
         let output = OutputConfig::decode(&bytes, link)
             .map_err(|_| invalid("invalid panel display mode"))?;
+        #[cfg(feature = "game-session")]
+        let output = game::game_monitor(output);
         options.viewport_scale = Some(output.scale * 120);
         options.output = Some(output);
         if options.panel_clock {
@@ -550,8 +583,10 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
     } else if options.panel_clock {
         return Err(invalid("--paced requires the panel display mode"));
     }
-    session::run(options, keymap, link, control, input, graphics, extra)?;
-    Ok(ExitCode::SUCCESS)
+    // Approval can take minutes. Recheck before handing off to Wine.
+    #[cfg(feature = "game-session")]
+    game::offline()?;
+    session::run(options, keymap, link, control, input, graphics, extra)
 }
 
 #[cfg(all(feature = "app-slot", any(target_os = "linux", test)))]
@@ -613,6 +648,13 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--capabilities") => {
+                if cfg!(feature = "game-session") {
+                    println!(
+                        r#"{{"version":1,"transport":"CWT1","game_session":{},"run_fds":false,"run_virtio":false,"panel_app":false,"network_listener":false,"manual_start":"required"}}"#,
+                        cfg!(target_os = "linux")
+                    );
+                    return ExitCode::SUCCESS;
+                }
                 let layouts: Vec<_> = Layout::ALL
                     .into_iter()
                     .filter(|layout| !layout.bytes().is_empty())
@@ -632,7 +674,7 @@ fn main() -> ExitCode {
     let result = match args.first().and_then(|s| s.to_str()) {
         Some("check") => check_panel(&args[1..]),
         #[cfg(all(feature = "app-slot", target_os = "linux"))]
-        Some("slot-lab") => run_slot(&args[1..]),
+        Some("slot-lab") if !cfg!(feature = "game-session") => run_slot(&args[1..]),
         _ => parse(args.into_iter()).and_then(run),
     };
     match result {

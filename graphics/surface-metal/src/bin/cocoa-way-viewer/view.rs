@@ -372,7 +372,12 @@ impl View {
                 .latch
                 .offer(&self.gpu, image, &mut update.damage, eligible)?
             {
-                self.received = Some(crate::receipt::Frame::new(image.serial, rx, update.marker));
+                self.received = Some(crate::receipt::Frame::root(
+                    image.serial,
+                    rx,
+                    update.marker,
+                    image.desc.pixels,
+                ));
                 self.revision += 1;
                 update.release(crate::metrics::Applied::Deferred)?;
                 self.request();
@@ -402,10 +407,11 @@ impl View {
                     if frame.commit.surface == root
                         && let Some(rx) = frame.received
                     {
-                        self.received = Some(crate::receipt::Frame::new(
+                        self.received = Some(crate::receipt::Frame::root(
                             submission.serial,
                             rx,
                             frame.marker,
+                            image.desc.pixels,
                         ));
                     }
                     self.revision += 1;

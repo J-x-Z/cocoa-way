@@ -2,10 +2,122 @@ use super::*;
 use std::{io::Cursor, os::unix::net::UnixStream};
 
 fn args(text: &str) -> io::Result<Options> {
-    parse(text.split_whitespace().map(OsString::from))
+    // Transport fixtures exercise the common option decoder, not the game CLI.
+    parse_options(text.split_whitespace().map(OsString::from))
 }
 
-#[cfg(feature = "app-slot")]
+#[cfg(feature = "game-session")]
+#[test]
+fn game_session_has_one_prepared_command() {
+    let command = [
+        "app",
+        "--private-display",
+        "--window-state",
+        "--paired-motion",
+        "/bin/bash",
+        "/host/Ready/primary.sh",
+        "--prepared",
+        "umu11",
+        "401",
+    ];
+    let launch = |words: &[&str]| parse(words.iter().map(OsString::from));
+    let options = launch(&command).unwrap();
+    assert!(options.private_display && options.manual_start && options.pointer);
+    assert!(options.subsurfaces && !options.panel_clock && options.slot.take().is_none());
+    assert!(options.source == Source::Virtio && options.rows == Rows::Rect);
+    assert_eq!(options.device, Device::ManagedGame);
+    assert_eq!(
+        options.device.required(),
+        Device::PanelWindow { paired: true }.required()
+    );
+    assert_eq!(options.keymap, Some(Keymap::Panel(Layout::Us)));
+    assert_eq!(options.program, PathBuf::from("/bin/bash"));
+    assert_eq!(options.args, command[5..]);
+    for i in 0..command.len() {
+        let mut missing = command.to_vec();
+        missing.remove(i);
+        assert!(launch(&missing).is_err());
+    }
+    for (i, value) in [
+        (0, "slot-lab"),
+        (1, "--paced"),
+        (2, "--paired-motion"),
+        (3, "--window-state"),
+        (4, "/bin/sh"),
+        (4, "/bin//bash"),
+        (5, "/host/Games/fex/pe/window.sh"),
+        (6, "--run"),
+        (7, "fte"),
+        (8, ""),
+        (8, "0"),
+        (8, "1"),
+        (8, "0401"),
+        (8, "+401"),
+        (8, "-1"),
+        (8, "2147483648"),
+        (8, "401\n"),
+    ] {
+        let mut bad = command;
+        bad[i] = value;
+        assert!(launch(&bad).is_err(), "{bad:?}");
+    }
+    let mut out_of_order = command;
+    out_of_order.swap(2, 3);
+    assert!(launch(&out_of_order).is_err());
+    for extra in ["LC_ALL=C", "CW_PRIMARY_FD=6", "LD_PRELOAD=x", "--paced"] {
+        let mut bad = command.to_vec();
+        bad.push(extra);
+        assert!(launch(&bad).is_err());
+    }
+    for verb in ["run-fds", "run-virtio"] {
+        assert!(launch(&[verb, "--", "/bin/bash"]).is_err());
+    }
+    let mut slot = vec![OsString::from("2"), OsString::from("0")];
+    slot.extend(command.map(OsString::from));
+    assert!(slot_options(&slot).is_err());
+    assert!(check_panel(&["/bin/sh".into()]).is_err());
+}
+
+#[cfg(feature = "game-session")]
+#[test]
+fn game_session_requires_one_offline_namespace() {
+    let cmd = "quiet g2.phase=venus-icd g2.namespace=metal-vz-graphics-app-fte-ready-a1";
+    assert!(game::namespace(cmd));
+    for bad in [
+        format!("{cmd} g2.phase=venus-icd"),
+        format!("{cmd} g2.namespace=other"),
+        format!("{cmd}0"),
+        cmd.replace("venus-icd", "venus"),
+        cmd.replace("ready-a1", "other"),
+        cmd.replace("g2.phase=venus-icd", ""),
+    ] {
+        assert!(!game::namespace(&bad));
+    }
+    let only = |names: &[&str]| game::loopback_only(names.iter().map(|s| Ok(OsString::from(s))));
+    assert!(only(&["lo"]));
+    assert!(!only(&[]) && !only(&["eth0"]) && !only(&["lo", "eth0"]));
+    assert!(!game::loopback_only(
+        [Ok("lo".into()), Err(io::Error::other("net"))].into_iter()
+    ));
+}
+
+#[cfg(feature = "game-session")]
+#[test]
+fn game_session_uses_wine_sdr_not_the_host_desktop() {
+    let mode = game::game_monitor(OutputConfig {
+        width: 3840,
+        height: 2160,
+        scale: 2,
+        refresh_millihz: 60000,
+    });
+    assert_eq!(
+        (mode.width, mode.height, mode.scale, mode.refresh_millihz),
+        (1920, 1080, 1, 74973)
+    );
+    assert_eq!(game::game_monitor(mode), mode);
+}
+
+#[cfg(all(feature = "app-slot", not(feature = "game-session")))]
 #[test]
 fn private_display_is_a_separate_lab_route() {
     let launcher = "/bin/bash /host/Games/fex/pe/window.sh --prepared";
@@ -27,7 +139,7 @@ fn private_display_is_a_separate_lab_route() {
     );
 }
 
-#[cfg(feature = "app-slot")]
+#[cfg(all(feature = "app-slot", not(feature = "game-session")))]
 #[test]
 fn slot_routes_and_game_handshake() {
     use cocoa_way_core::{raster::slot::Capacity, transport::TOPLEVELS};
@@ -575,6 +687,7 @@ fn ports_reject_regular_files_and_terminate_on_eof() {
     assert!(port.read_exact(&mut bytes[..1]).is_err());
 }
 
+#[cfg(not(feature = "game-session"))]
 #[test]
 fn child_exit_closes_an_empty_session_without_graphics_credit() {
     let (control, _c) = pair();

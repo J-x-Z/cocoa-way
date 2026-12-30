@@ -196,6 +196,18 @@ impl Tree {
             && !self.erases.contains(&key)
     }
 
+    #[cfg(feature = "game-session")]
+    pub fn report_callback_limit(&self, key: Key) {
+        let node = &self.nodes[&key];
+        let visible = self.root(key).is_some_and(|root| {
+            self.nodes[&root].layers.iter().any(|p| p.key == key)
+        });
+        eprintln!(
+            "CW_CALLBACK_TREE child={} synced={} visible={visible} applied={} has_image={}",
+            node.child, self.synced(key), node.callbacks.len(), node.frame.is_some()
+        );
+    }
+
     pub fn callbacks(&self, key: Key) -> usize {
         self.nodes[&key].callbacks.len()
             + self

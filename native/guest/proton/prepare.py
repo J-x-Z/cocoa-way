@@ -75,12 +75,12 @@ def sha(buf):
     return hashlib.sha256(buf).hexdigest()
 
 
-def write(path, data):
+def write(path, data, mode=0o400):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as f:
         f.write(data)
         f.flush()
-        os.fchmod(f.fileno(), 0o400)
+        os.fchmod(f.fileno(), mode)
 
 
 def entry(pin, mode=0o444):
@@ -93,12 +93,13 @@ class Components:
         self.root = root
         self.pins = json.loads((HERE / "components.json").read_bytes())
         self.verified = {}
+        self.engines = {}
         LIBC.fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 
     def stage(self, path, pin, mode=0o400):
         # Borrow one immutable descriptor from validation through cloning. Reuse
         # only its validated identity within this build, never an old sidecar.
-        source = self.root / path.name
+        source = self.engines.get(path.name, self.root / path.name)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
@@ -124,7 +125,10 @@ class Components:
                     "component changed: " + source.name)
 
     def assets(self, root):
-        entries = {}
+        boot = GUEST + "Arch/guest-run.sh"
+        raw = (HERE / "guest/guest-run.sh").read_bytes()
+        write(root / boot, raw, 0o444)
+        entries = {boot: entry((len(raw), sha(raw)))}
         for name, pin in self.pins["assets"].items():
             target = root / name
             mode = 0o500 if target.name in EXECUTABLE else (
@@ -225,7 +229,15 @@ def main():
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
     parser.add_argument("--include-wow64", action="store_true", help="also bind the PE32 catalog session")
     parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
+    parser.add_argument("--virgl-headers", type=Path,
+                        help="build VZ host, viewer and Linux bridge with matching renderer headers")
+    parser.add_argument("--guest-rustc", type=Path, help="rustc with aarch64-unknown-linux-musl installed")
+    parser.add_argument("--aether-sdk", type=Path,
+                        help="AetherLang 0.4.1 directory for LLVM kernels (otherwise portable C)")
+    parser.add_argument("--engine-cache", type=Path, help="external Cargo/Swift cache directory")
     args = parser.parse_args()
+    require(args.virgl_headers or not (args.aether_sdk or args.engine_cache or args.guest_rustc),
+            "engine options require --virgl-headers")
     require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid()
             and os.getuid() == os.geteuid(), "use an unprivileged Apple Silicon Mac")
     os.umask(0o077)
@@ -235,6 +247,21 @@ def main():
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
     components = Components(args.components)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
+        if args.virgl_headers:
+            import engine
+
+            cache = args.engine_cache or dst.parent / ".cw-game-engine-cache"
+            cache.mkdir(mode=0o700, exist_ok=True)
+            require(private_root(cache) == dst.parent.stat().st_dev and not cache.is_relative_to(dst),
+                    "engine cache must be on the destination volume, outside the library")
+            tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
+            pins = engine.build(Path(work), cache, args.virgl_headers, tools, components, args.guest_rustc)
+            for name, pin in pins.items():
+                components.engines[name] = Path(work) / name
+                group = components.pins["session" if name == "cw-pad" else "assets"]
+                targets = [p for p in group if Path(p).name == name]
+                require(len(targets) == 1, "missing or ambiguous engine target: " + name)
+                group[targets[0]] = pin
         library = Path(work) / "library"
         components.generation(library, False, args.topology)
         if args.include_wow64:

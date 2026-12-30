@@ -59,16 +59,30 @@ pub struct Frame {
     serial: u64,
     rx: f64,
     marker: Option<u16>,
+    #[cfg(feature = "game-session")]
+    pixels: cocoa_way_core::Size,
     shown: Cell<bool>,
     sample: Cell<Option<usize>>,
 }
 
 impl Frame {
-    pub fn new(serial: u64, rx: f64, marker: Option<u16>) -> Rc<Self> {
+    #[cfg(test)]
+    fn new(serial: u64, rx: f64, marker: Option<u16>) -> Rc<Self> {
+        Self::root(serial, rx, marker, cocoa_way_core::Size { w: 0, h: 0 })
+    }
+
+    pub fn root(
+        serial: u64,
+        rx: f64,
+        marker: Option<u16>,
+        _pixels: cocoa_way_core::Size,
+    ) -> Rc<Self> {
         Rc::new(Self {
             serial,
             rx,
             marker,
+            #[cfg(feature = "game-session")]
+            pixels: _pixels,
             shown: Cell::new(false),
             sample: Cell::new(None),
         })
@@ -180,6 +194,15 @@ impl Stats {
         let Some(frame) = frame else { return };
         if !frame.shown.replace(true) {
             self.unique += 1;
+            // The callback can trail a resize. Use the matched root image,
+            // not the current window, drawable or logical guest size.
+            #[cfg(feature = "game-session")]
+            if self.unique == 1 && frame.pixels.valid() {
+                println!(
+                    "CW_RENDER_SIZE width={} height={}",
+                    frame.pixels.w, frame.pixels.h
+                );
+            }
         }
         if !frame.rx.is_finite() || frame.rx <= 0. || time < frame.rx {
             return;

@@ -1,3 +1,162 @@
+import Foundation
+import Virtualization
+import Darwin
+
+final class VenusAddressSpace: BlobAddressSpace {
+    private final class RegionOwner { var region: VZVirtioSharedMemoryRegion? }
+    private let owner: RegionOwner
+    private let boundary: BlobMapBoundary
+    var granule: UInt64 { boundary.granule }
+    var aperture: UInt64 { boundary.aperture }
+    let cached = true
+    var retainedCount: Int { boundary.retainedCount }
+    var pendingCount: Int { boundary.pendingCount }
+    var region: VZVirtioSharedMemoryRegion? { get { owner.region } set { owner.region = newValue } }
+    init(profile: VenusGraphicsProfile) {
+        let owner = RegionOwner(); self.owner = owner
+        let limit = profile.aperture
+        boundary = BlobMapBoundary(aperture: limit,
+            map: { backing, offset, completion in
+                guard let region = owner.region else { completion(false); return }
+                region.mapMemory(backing.pointer, atOffset: offset, size: UInt64(backing.size)) { completion($0 == nil) }
+            }, unmap: { offset, bytes, completion in
+                guard let region = owner.region else { completion(false); return }
+                region.unmapMemory(atOffset: offset, size: bytes) { completion($0 == nil) }
+            }, trace: { g2emit($0, $1) })
+    }
+    func map(_ backing: OwnedBlobBacking, offset: UInt64, completion: @escaping (Bool) -> Void) {
+        boundary.map(backing, offset: offset, completion: completion)
+    }
+    func unmap(offset: UInt64, bytes: UInt64, completion: @escaping (Bool) -> Void) {
+        boundary.unmap(offset: offset, bytes: bytes, completion: completion)
+    }
+    func drainAfterVMStop(_ done: @escaping () -> Void) { boundary.drainAfterVMStop(done) }
+}
+
+// Compiled only for the isolated, offline game session provider.
+final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate {
+    private let addressSpace: VenusAddressSpace
+    let backend: VenusGuestBoundary
+    private var device: VZCustomVirtioDevice?
+    private var ready = false, epoch: UInt64 = 0
+    private var streams = [VenusFIFO(), VenusFIFO()]
+    var activity: CWSessionActivity?
+    private var submitHistory = CWGPUSpan()
+    private var failures = 0, replies = 0
+    private var awaitingDriver = false
+#if CW_AETHER
+    private let decoder = "aether-1"
+#else
+    private let decoder = "portable-1"
+#endif
+
+    init(profile: VenusGraphicsProfile) throws {
+        guard profile == .game else { throw GPUCode.invalidParameter }
+        let space = VenusAddressSpace(profile: profile)
+        addressSpace = space
+        backend = try VenusGuestBoundary(addressSpace: space, maximumBytes: profile.budget)
+        super.init()
+        backend.owner.onQuiescent = { fields in
+            var fields = fields
+            fields["aliases"] = space.retainedCount; fields["alias_pending"] = space.pendingCount
+            var info = mach_task_basic_info()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
+            let status = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+                }
+            }
+            fields["resident_bytes"] = status == KERN_SUCCESS ? info.resident_size : 0
+            g2emit("g2_venus_renderer_quiescent", fields)
+        }
+        backend.trace = { g2emit($0, $1) }
+        backend.onResetSettled = { [weak self] in
+            guard let self else { return }
+            self.streams = [VenusFIFO(), VenusFIFO()]
+            if self.awaitingDriver, let device = self.device { self.acceptDriver(device) }
+        }
+    }
+    func append(to configuration: VZVirtualMachineConfiguration) {
+        let gpu = VZCustomVirtioDeviceConfiguration()
+        gpu.deviceID = 16; gpu.pciClassID = 3; gpu.pciSubclassID = 0x80; gpu.virtioQueueCount = 2
+        // Standard VIRGL, RESOURCE_BLOB, CONTEXT_INIT and BLOB_ALIGNMENT.
+        gpu.mandatoryFeatures.subset0 |= VenusConfiguration.features
+        gpu.sharedMemoryRegions = [VZVirtioSharedMemoryRegionConfiguration(regionID: 1, size: addressSpace.aperture)]
+        gpu.deviceSpecificConfiguration = VZVirtioDeviceSpecificConfiguration(configurationData: VenusConfiguration.bytes)
+        gpu.provider = VZCustomVirtioDeviceDelegateProvider(deviceQueue: .main, delegate: self)
+        configuration.customVirtioDevices.append(gpu)
+    }
+    func customVirtioConfiguration(_ configuration: VZCustomVirtioDeviceConfiguration, didCreateDevice device: VZCustomVirtioDevice) {
+        self.device = device; device.delegate = self
+        addressSpace.region = device.sharedMemoryRegions.first
+    }
+    func customVirtioDeviceDidAcceptDriverOk(_ device: VZCustomVirtioDevice) {
+        awaitingDriver = true
+        acceptDriver(device)
+    }
+    private func acceptDriver(_ device: VZCustomVirtioDevice) {
+        guard !backend.owner.closed, let features = device.negotiatedFeatures,
+              VenusConfiguration.accepts(low: features.subset0, high: features.subset1),
+              addressSpace.region?.regionID == 1, addressSpace.region?.size == addressSpace.aperture else {
+            failures += 1; g2emit("g2_venus_driver_rejected"); return
+        }
+        awaitingDriver = false; ready = true
+        g2emit("g2_venus_driver_ok", ["device_id": 16, "capset_id": 4, "region_id": 1,
+            "region_bytes": addressSpace.aperture, "features_low": features.subset0,
+            "blob_alignment": VenusConfiguration.alignment])
+        for i: UInt16 in [0, 1] { if let q = device.queue(at: i) { drain(q) } }
+    }
+    func customVirtioDevice(_ device: VZCustomVirtioDevice, didReceiveNotificationFor queue: VZVirtioQueue) { drain(queue) }
+    func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
+        flushSubmits()
+        // Initial feature-negotiation reset has no Guest renderer context yet.
+        if ready {
+            ready = false; awaitingDriver = false; epoch += 1; streams = [VenusFIFO(), VenusFIFO()]
+            backend.reset()
+        }
+    }
+    func customVirtioDeviceWillStop(_ device: VZCustomVirtioDevice) { flushSubmits(); ready = false; awaitingDriver = false; epoch += 1 }
+    func stopped(_ done: @escaping () -> Void) {
+        flushSubmits()
+        ready = false; awaitingDriver = false; epoch += 1
+        var drained = false
+        backend.waitForGPUAfterStop {
+            self.addressSpace.drainAfterVMStop { self.backend.confirmStopped(); drained = true }
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        func finish() {
+            let counts = backend.owner.counts
+            guard drained, addressSpace.retainedCount == 0, backend.owner.closed,
+                  counts.resources == 0, counts.maps == 0, counts.pins == 0,
+                  backend.blobs.pendingCount == 0 else {
+                if DispatchTime.now().uptimeNanoseconds < deadline {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01, execute: finish)
+                    return
+                }
+                g2emit("g2_venus_cleanup_debt", ["resources": counts.resources, "maps": counts.maps,
+                    "pins": counts.pins, "pending": backend.blobs.pendingCount, "failures": backend.owner.failures,
+                    "aliases": addressSpace.retainedCount, "alias_pending": addressSpace.pendingCount])
+                return
+            }
+            addressSpace.region = nil; device = nil
+            g2emit("g2_venus_summary", [
+                "cw_decoder": decoder,
+                "cw_decoded": streams.reduce(0) { $0 + $1.decoded },
+                "cw_batches": streams.reduce(0) { $0 + $1.batches },
+                "cw_peak": streams.map { $0.peak }.max() ?? 0,
+                "cw_stream_bytes": streams.reduce(0) { $0 + $1.plannedBytes }, "replies": replies, "failures": failures + backend.owner.failures,
+                "submissions": backend.owner.submissions, "gpu_context_fences": backend.owner.gpuCompletions,
+                "peak_blob_bytes": backend.owner.peakBytes,
+                "native_opens": backend.owner.nativeOpens, "native_closes": backend.owner.nativeCloses,
+                "actual_live_resets": 0,
+                "aliases": addressSpace.retainedCount,
+                "resources": counts.resources, "maps": counts.maps, "pins": counts.pins, "renderer_closed": true])
+            if failures + backend.owner.failures == 0 { done() } else { exit(1) }
+        }
+        DispatchQueue.main.async(execute: finish)
+    }
+}
+
 extension VenusVZProvider {
     // A synchronous return keeps draining here, not in a second queued task.
     // A deferred reply resumes the same FIFO. Never dispatch a later descriptor
@@ -22,15 +181,11 @@ extension VenusVZProvider {
             while ready, epoch == generation, !fifo.pending, remaining > 0 {
                 guard let (element, packet, address) = try fifo.take(queue, remaining: remaining) else { return }
                 remaining -= 1
-                let start = measureSubmits ? DispatchTime.now().uptimeNanoseconds : 0
                 // Control handlers may retain the packet across a mapping callback.
                 let control = packet.kind == 0 ? Data(bytes: address, count: Int(packet.length)) : nil
                 fifo.pending = true
                 func finish(_ code: GPUCode, _ command: UInt32, _ fenced: Bool, controlReply: Data? = nil) {
                     guard self.ready, self.epoch == generation else { return }
-                    if start != 0, command == 0x207, packet.ring < 2 {
-                        self.ringTime[Int(packet.ring)] += DispatchTime.now().uptimeNanoseconds - start
-                    }
                     do {
                         if let controlReply {
                             if !controlReply.isEmpty { try element.write(controlReply) }
@@ -48,11 +203,6 @@ extension VenusVZProvider {
                     } catch {
                         self.failures += 1; self.ready = false
                         return
-                    }
-                    if self.presentationLab, code == .ok || code == .mapInfo,
-                       [UInt32(0x208), 0x209, 0x102].contains(command) {
-                        if command == 0x208 { self.presentationMaps.insert(packet.size) }
-                        else { self.presentationMaps.remove(packet.size) }
                     }
                     self.journal(code, command, fenced, packet, generation, control)
                     fifo.pending = false

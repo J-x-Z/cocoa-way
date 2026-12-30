@@ -17,6 +17,7 @@ path = "current/relative_test.rs"
 [features]
 app-slot = ["cocoa-way-core/app-slot", "rustix/time"]
 panel-keymap = []
+game-session = ["app-slot", "panel-keymap"]
 metal-check = ["dep:cocoa-way-surface-metal"]
 preview = [
     "dep:cocoa-way-surface-metal", "cocoa-way-surface-metal/present",

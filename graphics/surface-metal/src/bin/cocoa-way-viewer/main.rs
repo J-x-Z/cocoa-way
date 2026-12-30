@@ -29,8 +29,12 @@ mod pointer;
 mod qt_check;
 mod receipt;
 mod routing;
+mod term;
 mod tree_check;
 mod view;
+#[cfg(feature = "game-session")]
+#[path = "../../../../../native/graphics/input/viewport.rs"]
+mod viewport;
 mod window_state;
 
 use cocoa_way_core::{
@@ -64,6 +68,7 @@ fn unchanged(old: Commit, c: Commit, damage: &Damage) -> bool {
 
 enum Notice {
     Cursor,
+    RequestClose,
     #[cfg(feature = "panel-lab")]
     PanelReady(panel_lab::Ready),
     Clipboard(Option<cocoa_way_core::clipboard::Reply>),
@@ -151,6 +156,8 @@ impl Seat {
 }
 
 struct Viewer {
+    #[cfg(feature = "game-session")]
+    session: Option<viewport::Session>,
     first_window: Option<winit::window::Window>,
     first_gpu: Option<(cocoa_way_surface_metal::MetalReceiver, f64)>,
     demand: bool,
@@ -255,6 +262,28 @@ impl Viewer {
 
     fn handle(&mut self, el: &ActiveEventLoop, msg: Notice) -> io::Result<()> {
         match msg {
+            Notice::RequestClose => {
+                if self.check.is_some() || self.panel_lab() || self.end.is_some() {
+                    return Ok(());
+                }
+                // Only mapped roots, never the prewarmed window or a popup.
+                let id = term::target(self.windows.iter().filter_map(|(&key, w)| {
+                    (w.commit.surface == key && w.commit.buffer.is_some()).then(|| {
+                        (
+                            w.view.window.id(),
+                            self.focus_within(key).is_some() && w.view.window.has_focus(),
+                        )
+                    })
+                }));
+                if let Some(id) = id {
+                    #[cfg(feature = "game-session")]
+                    if let Some(win) = self.windows.values().find(|w| w.view.window.id() == id) {
+                        self.input.stop_session(win.commit.surface)?;
+                    }
+                    #[cfg(not(feature = "game-session"))]
+                    self.window(el, id, WindowEvent::CloseRequested)?;
+                }
+            }
             #[cfg(feature = "panel-lab")]
             Notice::PanelReady(ready) => {
                 self.gate
@@ -264,6 +293,12 @@ impl Viewer {
                 self.finish_panel()?;
             }
             Notice::ModeChanged(key) => {
+                #[cfg(feature = "game-session")]
+                if self.end.is_none() && self.focus_within(key).is_some() {
+                    self.release_pointer(true)?;
+                    self.seat.controls.invalidate_hit();
+                    self.refresh_pointer();
+                }
                 if self.end.is_none()
                     && let Some(w) = self.windows.get_mut(&key)
                     && let Some(observer) = &mut w.native_state
@@ -629,13 +664,14 @@ impl Viewer {
                     && self.end.is_none()
                 {
                     observer.update(&self.input, v, c, changed)?;
-                } else if !lab
-                    && self.check.is_none()
-                    && self.end.is_none()
-                    && changed
-                    && let Some(size) = suggestion(v.size, v.window.scale_factor(), c.scale_120)
-                {
-                    self.input.action(c.surface, WindowAction::Resize(size))?;
+                } else if !lab && self.check.is_none() && self.end.is_none() && changed {
+                    #[cfg(feature = "game-session")]
+                    if viewport::fixed(v) {
+                        return Ok(());
+                    }
+                    if let Some(size) = suggestion(v.size, v.window.scale_factor(), c.scale_120) {
+                        self.input.action(c.surface, WindowAction::Resize(size))?;
+                    }
                 }
             }
             WindowEvent::Occluded(hidden) => {
@@ -781,6 +817,8 @@ impl Viewer {
 
 impl ApplicationHandler<Notice> for Viewer {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        #[cfg(feature = "game-session")]
+        self.session.get_or_insert_with(viewport::Session::open);
         // Only the first negotiated panel application. No window is exposed
         // until a mapped toplevel provides its real size and image.
         if self.first_window.is_none() && self.first_gpu.is_some() {
@@ -847,10 +885,25 @@ impl ApplicationHandler<Notice> for Viewer {
 
 fn main() -> io::Result<()> {
     let entered = objc2_quartz_core::CACurrentMediaTime();
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    // The private long-session projection validates and strips this suffix
-    // before receipt parsing. Do not extend the stock viewer argument grammar.
-    let local_session = args.last().is_some_and(|arg| arg == "--gamepad");
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let close_on_term = term::take_flag(&mut args)?;
+    #[cfg(feature = "game-session")]
+    {
+        if args.as_slice()
+            != [
+                "run-virtio",
+                "--pointer",
+                "--on-demand",
+                "--presentation-receipt",
+                "--gamepad",
+            ]
+        {
+            return Err(Error::other("expected private gamepad session arguments"));
+        }
+        // Before AppKit, kqueue or other I/O can recycle a missing descriptor.
+        door::check_gamepad()?;
+        args.pop();
+    }
     #[cfg(feature = "panel-lab")]
     let (args, mode) = panel_lab::parse(&args)?;
     #[cfg(feature = "panel-lab")]
@@ -925,6 +978,14 @@ fn main() -> io::Result<()> {
         game.and_then(|g| g.snapshots.clone())
             .map(app_slot::Host::Game)
     };
+    #[cfg(feature = "game-session")]
+    if qa || lab || text || png || metrics || !pointer || !demand || receipt.is_none() {
+        return Err(Error::other("incompatible private input ports"));
+    }
+    #[cfg(all(feature = "game-session", feature = "app-slot"))]
+    if slot.is_some() {
+        return Err(Error::other("incompatible private input ports"));
+    }
     let outlet = metrics.then(metrics::Outlet::inherit).transpose()?;
     let mut ports = Ports::inherit(
         args[0] != "run-fds",
@@ -938,6 +999,8 @@ fn main() -> io::Result<()> {
         println!("CW_VIEWER_DEMAND 1");
     }
     let mut builder = EventLoop::<Notice>::with_user_event();
+    #[cfg(feature = "game-session")]
+    builder.with_activate_ignoring_other_apps(false);
     if qa || lab {
         builder
             .with_activation_policy(ActivationPolicy::Accessory)
@@ -948,6 +1011,14 @@ fn main() -> io::Result<()> {
     el.set_control_flow(ControlFlow::Wait);
     let panel = ports.send_panel_mode(qa)?;
     let proxy = door::Proxy::AppKit(el.create_proxy());
+    let _term = if close_on_term {
+        let proxy = proxy.clone();
+        Some(term::watch(move || {
+            let _ = proxy.send_event(Notice::RequestClose);
+        })?)
+    } else {
+        None
+    };
     #[cfg(feature = "panel-lab")]
     let gate = if lab {
         if !panel || receipt.is_none() {
@@ -973,6 +1044,8 @@ fn main() -> io::Result<()> {
         None
     };
     let mut viewer = Viewer {
+        #[cfg(feature = "game-session")]
+        session: None,
         first_window: None,
         first_gpu,
         demand,
@@ -982,7 +1055,7 @@ fn main() -> io::Result<()> {
         windows: BTreeMap::new(),
         seat: Seat::default(),
         grab: None,
-        session_zh: local_session.then(capture::session_chinese),
+        session_zh: cfg!(feature = "game-session").then(capture::session_chinese),
         #[cfg(feature = "panel-lab")]
         gate,
         deadline: (qa || lab).then(|| {
@@ -1003,6 +1076,8 @@ fn main() -> io::Result<()> {
         error: None,
     };
     let result = el.run_app(&mut viewer);
+    #[cfg(feature = "game-session")]
+    drop(viewer.session.take());
     if let Some(report) = viewer.receipt.take() {
         report.emit();
     }

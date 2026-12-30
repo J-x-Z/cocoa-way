@@ -1,25 +1,64 @@
-// The checked-in translation is emitted by Aether Core 0.4.1, not a second
-// implementation. Explicit LLVM builds use the same source and host ABI.
+// The checked-in C translations are emitted by Aether Core 0.4.1.
+// Explicit LLVM builds use the same sources and host ABI.
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(cw_aether_surface)");
     #[cfg(feature = "std")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        build_surface();
+        println!("cargo:rerun-if-env-changed=COCOA_WAY_AETHC_CORE");
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        let backend = build_kernel(
+            "cw_surface",
+            "surface.aeth",
+            "surface.c",
+            "c0e683e69f8bcabaa5daff72526e41f91c3681863c144e5b4433a8a781835c7b",
+            "610d94235f4074b7fafd8b419392ef131c51f734067a7948ef9a0af8c8f4e650",
+        );
+        println!("cargo:rustc-cfg=cw_aether_surface");
+        println!("cargo:rustc-env=CW_SURFACE_ENGINE={backend}");
+        #[cfg(feature = "game-session")]
+        build_input();
     }
 }
 
+#[cfg(feature = "game-session")]
+fn build_input() {
+    for path in ["core/gamepad.h", "input/gamepad.m", "input/viewport.m"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    cc::Build::new()
+        .include("core")
+        .files(["input/gamepad.m", "input/viewport.m"])
+        .flag("-fobjc-arc")
+        .flag("-fblocks")
+        .opt_level(2)
+        .compile("cw_game_input");
+    build_kernel(
+        "cw_pad_codec",
+        "core/gamepad.aeth",
+        "input/codec.c",
+        "3b232dcb51df8c63884716392ca0d945942827244ddb618eec6e51e2c68f4c91",
+        "5e8f83d37b6d52f76501f6ae1edadda4f5f929ea0859e380b694280ce30ce87c",
+    );
+    for framework in ["GameController", "AppKit", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rustc-link-lib=dylib=objc");
+}
+
 #[cfg(feature = "std")]
-fn build_surface() {
+fn build_kernel(
+    library: &str,
+    source: &str,
+    generated: &str,
+    source_pin: &str,
+    generated_pin: &str,
+) -> &'static str {
     use sha2::{Digest, Sha256};
     use std::{env, fs, path::PathBuf, process::Command};
 
-    let source = "surface.aeth";
-    let generated = "surface.c";
-    println!("cargo:rerun-if-env-changed=COCOA_WAY_AETHC_CORE");
-    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-changed={generated}");
-    let digest = |p: &str| format!("{:x}", Sha256::digest(fs::read(p).expect("surface source")));
+    let digest = |p: &str| format!("{:x}", Sha256::digest(fs::read(p).expect("kernel source")));
     let mut build = cc::Build::new();
     let backend = if let Some(compiler) = env::var_os("COCOA_WAY_AETHC_CORE") {
         assert_eq!(
@@ -30,7 +69,7 @@ fn build_surface() {
         let compiler = PathBuf::from(compiler);
         assert!(compiler.is_absolute(), "use an absolute path to aethc-core");
         println!("cargo:rerun-if-changed={}", compiler.display());
-        let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cw_surface.o");
+        let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{library}.o"));
         let minimum = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
             if cfg!(target_arch = "aarch64") {
                 "11.0"
@@ -45,20 +84,24 @@ fn build_surface() {
             .arg(&obj)
             .status()
             .expect("run Aether Core compiler");
-        assert!(status.success(), "Aether Core surface compilation failed");
+        assert!(status.success(), "Aether Core compilation failed: {source}");
         build.object(obj);
         "aether-llvm"
     } else {
         assert_eq!(
             digest(source),
-            "c0e683e69f8bcabaa5daff72526e41f91c3681863c144e5b4433a8a781835c7b",
-            "regenerate surface.c and update the source pair, or set COCOA_WAY_AETHC_CORE"
+            source_pin,
+            "regenerate {generated} and update the source pair, or set COCOA_WAY_AETHC_CORE"
         );
         assert_eq!(
             digest(generated),
-            "610d94235f4074b7fafd8b419392ef131c51f734067a7948ef9a0af8c8f4e650",
-            "generated surface.c does not match the pinned translation"
+            generated_pin,
+            "{generated} does not match the pinned translation"
         );
+        if generated == "input/codec.c" {
+            // Core 0.4.1 emits unused a0_unit temporaries after void put16 calls.
+            build.flag("-Wno-unused-variable");
+        }
         build
             .file(generated)
             .opt_level(3)
@@ -66,7 +109,6 @@ fn build_surface() {
             .flag("-Wno-unused-function");
         "aether-c"
     };
-    build.compile("cw_surface");
-    println!("cargo:rustc-cfg=cw_aether_surface");
-    println!("cargo:rustc-env=CW_SURFACE_ENGINE={backend}");
+    build.compile(library);
+    backend
 }

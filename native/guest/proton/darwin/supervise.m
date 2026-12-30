@@ -225,7 +225,9 @@ static int monitor(Session *s, pid_t child, int out, int serial, BOOL provider, 
             if (!reason && now >= deadline) reason = 124;
             if (!reason && !limits(s, out, serial, provider)) reason = 125;
         }
-        if (!reason && !cw_journal_drain(j,out,serial,CW_LOG_LIMIT)) reason=125;
+        // Continue draining during graceful cancellation: the viewer may
+        // still owe acknowledgements and the renderer must finish its fences.
+        if (!cw_journal_drain(j, out, serial, CW_LOG_LIMIT) && !reason) reason = 125;
         if (info.si_pid == child) break;
         if (reason && !grace) {
             (void)kill(child, SIGTERM);

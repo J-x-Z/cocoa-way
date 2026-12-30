@@ -77,6 +77,19 @@ impl Client {
         cmd.spawn().map(Self)
     }
 
+    fn request_stop(&mut self) -> io::Result<()> {
+        // Only our unreaped supervisor, never a PID supplied by the peer.
+        // Its EXIT trap owns the Wine runner and trace reader.
+        use rustix::process::{Pid, Signal, kill_process};
+        if self.0.try_wait()?.is_none()
+            && let Err(e) = kill_process(Pid::from_child(&self.0), Signal::TERM)
+            && e != rustix::io::Errno::SRCH
+        {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     fn reap(&mut self) -> io::Result<ExitStatus> {
         // Disconnection need not imply exit. Only bound this shutdown grace,
         // never wake an idle application to check whether it is still alive.
@@ -166,7 +179,7 @@ fn input_event(
     link: Link,
     previous: u64,
     altgr: &mut Option<AltGr>,
-) -> io::Result<u64> {
+) -> io::Result<(u64, bool)> {
     let mut data = [0u8; 48];
     let message = lane.receive(pipe, &mut data).map_err(stage("read input"))?;
     // The wire serial advances on explicit rejection, too. A late event
@@ -195,10 +208,21 @@ fn input_event(
                 .map_err(|_| invalid("invalid relative pair"))?;
             provider.input_relative_pair(sample, pair)
         }
-        (WindowRequest::KIND, 32) if link.window_actions() => {
+        (kind, 32)
+            if link.window_actions()
+                && (kind == WindowRequest::KIND
+                    || (cfg!(feature = "game-session")
+                        && link.managed_game()
+                        && kind == cocoa_way_core::transport::GAME_STOP)) =>
+        {
             use cocoa_way_core::input::WindowAction;
             let req =
                 WindowRequest::decode(bytes).map_err(|_| invalid("invalid window request"))?;
+            if kind == cocoa_way_core::transport::GAME_STOP
+                && (!link.window_state() || req.action != WindowAction::Close)
+            {
+                return Err(invalid("invalid game stop"));
+            }
             if matches!(req.action, WindowAction::Configure(..)) && !link.window_state() {
                 return Err(invalid("window state not negotiated"));
             }
@@ -241,7 +265,10 @@ fn input_event(
     }
     lane.send(pipe, status, &data[..8])
         .map_err(stage("acknowledge input"))?;
-    Ok(serial)
+    Ok((
+        serial,
+        status == 2 && message.kind == cocoa_way_core::transport::GAME_STOP,
+    ))
 }
 
 // Guest-only worker -> Wayland loop: key (u64, u32) + unchanged snapshot.
@@ -466,6 +493,11 @@ impl DispatchError {
     }
 }
 
+enum End {
+    Disconnected,
+    OwnerStop,
+}
+
 fn dispatch(
     provider: &mut Provider,
     seat: &mut SeatPort,
@@ -474,7 +506,7 @@ fn dispatch(
     socket: &UnixStream,
     refresh: Option<u32>,
     panel_clock: bool,
-) -> Result<(), DispatchError> {
+) -> Result<End, DispatchError> {
     let SeatPort {
         input,
         lane,
@@ -486,24 +518,38 @@ fn dispatch(
     let mut applied = 0;
     let mut more = false;
     let mut first = Some(Instant::now() + Duration::from_secs(15));
+    let mut stop: Option<Instant> = None;
     let mut clock = FrameClock::new(refresh);
     let mut due: Option<Instant> = None;
     loop {
+        if stop.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Ok(End::OwnerStop);
+        }
+        // Wine can keep committing callback-only subsurfaces while closing.
+        // A mapped callback always has a credit or a clock tick pending. Wait
+        // for either before draining another burst, even if the tick is still
+        // in the future. Keep input live and preserve Turn::More for later.
+        let hold = link.managed_game() && provider.waiting_frames().next().is_some();
         let mut fds = [
-            PollFd::new(&*provider, PollFlags::IN),
+            if hold {
+                PollFd::new(&*credit, PollFlags::IN)
+            } else {
+                PollFd::new(&*provider, PollFlags::IN)
+            },
             PollFd::new(&*input, PollFlags::IN),
             PollFd::new(&*credit, PollFlags::IN),
             clipboard
                 .as_ref()
                 .map_or_else(|| PollFd::new(&*credit, PollFlags::IN), |c| c.watch(socket)),
         ];
-        let timeout = if more {
-            Some(Timespec::default())
-        } else {
-            first
-                .or(due)
-                .map(|t| Timespec::try_from(t.saturating_duration_since(Instant::now())).unwrap())
-        };
+        let timeout =
+            if more && !hold {
+                Some(Timespec::default())
+            } else {
+                first.or(due).into_iter().chain(stop).min().map(|t| {
+                    Timespec::try_from(t.saturating_duration_since(Instant::now())).unwrap()
+                })
+            };
         let count = 3 + usize::from(clipboard.is_some());
         match poll(&mut fds[..count], timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
@@ -517,8 +563,15 @@ fn dispatch(
             );
         }
         if events {
-            applied = input_event(input, lane, provider, socket, *link, applied, altgr)
-                .map_err(stage("apply input"))?;
+            let (serial, cancel) =
+                input_event(input, lane, provider, socket, *link, applied, altgr)
+                    .map_err(stage("apply input"))?;
+            applied = serial;
+            if cancel && stop.is_none() {
+                // Only a managed host STOP on a current target can arm this.
+                // An ordinary xdg close may be ignored or vetoed by the app.
+                stop = Some(Instant::now() + Duration::from_secs(1));
+            }
             #[cfg(feature = "app-slot")]
             if let Some(timing) = &sink.timing {
                 Timing::record(&timing.applied, applied);
@@ -527,7 +580,7 @@ fn dispatch(
                 feedback.observe(provider, applied, |key| sink.version(key))?;
             }
         }
-        let dispatched = app || more;
+        let dispatched = !hold && (app || more);
         if dispatched {
             first = None;
             let turn = match provider.dispatch() {
@@ -541,7 +594,13 @@ fn dispatch(
             more = match turn {
                 Turn::Idle => false,
                 Turn::More => true,
-                Turn::Disconnected => return Ok(()),
+                Turn::Disconnected => {
+                    return Ok(if stop.is_some() {
+                        End::OwnerStop
+                    } else {
+                        End::Disconnected
+                    });
+                }
                 Turn::ProtocolError => {
                     let detail = provider.protocol_error().unwrap_or("unknown reason");
                     return Err(io::Error::new(
@@ -662,7 +721,7 @@ pub fn run(
     input: Port,
     graphics: Port,
     [cursor, clipboard]: [Option<Port>; 2],
-) -> io::Result<()> {
+) -> io::Result<std::process::ExitCode> {
     if clipboard.is_some() != options.device.text()
         || options.device.text() != link.supports(Lane::Clipboard)
         || options.device.png() != link.clipboard_png()
@@ -789,6 +848,13 @@ pub fn run(
         options.output.map(|m| m.refresh_millihz),
         options.panel_clock,
     );
+    let cancelled = matches!(outcome, Ok(End::OwnerStop));
+    let outcome = outcome.and_then(|_| {
+        if cancelled {
+            app.request_stop()?;
+        }
+        Ok(())
+    });
     drop(monitor);
     drop(provider);
     let emitted = sink.events.get();
@@ -799,11 +865,16 @@ pub fn run(
     // pixels. A host holding the last credit may need this to release it.
     let closed = if outcome.is_ok() {
         app.reap().and_then(|status| {
-            if !status.success() {
+            if !cancelled && !status.success() {
                 return Err(io::Error::other(format!("client exited with {status}")));
             }
+            let notice = if cancelled {
+                cocoa_way_core::transport::GAME_STOPPED
+            } else {
+                3
+            };
             seat.lane
-                .send(&mut seat.input, 3, &emitted.to_le_bytes())
+                .send(&mut seat.input, notice, &emitted.to_le_bytes())
                 .map_err(stage("send exit"))
                 .map(|_| ())
         })
@@ -826,7 +897,11 @@ pub fn run(
     if let Some(stats) = stats {
         stats.write(io::stderr().lock())?;
     }
-    Ok(())
+    Ok(if cancelled {
+        std::process::ExitCode::from(130)
+    } else {
+        std::process::ExitCode::SUCCESS
+    })
 }
 
 #[cfg(test)]
@@ -996,6 +1071,10 @@ mod tests {
                 last,
                 state,
             )
+            .map(|(serial, owner)| {
+                assert!(!owner);
+                serial
+            })
         };
         let sample = Sample {
             serial: 7,
@@ -1046,6 +1125,18 @@ mod tests {
             .unwrap();
         let err = receive(last, &mut altgr).unwrap_err();
         assert_eq!(err.to_string(), "window state not negotiated");
+        // A window client cannot turn a resize or a regular connection
+        // into a cancellation by choosing the managed packet number.
+        for action in [layout.action, cocoa_way_core::input::WindowAction::Close] {
+            let req = WindowRequest { action, ..layout };
+            host.send(
+                &mut right,
+                cocoa_way_core::transport::GAME_STOP,
+                &req.encode().unwrap(),
+            )
+            .unwrap();
+            assert!(receive(last, &mut altgr).is_err());
+        }
         host.send(&mut right, 1, &sample.encode()).unwrap();
         assert!(receive(last, &mut altgr).is_err());
     }

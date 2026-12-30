@@ -417,6 +417,17 @@ impl Dispatch<WlSurface, ()> for State {
                 if cached + s.callbacks.len() + s.committed.as_ref().map_or(0, Vec::len)
                     >= MAX_CALLBACKS
                 {
+                    #[cfg(feature = "game-session")]
+                    {
+                        let committed = s.committed.as_ref().map_or(0, Vec::len);
+                        eprintln!(
+                            "CW_CALLBACK_LIMIT pending={} committed={committed} tree={cached} mapped={} cursor={}",
+                            s.callbacks.len(), s.mapped(), s.cursor_role
+                        );
+                        if let Some(tree) = &state.tree {
+                            tree.report_callback_limit(s.key);
+                        }
+                    }
                     return state.limit(dh, c"frame callback limit");
                 }
                 s.callbacks.push(init.init(callback, ()));

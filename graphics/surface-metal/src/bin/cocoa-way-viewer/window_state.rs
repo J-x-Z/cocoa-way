@@ -1,5 +1,5 @@
 //! Reflect the host's decision. Never enter another Space on a guest request.
-use super::{Commit, Key, Notice, Sender, View, door::Proxy, suggestion};
+use super::{Commit, Key, Notice, Sender, View, door::Proxy};
 use block2::RcBlock;
 use cocoa_way_core::input::{WindowAction, WindowMode};
 use objc2::rc::Retained;
@@ -82,9 +82,15 @@ impl Observer {
         } else {
             WindowMode::Windowed
         };
-        if (changed || mode != self.sent)
-            && let Some(size) = suggestion(view.size, view.window.scale_factor(), c.scale_120)
-        {
+        #[cfg(feature = "game-session")]
+        let size = super::viewport::configure(view, c, changed, mode, self.sent);
+        #[cfg(not(feature = "game-session"))]
+        let size = if changed || mode != self.sent {
+            super::suggestion(view.size, view.window.scale_factor(), c.scale_120)
+        } else {
+            None
+        };
+        if let Some(size) = size {
             input.action(c.surface, WindowAction::Configure(size, mode))?;
             self.sent = mode;
         }

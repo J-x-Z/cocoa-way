@@ -21,7 +21,7 @@ extension GuestChannel {
     }
 
     static func attachDisplay(to config: VZVirtualMachineConfiguration, text: Bool = false,
-                              catalog: GuestChannel? = nil) throws -> [GuestChannel] {
+                              catalog: GuestChannel? = nil, controller: GuestChannel? = nil) throws -> [GuestChannel] {
         guard config.consoleDevices.isEmpty else { throw POSIXError(.EBUSY) }
         // The kit offers feedback. Three-port guests can still negotiate
         // without opening this fourth port.
@@ -31,6 +31,10 @@ extension GuestChannel {
         // The boot-scoped catalog is never handed to a viewer or replaced
         // with the display ports on viewer-rearm.
         try catalog?.attach(console, at: channels.count)
+        if let controller {
+            guard channels.count == 4, catalog != nil else { throw POSIXError(.EINVAL) }
+            try controller.attach(console, at: channels.count + 1)
+        }
         config.consoleDevices = [console]
         return channels
     }
@@ -66,9 +70,9 @@ func spawnDisplay(_ path: String, descriptors: [Int32], arguments: [String],
     for fd in 0...2 {
         #if SURFACE_FIXTURE
         try check(posix_spawn_file_actions_addinherit_np(&actions, Int32(fd)))
-        #elseif SURFACE_GTK_QA
-        // Keep the worker's JSON stdout and control stdin private. The
-        // fixture viewer emits test receipts, not screenshot or text data.
+        #elseif SURFACE_GTK_QA || CW_GAME_SESSION
+        // Keep the worker's JSON stdout and control stdin private.
+        // The viewer sends receipts to the supervising process via stderr.
         if fd == 0 {
             try check(posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0))
         } else {
@@ -94,9 +98,19 @@ func spawnDisplay(_ path: String, descriptors: [Int32], arguments: [String],
         try check(posix_spawn_file_actions_adddup2(&actions, source, target))
     }
     var argv: [UnsafeMutablePointer<CChar>?] = ([path] + arguments).map { strdup($0) }
+    #if CW_GAME_SESSION
+    let names = ["HOME", "CFFIXED_USER_HOME", "TMPDIR"]
+    let values = names.compactMap { k in ProcessInfo.processInfo.environment[k].map { k + "=" + $0 } }
+    guard values.count == names.count else { throw POSIXError(.EINVAL) }
+    let env = (["LC_ALL=C"] + values).map { strdup($0) } + [nil]
+    defer { argv.forEach { free($0) }; env.forEach { free($0) } }
+    guard !argv.contains(where: { $0 == nil }), !env.dropLast().contains(where: { $0 == nil })
+    else { throw POSIXError(.ENOMEM) }
+    #else
     let env = [strdup("LC_ALL=C"), nil]
     defer { argv.forEach { free($0) }; free(env[0]) }
     guard !argv.contains(where: { $0 == nil }), env[0] != nil else { throw POSIXError(.ENOMEM) }
+    #endif
     argv.append(nil)
     var pid: pid_t = 0
     try check(posix_spawn(&pid, path, &actions, &attrs, argv, env))
@@ -227,6 +241,20 @@ final class SurfaceSession {
         offer = nil
         ready?.cancel()
     }
+
+    // Only the owner queue reaps this child. SIGTERM asks the game viewer
+    // to send a normal window close, not to tear down its pipes.
+    #if CW_GAME_SESSION
+    private var closeRequested = false
+    func requestClose() -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !stopped, !closeRequested else { return false }
+        observeExit()
+        guard pid > 0, kill(pid, SIGTERM) == 0 else { return false }
+        closeRequested = true
+        return true
+    }
+    #endif
 
     // Watch and reap on one queue. There can be no PID reuse between
     // waitpid and stop, and a very short-lived viewer cannot lose its exit.

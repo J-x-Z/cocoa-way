@@ -17,6 +17,12 @@ pub const DEVICE_READY: &[u8; 11] = b"CWT1_READY\n";
 /// Optional gate consumed by the VM worker, never a valid viewer greeting.
 pub const START_OFFER: &[u8; 11] = b"CWT1_OFFER\n";
 pub const START_UNSUPPORTED: u8 = 2;
+/// Private, matched game binaries only. Same lanes as PanelWindow (paired),
+/// with an explicit session-owner cancellation on the sequenced input lane.
+/// A generic PanelWindow greeting never enables these opcodes.
+pub const MANAGED_GAME: &[u8; 11] = b"CWT1_GAPP1\n";
+pub const GAME_STOP: u8 = 8; // a WindowRequest::Close payload for the live root
+pub const GAME_STOPPED: u8 = 9; // final graphics event count, not app success
 /// A named guest opting into versioned cursor bitmaps can receive this
 /// extension in its Hello. Old guests must never see the new bit.
 pub const DEVICE_ICONS: &[u8; 11] = b"CWT1_ICONS\n";
@@ -45,6 +51,7 @@ pub enum Device {
     MenusTextPng,
     Panel,
     PanelMotion,
+    ManagedGame,
     PanelWindow {
         paired: bool,
     },
@@ -66,6 +73,7 @@ impl Device {
             Self::MenusTextPng => DEVICE_MENU_PNG,
             Self::Panel => DEVICE_PANEL,
             Self::PanelMotion => DEVICE_MOTION,
+            Self::ManagedGame => MANAGED_GAME,
             Self::PanelWindow { paired: false } => b"CWT1_WINS1\n",
             Self::PanelWindow { paired: true } => b"CWT1_WMOT1\n",
             #[cfg(feature = "app-slot")]
@@ -86,6 +94,7 @@ impl Device {
             Self::MenusTextPng,
             Self::Panel,
             Self::PanelMotion,
+            Self::ManagedGame,
             Self::PanelWindow { paired: false },
             Self::PanelWindow { paired: true },
             #[cfg(feature = "app-slot")]
@@ -119,7 +128,7 @@ impl Device {
             Self::TextPng => icons | text | CLIPBOARD_PNG,
             Self::MenusTextPng => icons | menus | text | CLIPBOARD_PNG,
             Self::Panel => icons | menus | OUTPUT_MODE,
-            Self::PanelMotion | Self::PanelWindow { paired: true } => {
+            Self::PanelMotion | Self::PanelWindow { paired: true } | Self::ManagedGame => {
                 Self::Panel.required() | RELATIVE_PAIR
             }
             Self::PanelWindow { paired: false } => Self::Panel.required(),
@@ -258,8 +267,9 @@ impl Hello {
             return Err(Error::Unsupported);
         }
         Ok(Link {
+            managed_game: device == Device::ManagedGame,
             window_state: match device {
-                Device::PanelWindow { .. } => true,
+                Device::PanelWindow { .. } | Device::ManagedGame => true,
                 #[cfg(feature = "app-slot")]
                 Device::GameSlot => true,
                 _ => false,
@@ -274,12 +284,16 @@ impl Hello {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {
     window_state: bool,
+    managed_game: bool,
     session: u64,
     lanes: u16,
     max_chunk: u32,
 }
 
 impl Link {
+    pub fn managed_game(&self) -> bool {
+        self.managed_game
+    }
     pub fn window_state(&self) -> bool {
         self.window_state
     }

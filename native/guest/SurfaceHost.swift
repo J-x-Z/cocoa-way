@@ -102,6 +102,10 @@ final class SurfaceHost: NSObject, VZVirtioConsoleDeviceDelegate {
         arm()
     }
 
+    #if CW_GAME_SESSION
+    func requestClose() -> Bool { session?.requestClose() == true }
+    #endif
+
     func stop() {
         console?.delegate = nil
         console = nil

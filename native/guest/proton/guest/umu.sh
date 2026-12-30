@@ -134,6 +134,24 @@ attest_app() {
 }
 
 
+display_ports() {
+    local file label node
+    local -A seen=()
+    lanes=()
+    for file in /sys/class/virtio-ports/vport*/name; do
+        [[ -f $file ]] || continue
+        label=$(<"$file")
+        [[ $label =~ ^org\.cocoaway\.surface\.(control|input|graphics|cursor)\.v1$ ]] || continue
+        [[ ! -v seen[$label] ]] || fail "duplicate port: $label"
+        seen[$label]=1
+        node=${file%/name}
+        node=${node##*/}
+        [[ $node =~ ^vport[0-9]+p[0-9]+$ && -c /dev/$node && ! -L /dev/$node ]] || fail "invalid port: $label"
+        lanes+=("/dev/$node")
+    done
+    (( ${#lanes[@]} == 4 )) || fail 'expected control/input/graphics/cursor'
+}
+
 outer() {
     [[ $# == 1 && $1 == "$ns" && $EUID == 0 && $(uname -sm) == 'Linux aarch64' &&
        $(getconf PAGESIZE) == 4096 && $(ls /sys/class/net) == lo &&
@@ -149,8 +167,7 @@ outer() {
         fail 'expected window-owned service'
     printf 'CW_WINDOW_LIFETIME mode=application\n'
     local -a lanes=()
-    source /host/Games/fex/coast.sh
-    coast_ports
+    display_ports
 
 pcm_node=
 for pcm_name in /sys/class/virtio-ports/vport*/name; do
