@@ -130,6 +130,12 @@ fn invalid() -> io::Error {
 }
 
 const EXTERNAL_FLOOR: u64 = 300 << 30;
+const PACKAGE_RESERVE: u64 = (513 << 20) + 72;
+
+// Discovery is advisory. Recheck on the actual staging directory under lease.
+pub(crate) fn launch_storage(folder: &Path) -> io::Result<()> {
+    storage(folder, PACKAGE_RESERVE)
+}
 
 fn storage_available(free: u64, remaining: u64) -> bool {
     // Keep the controller's full growth budget above the external volume floor.
@@ -155,14 +161,13 @@ pub(super) fn storage(folder: &Path, remaining: u64) -> io::Result<()> {
             .f_fstypename
             .starts_with(&b"apfs\0".map(|b| b as libc::c_char))
     {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "The app preview needs its local external APFS volume.",
         ));
     }
     if !storage_available(free, remaining) {
-        return Err(io::Error::other(
-            SPACE_REQUIRED,
-        ));
+        return Err(io::Error::new(io::ErrorKind::StorageFull, SPACE_REQUIRED));
     }
     Ok(())
 }
@@ -275,7 +280,7 @@ impl GameSession {
             .ok_or_else(|| io::Error::other("Missing or invalid local Proton preview runtime."))?;
         let kit = runner.parent().ok_or_else(invalid)?;
         let root = kit.parent().ok_or_else(invalid)?;
-        storage(root, (513 << 20) + 72)?;
+        launch_storage(root)?;
         let package = pack(root)
             .map_err(io::Error::other)?;
         if !active() {
@@ -331,7 +336,7 @@ impl GameSession {
     }
 }
 
-const SPACE_REQUIRED: &str =
+pub(crate) const SPACE_REQUIRED: &str =
     "The external drive must have 300 GiB free plus temporary app and session space.";
 
 pub(super) fn finish(
@@ -532,11 +537,13 @@ mod tests {
     #[test]
     fn local_app_storage_keeps_growth_and_pending_package_above_floor() {
         let reserve = (300_u64 << 30) + (120 << 20);
-        for remaining in [0, (513 << 20) + 72] {
+        for remaining in [0, PACKAGE_RESERVE] {
             assert!(!storage_available(reserve + remaining, remaining));
             assert!(storage_available(reserve + remaining + 1, remaining));
         }
         assert!(!storage_available(reserve + 1, u64::MAX));
+        assert!(storage_available(reserve + 1, 0));
+        assert!(!storage_available(reserve + 1, PACKAGE_RESERVE));
     }
 
     #[test]

@@ -17,7 +17,8 @@ pub(crate) fn select(folder: Option<&Path>) -> io::Result<()> {
     let _guard = config_file::ConfigLock::acquire(&path)?;
     let selected = if let Some(folder) = folder {
         let root = std::path::absolute(folder)?;
-        let root = library::checked(&root).ok_or_else(|| io::Error::other(INVALID))?;
+        let root = library::checked(&root)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, INVALID))?;
         let _idle = PreviewLease::acquire(&root)?;
         local_app::storage(&root, 0)?;
         use game_preview::AppRoute;
@@ -29,7 +30,7 @@ pub(crate) fn select(folder: Option<&Path>) -> io::Result<()> {
                     .any(|&dx12| route.runner(&root, dx12).is_some())
             })
         {
-            return Err(io::Error::other(INVALID));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, INVALID));
         }
         Some(root)
     } else {

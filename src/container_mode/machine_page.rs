@@ -192,7 +192,7 @@ impl Cards<'_> {
         ui::arranged(&self.content.body, &intro, true);
         let can_play = !view.working && !view.preview_busy();
         if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() {
-            self.local_app_preview(view, can_play);
+            self.local_app_preview(view, can_play && view.app_storage_error.is_none());
         }
         if let Some(state) = view.libre {
             self.libre_preview(state, can_play, crate::game_session::Game::LibreQuake);
@@ -361,7 +361,10 @@ impl Cards<'_> {
             if let Preview::Finished(stats) = state {
                 self.local_app_result(&body, HEAVEN_TITLE, stats);
             }
-            let choose = app_text("Choose Heaven 4.0 folder…", "选择 Heaven 4.0 目录…");
+            let choose = app_text(
+                "Choose Heaven 4.0 Basic folder…",
+                "选择 Heaven 4.0 Basic 目录…",
+            );
             self.buttons(&body, vec![(choose, Action::ChooseHeaven)], enabled);
         }
         ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
@@ -1113,12 +1116,12 @@ fn app_text(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
 }
 
-const HEAVEN_TITLE: &str = "Heaven 4.0 · WoW64 · DX11";
+const HEAVEN_TITLE: &str = "Heaven 4.0 Basic · WoW64 · DX11";
 
 fn heaven_limits() -> &'static str {
     app_text(
-        "Experimental WoW64 · DX11. Original Windows Heaven 4.0 only. Temporary offline Linux VM; changes are discarded on exit.",
-        "实验性 WoW64 · DX11，仅限 Windows 原版 Heaven 4.0。在临时离线 Linux 虚拟机中运行，退出不保存。",
+        "Experimental WoW64 · DX11. Original Windows Heaven 4.0 Basic only. Temporary offline Linux VM; changes are discarded on exit.",
+        "实验性 WoW64 · DX11，仅限 Windows 原版 Heaven 4.0 Basic。在临时离线 Linux 虚拟机中运行，退出不保存。",
     )
 }
 
@@ -1138,11 +1141,23 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
             "Windows 应用运行库 · 当前会话结束后可更换。",
         );
     }
+    if let Some(kind) = view.app_storage_error {
+        return match kind {
+            std::io::ErrorKind::StorageFull => app_text(
+                "Windows runtime found. Free up space on its drive for the temporary session, then reload the library.",
+                "已找到 Windows 应用运行包，临时会话空间不足。请在运行库所在盘腾出空间后重载。",
+            ),
+            _ => app_text(
+                "Windows runtime found, but its storage is unavailable. Check the external APFS drive and reload the library.",
+                "已找到 Windows 应用运行包，但存储不可用。请检查外置 APFS 盘后重载运行库。",
+            ),
+        };
+    }
     let detected = view.heaven.is_some() || view.local_apps.iter().any(Option::is_some);
     match (view.app_library_selected, detected) {
         (false, false) => app_text(
-            "Windows apps · No matching default runtime. Choose the offline Proton library on its original external APFS drive.",
-            "Windows 应用 · 默认位置未找到匹配的运行包。请选择原外置 APFS 盘上的离线 Proton 运行库。",
+            "Windows apps · No matching runtime. Choose a separately prepared offline Proton library on an external APFS drive. No automatic download.",
+            "Windows 应用 · 未找到匹配的运行包。请选择外置 APFS 盘上另行准备的离线 Proton 运行库，不会自动下载。",
         ),
         (true, false) => app_text(
             "Windows apps · Selected library offline or incompatible. Reconnect the original drive and reload, or choose another library.",
@@ -1159,6 +1174,20 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
     }
 }
 
+fn app_library_layout(portable: bool) -> &'static str {
+    if portable {
+        app_text(
+            "On the original external APFS drive, select the parent of LocalSession-*, LocalWow64-* or LocalProton-*. Self-contained kits use their own assets/runtime. Other kits also need FTEPayload3 beside them. No copying, installation or launch.",
+            "请选择原外置 APFS 盘上 LocalSession-*、LocalWow64-* 或 LocalProton-* 的上级目录。独立包自带 assets/runtime，其他包还需同级的 FTEPayload3。不会复制、安装或启动。",
+        )
+    } else {
+        app_text(
+            "Choose the folder containing FTEPayload3 and a matching LocalSession-*, LocalProton-* or LocalWow64-* folder on the original external APFS drive. No copying, installation or launch.",
+            "请选择原外置 APFS 盘上的运行库目录，内含 FTEPayload3 及匹配的 LocalSession-*、LocalProton-* 或 LocalWow64-* 子目录。不会复制、安装或启动。",
+        )
+    }
+}
+
 fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
     use std::io::ErrorKind;
     match kind {
@@ -1166,9 +1195,13 @@ fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
             "Library or required files not found. Reconnect the drive and check the folder.",
             "找不到运行库或所需文件。请接回外置盘并检查所选目录。",
         ),
-        ErrorKind::InvalidInput | ErrorKind::InvalidData => app_text(
-            "Invalid library. Choose the complete folder for this version on the original external APFS drive.",
-            "运行库无效。请选择原外置 APFS 盘上与此版本匹配的完整目录。",
+        ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::Unsupported => app_text(
+            "Invalid library. Select the folder containing the matching runtime folders on the external APFS drive, not an individual runtime.",
+            "运行库无效。请选择外置 APFS 盘上包含匹配运行包的上级目录，不要选择单个运行包。",
+        ),
+        ErrorKind::StorageFull => app_text(
+            "Not enough free space on that drive. Free up space and choose the library again.",
+            "所选磁盘可用空间不足。请腾出空间后重新选择运行库。",
         ),
         ErrorKind::WouldBlock => app_text(
             "The library is busy. Try again after the session ends.",
@@ -1183,8 +1216,8 @@ fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
 
 fn app_requirements() -> &'static str {
     app_text(
-        "Choose a Windows x64 .exe. You can add data files, subfolders and arguments before running.",
-        "选择一个 Windows x64 .exe。运行前可按需添加数据文件、子目录和参数。",
+        "Choose a standalone Windows x64 .exe, not an installer. You can add data files, subfolders and arguments before running.",
+        "选择独立运行的 Windows x64 .exe，不要选择安装程序。运行前可按需添加数据文件、子目录和参数。",
     )
 }
 
@@ -1223,11 +1256,13 @@ fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
             machines::LOCAL_APP_SIZE => return "应用和所选文件合计不能超过 512 MiB。".into(),
             machines::LOCAL_APP_ARGS => return "参数最多 64 行，仅限可打印的 ASCII 字符，不留空行。每行最多 512 个字符，含分隔符总计不超过 8192。".into(),
             machines::LOCAL_APP_UNAVAILABLE => return "所选 DirectX 运行环境已不可用，请刷新虚拟机页面。".into(),
+            machines::LOCAL_APP_BAD_PE => return "请选择独立运行的 Windows x64 EXE。此入口不支持 32 位或 ARM64 应用。".into(),
             machines::LOCAL_APP_START => return "无法启动应用。请检查 x64 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库，总计不超过 512 MiB）。".into(),
             machines::LOCAL_APP_FAILED => return "应用已结束，未能验证运行结果。".into(),
             machines::LOCAL_APP_STOP_FAILED => return "无法请求停止。请重试或关闭应用窗口。".into(),
-            machines::HEAVEN_SELECTION => return "请选择本机 Windows 原版 Heaven 4.0 安装目录（含 bin 和 data），不支持链接，选择后请勿改动。".into(),
-            machines::HEAVEN_START => return "无法启动 Heaven 4.0。请检查原版安装目录和对应的 WoW64 运行包。".into(),
+            machines::HEAVEN_SELECTION => return "请选择 Windows 原版 Heaven 4.0 Basic 安装目录（含 bin 和 data），不支持链接，选择后请勿改动。".into(),
+            machines::HEAVEN_START => return "无法启动 Heaven 4.0。请检查原版 Basic 安装目录和对应的 WoW64 运行包。".into(),
+            machines::HEAVEN_MISMATCH => return "安装文件与 Heaven 4.0 Basic 不匹配。请选择未修改的 Windows 原版 Basic 目录。".into(),
             _ => {}
         }
     }
@@ -1518,10 +1553,9 @@ fn change_app_library(action: Action) {
     let command = match action {
         Action::ChooseAppLibrary => {
             let title = app_text("Choose Windows App Library", "选择 Windows 应用运行库");
-            let note = app_text(
-                "Choose the complete folder on the original external APFS drive containing FTEPayload3 and the matching LocalSession-*, LocalProton-* or LocalWow64-* folders. Used in place. Nothing is copied, installed or launched.",
-                "请选择原外置 APFS 盘上的完整运行库目录，内含 FTEPayload3 及匹配的 LocalSession-*、LocalProton-* 或 LocalWow64-* 子目录。直接使用原盘，不复制、不安装、不启动。",
-            );
+            use crate::game_preview::AppRoute;
+            let note =
+                app_library_layout(AppRoute::Session.portable() || AppRoute::Wow64.portable());
             let prompt = app_text("Use Library", "使用运行库");
             let Some(path) = choose_panel(title, None, None, Some((note, prompt))) else { return };
             if !available() {
@@ -1548,22 +1582,32 @@ fn choose_heaven() {
     if !available() {
         return;
     }
-    let title = app_text("Choose the Heaven 4.0 installation", "选择 Heaven 4.0 安装目录");
+    let title = app_text(
+        "Choose the Heaven 4.0 Basic installation",
+        "选择 Heaven 4.0 Basic 安装目录",
+    );
     let note = app_text(
-        "Select the original Windows folder containing bin and data. Only files from the built-in list are accepted.",
-        "请选择包含 bin 和 data 的 Windows 原版安装目录。仅接收内置清单指定的文件。",
+        "Choose the original Windows Basic folder containing bin and data. The listed files must match the built-in catalog exactly.",
+        "请选择包含 bin 和 data 的 Windows 原版 Basic 安装目录。所需文件必须与内置清单完全匹配。",
     );
     let Some(path) = choose_panel(title, None, None, Some((note, "Continue"))) else { return };
     if !available() {
         return;
     }
     let result = machines::choose_heaven(path, |root| {
-        let Some(name) = root.file_name() else { return false };
-        available() && confirm(
-            app_text("Trust this installation and run Heaven 4.0 once?", "信任此安装目录并运行一次 Heaven 4.0？"),
-            &format!("{name:?}\n\n{}", heaven_limits()),
-            app_text("Trust and Run Once", "信任并运行一次"),
-        ) && available()
+        let Some(name) = root.file_name() else {
+            return false;
+        };
+        available()
+            && confirm(
+                app_text(
+                    "Trust this installation and run Heaven 4.0 Basic once?",
+                    "信任此安装目录并运行一次 Heaven 4.0 Basic？",
+                ),
+                &format!("{name:?}\n\n{}", heaven_limits()),
+                app_text("Trust and Run Once", "信任并运行一次"),
+            )
+            && available()
     });
     if let Err(error) = result && !crate::lifecycle_producers::GLOBAL.closing() {
         show_error_alert(&machine_error(&error));
@@ -2067,6 +2111,9 @@ mod setup_tests {
         view.heaven = Some(machines::Preview::Ready);
         let external = app_library_notice(&view, "arm64");
         assert_ne!(external, offline);
+        view.app_storage_error = Some(std::io::ErrorKind::StorageFull);
+        assert_ne!(app_library_notice(&view, "arm64"), external);
+        view.app_storage_error = None;
         view.heaven = None;
         view.local_apps[1] = Some(machines::Preview::Ready);
         assert_eq!(app_library_notice(&view, "arm64"), external);
@@ -2074,6 +2121,14 @@ mod setup_tests {
         assert_ne!(app_library_notice(&view, "arm64"), external);
         assert_ne!(app_library_error(std::io::ErrorKind::InvalidData),
                    app_library_error(std::io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn app_library_layout_matches_the_supported_kits() {
+        assert!(app_library_layout(true).contains("assets/runtime"));
+        assert!(app_library_layout(false).contains("FTEPayload3"));
+        assert!(!app_library_layout(false).contains("assets/runtime"));
+        assert!(heaven_limits().contains("Basic"));
     }
 
     fn linux_setup() -> (machines::View, Draft) {

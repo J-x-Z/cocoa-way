@@ -316,6 +316,7 @@ pub(crate) struct View {
     // Cached by the owner. Never put the library path or raw errors in a view.
     pub app_library_selected: bool,
     pub app_library_error: Option<io::ErrorKind>,
+    pub app_storage_error: Option<io::ErrorKind>,
     // Each API has two independent kits and one last result, never the selection.
     pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
     pub local_modes: [LocalModes; 2],
@@ -357,12 +358,16 @@ impl View {
 
     pub(crate) fn can_pick_app(&self, mode: LocalMode) -> bool {
         self.local_modes[usize::from(mode.dx12)].supports(mode.continuous)
+            && self.app_storage_error.is_none()
             && !self.working
             && !self.preview_busy()
     }
 
     pub(crate) fn can_pick_heaven(&self) -> bool {
-        self.heaven.is_some() && !self.working && !self.preview_busy()
+        self.heaven.is_some()
+            && self.app_storage_error.is_none()
+            && !self.working
+            && !self.preview_busy()
     }
 
     pub(crate) fn can_change_app_library(&self) -> bool {
@@ -381,6 +386,7 @@ impl View {
         }
         self.app_library_selected = selected;
         self.app_library_error = None;
+        self.app_storage_error = None;
     }
 
     fn set_heaven(&mut self, available: bool) {
@@ -775,16 +781,32 @@ struct Owner {
 
 impl Owner {
     fn scan_local_apps(&mut self, replaced: bool) {
-        self.view.update_app_library(crate::game_preview::library::selected(), replaced);
-        self.view.set_heaven(crate::game_preview::wow64_runner().is_some());
+        use crate::game_preview::{AppRoute, library};
+
+        let root = library::root();
+        let installed = |route: AppRoute, dx12| {
+            root.as_deref()
+                .is_some_and(|dir| route.runner(dir, dx12).is_some())
+        };
+        self.view.update_app_library(library::selected(), replaced);
+        self.view.set_heaven(installed(AppRoute::Wow64, false));
         for dx12 in [false, true] {
             self.view.set_local_modes(
                 dx12,
                 LocalModes {
-                    preview: crate::game_preview::local_app_runner(dx12).is_some(),
-                    session: crate::game_preview::local_session_runner(dx12).is_some(),
+                    preview: installed(AppRoute::Preview, dx12),
+                    session: installed(AppRoute::Session, dx12),
                 },
             );
+        }
+        // Keep installed routes and their receipts visible even when the
+        // library is temporarily short of space. Never probe on AppKit.
+        if let Some(root) = root
+            && (self.view.heaven.is_some() || self.view.local_apps.iter().any(Option::is_some))
+        {
+            self.view.app_storage_error = crate::game_session::local_app::launch_storage(&root)
+                .err()
+                .map(|e| e.kind());
         }
     }
 
@@ -1383,14 +1405,15 @@ pub(crate) const LOCAL_APP_SIZE: &str = "The app and selected data must total 51
 pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
 pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
     "The selected DirectX runtime is no longer available. Refresh the Machines page.";
+pub(crate) const LOCAL_APP_BAD_PE: &str = "Choose a standalone Windows x64 EXE. This entry does not support 32-bit or ARM64 applications.";
 pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the x64 .exe and data files (ASCII paths, no runtime overrides, 512 MiB total).";
 pub(crate) const LOCAL_APP_FAILED: &str = "The app ended without a verified result.";
 pub(crate) const LOCAL_APP_STOP_FAILED: &str =
     "Could not request a stop. Try again or close the app window.";
-pub(crate) const HEAVEN_SELECTION: &str =
-    "Choose the original local Windows Heaven 4.0 folder containing bin and data. No links or changes after selection.";
-pub(crate) const HEAVEN_START: &str =
-    "Could not start Heaven 4.0. Check the original installation and the matching WoW64 runtime.";
+pub(crate) const HEAVEN_SELECTION: &str = "Choose the original Windows Heaven 4.0 Basic folder containing bin and data. No links or changes after selection.";
+pub(crate) const HEAVEN_START: &str = "Could not start Heaven 4.0. Check the original Basic installation and the matching WoW64 runtime.";
+pub(crate) const HEAVEN_MISMATCH: &str =
+    "The installation does not match Heaven 4.0 Basic. Choose the unmodified Windows Basic folder.";
 
 // The launcher also returns arbitrary I/O errors. Only publish fixed UI text
 // for an exact known diagnostic, never a substring or the original error.
@@ -1403,8 +1426,16 @@ fn app_start_failure(error: &io::Error) -> &'static str {
         "The app preview needs its local external APFS volume." => {
             "Reconnect the external APFS volume used for app previews."
         }
-        "Insufficient free space for a temporary app preview." => {
+        crate::game_session::local_app::SPACE_REQUIRED
+        | "Insufficient free space for a temporary app preview." => {
             "Not enough free space on the app preview volume."
+        }
+        "Cannot prepare the Windows application: Select a local x64 PE32+ Windows application." => {
+            LOCAL_APP_BAD_PE
+        }
+        "Cannot prepare the Windows application: The installation does not match the bundled catalog."
+        | "Cannot prepare the Windows application: Expected an i386 PE32 application." => {
+            HEAVEN_MISMATCH
         }
         "The local preview runtime or selection changed."
         | "Cannot prepare the Windows application: A selected game file changed while packaging." => {
@@ -1426,6 +1457,9 @@ fn app_start_failure(error: &io::Error) -> &'static str {
 
 fn app_failure(error: &io::Error) -> &'static str {
     match error.to_string().as_str() {
+        crate::game_session::local_app::SPACE_REQUIRED => {
+            "Not enough free space on the app preview volume."
+        }
         "The game preview is already running." => "The game preview is already running.",
         "The app or offline runtime failed validation before launch." => {
             "The app or offline runtime failed its launch checks."

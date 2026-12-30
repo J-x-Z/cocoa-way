@@ -35,22 +35,31 @@ fn quit_confirmation_covers_preparation_and_previews_without_machine_rows() {
 
 #[test]
 fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
+    use crate::game_session::local_app::SPACE_REQUIRED;
     use crate::i18n::{Language, tr_for};
-    let space = "Insufficient free space for a temporary app preview.";
-    assert_eq!(
-        app_start_failure(&io::Error::other(space)),
-        "Not enough free space on the app preview volume."
-    );
-    assert_eq!(
-        app_start_failure(&io::Error::other(format!("{space} /private/data"))),
-        LOCAL_APP_START
-    );
+    for space in [
+        SPACE_REQUIRED,
+        "Insufficient free space for a temporary app preview.",
+    ] {
+        assert_eq!(
+            app_start_failure(&io::Error::other(space)),
+            "Not enough free space on the app preview volume."
+        );
+        assert_eq!(
+            app_start_failure(&io::Error::other(format!("{space} /private/data"))),
+            LOCAL_APP_START
+        );
+    }
 
     let mut view = View::default();
     let mode = DX12_PREVIEW;
     view.set_local_modes(true, PREVIEW_ONLY);
     let shutdown = "The app ran, but guest shutdown was not confirmed.";
     for (raw, expected) in [
+        (
+            SPACE_REQUIRED,
+            "Not enough free space on the app preview volume.",
+        ),
         (
             shutdown,
             "The app ran, but the guest did not confirm shutdown.",
@@ -75,6 +84,31 @@ fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
     view.finish_preview(Err(io::Error::other(unsafe_message)));
     assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
     assert!(!view.summary(true).to_string().contains("private"));
+}
+
+#[test]
+fn launch_checks_keep_catalog_and_executable_errors_distinct() {
+    for (cause, expected) in [
+        (
+            "Select a local x64 PE32+ Windows application.",
+            LOCAL_APP_BAD_PE,
+        ),
+        (
+            "The installation does not match the bundled catalog.",
+            HEAVEN_MISMATCH,
+        ),
+        ("Expected an i386 PE32 application.", HEAVEN_MISMATCH),
+    ] {
+        let message = format!("Cannot prepare the Windows application: {cause}");
+        assert_eq!(
+            app_start_failure(&io::Error::other(message.clone())),
+            expected
+        );
+        assert_eq!(
+            app_start_failure(&io::Error::other(format!("{message} /private/game.exe"))),
+            LOCAL_APP_START
+        );
+    }
 }
 
 #[test]
@@ -193,6 +227,12 @@ fn app_library_switch_is_independent_of_vm_limits_and_clears_previous_results() 
     view.update_app_library(true, false);
     assert!(matches!(view.heaven, Some(Preview::Finished(_))));
     view.set_local_modes(true, PREVIEW_ONLY);
+    view.app_storage_error = Some(io::ErrorKind::StorageFull);
+    assert!(!view.can_pick_heaven() && !view.can_pick_app(DX12_PREVIEW));
+    assert!(view.can_change_app_library());
+    view.update_app_library(true, false);
+    assert!(view.can_pick_heaven() && view.can_pick_app(DX12_PREVIEW));
+    assert!(matches!(view.heaven, Some(Preview::Finished(_))));
     view.update_app_library(true, true);
     assert!(view.heaven.is_none() && view.local_apps == [None, None]);
     assert!(!view.can_pick_app(DX12_PREVIEW));
@@ -1715,6 +1755,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         scene12: None,
         app_library_selected: false,
         app_library_error: None,
+        app_storage_error: None,
         local_apps: [None, None],
         local_modes: Default::default(),
         heaven: None,
