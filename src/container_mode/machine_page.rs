@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
-use objc2_app_kit::{NSStackView, NSTextView};
+use objc2_app_kit::{NSImageSymbolConfiguration, NSStackView, NSTextView};
 use objc2_foundation::{NSArray, NSURL};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
@@ -156,14 +156,13 @@ impl Cards<'_> {
 
     fn populate(&mut self, view: &machines::View) {
         let mtm = self.mtm;
-        let intro = ui::stack(true, 9.0, mtm);
         let title = if view.working {
             "Checking virtual machines..."
         } else {
             "Local virtual machines"
         };
-        self.label(&intro, &tr(title), TextStyle::Heading);
-        if let Some(limits) = &view.limits {
+        let intro = self.preview_card(title, "desktopcomputer");
+        if view.rows.is_empty() && let Some(limits) = &view.limits {
             let setup = tr_format("Run a guest on this {arch} Mac. Choose a local installer or open an existing machine.",
                                   &[("arch", &limits.arch)]);
             self.label(&intro, &setup, TextStyle::Body);
@@ -184,16 +183,33 @@ impl Cards<'_> {
         }
         actions.push(("Open Existing...", Action::Import));
         self.buttons(&intro, actions, !view.working);
-        self.app_library(&intro, view);
         #[cfg(feature = "desktop-seat-lab")]
         for (text, style) in desktop_seat_rows(crate::i18n::current_language()) {
             self.label(&intro, text, style);
         }
-        ui::arranged(&self.content.body, &intro, true);
+        ui::arranged(&self.content.body, &ui::card(&intro, mtm), true);
+        for row in &view.rows {
+            self.machine(row, view);
+        }
+        if view.rows.iter().any(|r| !r.entry.spec.provider.windows()) {
+            let note = self.content.label(
+                &tr("Linux and macOS keep running when you close the console. Reopen it from the menu bar."),
+                TextStyle::Caption,
+                mtm,
+            );
+            ui::arranged(&self.content.body, &note, true);
+        }
+
         let can_play = !view.working && !view.preview_busy();
-        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() {
+        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() || view.local_run.is_some() {
             self.local_app_preview(view, can_play && view.app_storage_error.is_none());
         }
+        let library = self.preview_card(
+            app_text("Proton runtime", "Proton 运行库"),
+            "externaldrive.fill",
+        );
+        self.app_library(&library, view);
+        ui::arranged(&self.content.body, &ui::card(&library, mtm), true);
         if let Some(state) = view.libre {
             self.libre_preview(state, can_play, crate::game_session::Game::LibreQuake);
         }
@@ -215,17 +231,6 @@ impl Cards<'_> {
         }
         if view.windows_game.is_some() || view.windows_ready.is_some() || view.windows_direct.is_some() {
             self.windows_game(view, can_play);
-        }
-        for row in &view.rows {
-            self.machine(row, view);
-        }
-        if view.rows.iter().any(|r| !r.entry.spec.provider.windows()) {
-            let note = self.content.label(
-                &tr("Linux and macOS keep running when you close the console. Reopen it from the menu bar."),
-                TextStyle::Caption,
-                mtm,
-            );
-            ui::arranged(&self.content.body, &note, true);
         }
     }
 
@@ -255,8 +260,22 @@ impl Cards<'_> {
     fn preview_card(&mut self, title: &str, symbol: &str) -> Retained<NSStackView> {
         let body = ui::stack(true, 9.0, self.mtm);
         let heading = ui::stack(false, 8.0, self.mtm);
-        ui::arranged(&heading, &ui::symbol(symbol, &tr(title), self.mtm), false);
-        self.label(&heading, &tr(title), TextStyle::Heading);
+        let icon = ui::symbol(symbol, "", self.mtm);
+        unsafe {
+            let color = match symbol {
+                "gamecontroller.fill" => NSColor::systemTealColor(),
+                "externaldrive.fill" => NSColor::secondaryLabelColor(),
+                _ => NSColor::controlAccentColor(),
+            };
+            icon.setContentTintColor(Some(&color));
+            icon.setSymbolConfiguration(Some(
+                &NSImageSymbolConfiguration::configurationWithPointSize_weight(16.0, 0.1),
+            ));
+        }
+        ui::arranged(&heading, &icon, false);
+        // A horizontal stack must leave space for the fixed symbol and gap.
+        let label = self.content.label(&tr(title), TextStyle::Heading, self.mtm);
+        ui::arranged(&heading, &label, false);
         ui::arranged(&body, &heading, true);
         body
     }
@@ -265,17 +284,17 @@ impl Cards<'_> {
         use machines::{LocalPhase, LocalTarget, Preview};
         let body = self.preview_card(
             app_text(
-                "Local app · Proton (Linux VM)",
-                "本地应用 · Proton（Linux 虚拟机）",
+                "Windows apps & games · Proton",
+                "Windows 应用与游戏 · Proton",
             ),
-            "app",
+            "gamecontroller.fill",
         );
         if let Some((target, phase)) = &view.local_run {
             let (api, kind, limits) = match target {
                 LocalTarget::X64(mode) => (
                     if mode.dx12 { "DX12" } else { "DX11" },
                     app_mode_name(mode.continuous),
-                    app_limits(),
+                    session_note(!mode.continuous, mode.continuous),
                 ),
                 LocalTarget::Heaven => (
                     HEAVEN_TITLE,
@@ -338,9 +357,11 @@ impl Cards<'_> {
             (Some(label), _) | (_, Some(label)) => Some(label.to_owned()),
             _ => None,
         };
-        if let Some(options) = options {
+        if let Some(options) = &options {
             self.label(&body, &format!("Windows x64 · {options}"), TextStyle::Body);
-            self.label(&body, app_limits(), TextStyle::Caption);
+            let long = view.local_modes.iter().any(|m| m.session);
+            let short = view.local_modes.iter().any(|m| m.preview);
+            self.label(&body, session_note(short, long), TextStyle::Caption);
         }
         let mut choices = Vec::new();
         for (dx12, slot) in [false, true].into_iter().zip(&view.local_apps) {
@@ -357,7 +378,15 @@ impl Cards<'_> {
         }
         self.buttons(&body, choices, enabled);
         if let Some(state) = &view.heaven {
-            self.label(&body, heaven_limits(), TextStyle::Caption);
+            let limits = if options.is_some() {
+                app_text(
+                    "Experimental WoW64 (DX11). Choose the original Windows installation.",
+                    "实验性 WoW64（DX11），请选择原版 Windows 安装目录。",
+                )
+            } else {
+                heaven_limits()
+            };
+            self.label(&body, limits, TextStyle::Caption);
             if let Preview::Finished(stats) = state {
                 self.local_app_result(&body, HEAVEN_TITLE, stats);
             }
@@ -1219,12 +1248,12 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
             "Windows 应用 · 已选运行库离线或不匹配。请接回原盘并重载，或选择其他运行库。",
         ),
         (false, true) => app_text(
-            "Windows apps · Matching runtime found in the default library.",
-            "Windows 应用 · 默认运行库中已检测到匹配的运行包。",
+            "A compatible runtime is available in the default library.",
+            "已在默认位置找到兼容的运行库。",
         ),
         (true, true) => app_text(
-            "Windows apps · Matching runtime found on the selected external drive. Keep it connected.",
-            "Windows 应用 · 已在所选外置盘上检测到匹配的运行包。请保持连接。",
+            "Using the selected external drive. Keep it connected during play.",
+            "使用所选外置盘上的运行库。运行期间请保持连接。",
         ),
     }
 }
@@ -1274,6 +1303,20 @@ fn app_requirements() -> &'static str {
         "Choose a standalone Windows x64 .exe, not an installer. You can add data files, subfolders and arguments before running.",
         "选择独立运行的 Windows x64 .exe，不要选择安装程序。运行前可按需添加数据文件、子目录和参数。",
     )
+}
+
+fn session_note(preview: bool, session: bool) -> &'static str {
+    match (preview, session) {
+        (false, true) => app_text(
+            "Runs offline in a Linux VM with audio and optional gamepad input. Changes are discarded on exit.",
+            "在离线 Linux 虚拟机中运行，支持声音和手柄。退出后不保留更改。",
+        ),
+        (true, false) => app_text(
+            "Runs silently in an offline Linux VM. Changes are discarded on exit.",
+            "在离线 Linux 虚拟机中静音预览。退出后不保留更改。",
+        ),
+        _ => app_limits(),
+    }
 }
 
 fn app_limits() -> &'static str {
