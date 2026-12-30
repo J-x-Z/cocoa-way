@@ -434,8 +434,7 @@ impl MetalReceiver {
     ) -> Result<bool> {
         let slot = &mut self.slots[index];
         #[cfg(feature = "game-session")]
-        let direct =
-            source.and_then(|owner| ReceivePixels::input(owner, &self.device, image, rects));
+        let direct = source.and_then(|owner| ReceivePixels::input(owner, &self.device, image));
         #[cfg(not(feature = "game-session"))]
         let direct: Option<&ProtocolObject<dyn MTLBuffer>> = None;
         let upload = match direct {
@@ -459,7 +458,15 @@ impl MetalReceiver {
         let opaque = u32::from(image.desc.format == Format::Xrgb8888);
         let mut first = 0;
         for r in rects {
-            let patch = [r.x as u32, r.y as u32, r.w, first, opaque];
+            let (x, y) = (r.x as u32, r.y as u32);
+            // Shared snapshots are already laid out in surface coordinates.
+            // Only the packed staging path advances by the previous area.
+            let patch = if direct.is_some() {
+                let pitch = image.desc.pixels.w;
+                [x, y, pitch, y * pitch + x, opaque]
+            } else {
+                [x, y, r.w, first, opaque]
+            };
             // setBytes copies the five uint fields of Patch before returning.
             unsafe {
                 encoder.setBytes_length_atIndex(

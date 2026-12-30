@@ -1,4 +1,4 @@
-//! Receive full game frames directly into bounded, unified-memory input slots.
+//! Receive game frames directly into bounded, unified-memory input slots.
 //! Never import a guest handle or publish an incomplete receive.
 use super::*;
 use std::ops::{Deref, DerefMut};
@@ -77,6 +77,27 @@ impl ReceivePool {
     }
 }
 
+impl cocoa_way_core::raster::ReceiveStorage<ReceivePixels> for &mut ReceivePool {
+    fn allocate(&mut self, bytes: usize, replaces: bool) -> ReceivePixels {
+        ReceivePool::allocate(self, bytes, replaces)
+    }
+
+    fn spare(
+        &mut self,
+        base: &ReceivePixels,
+        busy: bool,
+        large_band: bool,
+    ) -> Option<ReceivePixels> {
+        if !(MIN_DIRECT..=MAX_BYTES).contains(&base.len())
+            || (!busy && !large_band && matches!(base.0, Backing::Slot(_)))
+        {
+            return None;
+        }
+        self.take(base.len())
+            .map(|s| ReceivePixels(Backing::Slot(s)))
+    }
+}
+
 enum Backing {
     Slot(Arc<Allocation>),
     Cpu(Vec<u8>),
@@ -134,14 +155,11 @@ impl ReceivePixels {
         owner: &'a Arc<Self>,
         device: &ProtocolObject<dyn MTLDevice>,
         image: &Raster<'_>,
-        rects: &[Rect],
     ) -> Option<&'a ProtocolObject<dyn MTLBuffer>> {
         let Backing::Slot(slot) = &owner.0 else {
             return None;
         };
-        if rects != [image.desc.pixels.rect()]
-            || !std::ptr::eq::<[u8]>(&***owner, image.bytes)
-            || !std::ptr::eq(&*slot.0.device(), device)
+        if !std::ptr::eq::<[u8]>(&***owner, image.bytes) || !std::ptr::eq(&*slot.0.device(), device)
         {
             return None;
         }

@@ -18,6 +18,23 @@ const TOPLEVEL: u8 = 6;
 const POPUP: u8 = 7;
 const PREFIX: usize = 16;
 
+/// Private receive storage. A backend can also offer a second, unpublished
+/// snapshot for a delta without waiting for an in-flight reader.
+pub trait ReceiveStorage<B> {
+    fn allocate(&mut self, bytes: usize, replaces: bool) -> B;
+
+    #[cfg(feature = "frame-lease")]
+    fn spare(&mut self, _base: &B, _busy: bool, _large_band: bool) -> Option<B> {
+        None
+    }
+}
+
+impl<B, F: FnMut(usize, bool) -> B> ReceiveStorage<B> for F {
+    fn allocate(&mut self, bytes: usize, replaces: bool) -> B {
+        self(bytes, replaces)
+    }
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid surface transfer")
 }
@@ -211,6 +228,63 @@ impl<M: Read + Write, P: Write> Channel<M, P> {
     }
 }
 
+impl<B: std::ops::DerefMut<Target = [u8]> + Clone> super::Offer<'_, B> {
+    fn read_into(
+        self,
+        storage: &mut impl ReceiveStorage<B>,
+        read: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(feature = "frame-lease")]
+        let spare = if !self.replaces && self.expected != 0 {
+            let c = self.decoded.commit;
+            let old = self.receiver.image(c.surface).ok_or_else(invalid)?;
+            let mut damage = self.decoded.damage();
+            let band = damage
+                .next()
+                .filter(|r| r.w == c.pixels.w && damage.next().is_none());
+            // Strong count is only a hint. Arc::make_mut still protects against
+            // a waiting consumer upgrading its lease during the receive.
+            let busy = std::sync::Arc::strong_count(old.backing()) > 1;
+            let len = old.bytes().len();
+            let large_band = band.is_some() && self.expected >= len / 2;
+            if let Some(mut fresh) = storage.spare(old.backing(), busy, large_band) {
+                if fresh.len() != len {
+                    return Err(invalid());
+                }
+                if let Some(r) = band {
+                    // Only unchanged rows need seeding. Never patch the live
+                    // base before both the entire payload and commit succeed.
+                    let start = r.y as usize * old.desc.stride as usize;
+                    let end = start + self.expected;
+                    fresh[..start].copy_from_slice(&old.bytes()[..start]);
+                    fresh[end..].copy_from_slice(&old.bytes()[end..]);
+                    read(&mut fresh[start..end])?;
+                    let ready = Self {
+                        expected: len,
+                        replaces: true,
+                        ..self
+                    };
+                    return ready.accept_pixels(fresh, None).map_err(|_| invalid());
+                }
+                fresh.copy_from_slice(old.bytes());
+                Some(fresh)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "frame-lease"))]
+        let spare = None;
+        let mut data = storage.allocate(self.expected, self.replaces);
+        if data.len() != self.expected {
+            return Err(invalid());
+        }
+        read(&mut data)?;
+        self.accept_pixels(data, spare).map_err(|_| invalid())
+    }
+}
+
 impl<M: Read + Write, P: Read> Channel<M, P> {
     fn receive_pixels(&mut self, _serial: u64, data: &mut [u8]) -> io::Result<()> {
         #[cfg(feature = "app-slot")]
@@ -251,7 +325,7 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
         &mut self,
         rx: &mut super::FrameReceiver<B>,
         source: Source,
-        allocate: impl FnOnce(usize, bool) -> B,
+        mut storage: impl ReceiveStorage<B>,
         consume: impl FnOnce(Change, &mut super::FrameReceiver<B>) -> io::Result<T>,
     ) -> io::Result<T> {
         self.start()?;
@@ -312,12 +386,9 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
                     return Err(invalid());
                 }
                 let commit = offer.decoded.commit;
-                let mut data = allocate(len, offer.replaces);
-                if data.len() != len {
-                    return Err(invalid());
-                }
-                self.receive_pixels(commit.serial, &mut data)?;
-                offer.accept_pixels(data).map_err(|_| invalid())?;
+                offer.read_into(&mut storage, |data| {
+                    self.receive_pixels(commit.serial, data)
+                })?;
                 Change::Updated(commit)
             }
             _ => return Err(invalid()),

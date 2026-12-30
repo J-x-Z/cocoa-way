@@ -17,7 +17,7 @@ mod channel;
 #[cfg(feature = "app-slot")]
 pub mod slot;
 #[cfg(feature = "std")]
-pub use channel::Channel;
+pub use channel::{Channel, ReceiveStorage};
 
 pub const MAX_IMAGE: usize = 64 << 20;
 pub const MAX_POPUPS: usize = 8;
@@ -331,7 +331,7 @@ impl Offer<'_> {
         } else {
             bytes
         };
-        self.accept_pixels(bytes)
+        self.accept_pixels(bytes, None)
     }
 }
 
@@ -340,7 +340,7 @@ impl<P: core::ops::DerefMut<Target = [u8]> + Clone> Offer<'_, P> {
         self.expected
     }
 
-    fn accept_pixels(self, bytes: P) -> Result<()> {
+    fn accept_pixels(self, bytes: P, spare: Option<P>) -> Result<()> {
         if bytes.len() != self.expected {
             return Err(Error::Invalid);
         }
@@ -372,6 +372,9 @@ impl<P: core::ops::DerefMut<Target = [u8]> + Clone> Offer<'_, P> {
             } else {
                 let image = rx.images.get_mut(&c.surface).ok_or(Error::Stale)?;
                 let mut payload = &bytes[..];
+                if let Some(base) = spare {
+                    image.bytes = base.into();
+                }
                 // Dissociate waiting weak tickets without copying the Vec's
                 // backing store. Only an active staging read requires COW.
                 #[cfg(feature = "frame-lease")]

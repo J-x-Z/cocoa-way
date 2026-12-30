@@ -370,12 +370,7 @@ fn frames(
     let mut last = None::<Instant>;
     loop {
         #[cfg(feature = "game-session")]
-        let change = lane.receive_into(
-            &mut rx,
-            Source::Wayland,
-            |len, replaces| pool.allocate(len, replaces),
-            |c, _| Ok(c),
-        )?;
+        let change = lane.receive_into(&mut rx, Source::Wayland, &mut pool, |c, _| Ok(c))?;
         #[cfg(not(feature = "game-session"))]
         let change = lane.receive(&mut rx, Source::Wayland, |c, _| Ok(c))?;
         traffic.seen = traffic.seen.checked_add(1).ok_or_else(fail)?;

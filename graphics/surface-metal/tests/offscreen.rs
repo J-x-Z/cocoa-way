@@ -247,6 +247,18 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         w: 1,
         h: 1,
     };
+    let middle = Rect {
+        x: 0,
+        y: 19,
+        w: 320,
+        h: 120,
+    };
+    let narrow = Rect {
+        x: 15,
+        y: 145,
+        w: 9,
+        h: 7,
+    };
     let len = 320 * 180 * 4;
     let worker = std::thread::spawn(move || {
         tx.create(key).unwrap();
@@ -254,6 +266,8 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
             (1, &[][..], len),
             (2, &[patch][..], 4),
             (3, &[full][..], len),
+            (4, &[middle][..], 120 * 320 * 4),
+            (5, &[patch, narrow][..], 4 + 9 * 7 * 4),
         ] {
             let mut wire = [0; MAX_LEN];
             commit.serial = id;
@@ -272,13 +286,8 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
     let mut pool = ReceivePool::new(true);
     let mut scene = FrameReceiver::new(1, len).unwrap();
     let mut receive = |scene: &mut FrameReceiver<_>| {
-        rx.receive_into(
-            scene,
-            Source::Wayland,
-            |n, full| pool.allocate(n, full),
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        rx.receive_into(scene, Source::Wayland, &mut pool, |_, _| Ok(()))
+            .unwrap();
         scene.copy_frame(|_, _| Ok(())).unwrap();
     };
     receive(&mut scene); // create
@@ -299,7 +308,7 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         .poll_ordered(second, &Damage::Pixels(vec![patch]), &mut retry)
         .unwrap()
         .unwrap();
-    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (4, 0));
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, 4));
     check(&mut gpu, second, true);
     receive(&mut scene); // a full rectangle, still a delta on the wire
     let third = scene.image(key).unwrap();
@@ -309,6 +318,34 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         .unwrap();
     assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
     check(&mut gpu, third, true);
+    let held = third.lease().acquire().unwrap();
+    receive(&mut scene);
+    let fourth = scene.image(key).unwrap();
+    let mut expected = vec![3; len];
+    expected[19 * 1280..139 * 1280].fill(4);
+    assert_eq!(fourth.bytes(), expected);
+    assert_eq!(held.bytes(), vec![3; len]);
+    let sub = gpu
+        .poll_ordered(fourth, &Damage::Pixels(vec![middle]), &mut retry)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, 120 * 1280));
+    check(&mut gpu, fourth, true);
+    receive(&mut scene);
+    let fifth = scene.image(key).unwrap();
+    for r in [patch, narrow] {
+        for y in r.y as usize..r.y as usize + r.h as usize {
+            let x = y * 1280 + r.x as usize * 4;
+            expected[x..x + r.w as usize * 4].fill(5);
+        }
+    }
+    assert_eq!(fifth.bytes(), expected);
+    let sub = gpu
+        .poll_ordered(fifth, &Damage::Pixels(vec![patch, narrow]), &mut retry)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, 4 + 9 * 7 * 4));
+    check(&mut gpu, fifth, true);
     assert_eq!(first.bytes(), vec![1; len]);
     worker.join().unwrap();
 }

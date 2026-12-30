@@ -336,6 +336,56 @@ fn wrong_or_missing_credit_terminates_the_sender() {
     }
 }
 
+#[cfg(feature = "frame-lease")]
+#[test]
+fn short_band_does_not_publish_a_spare_or_retire_the_previous_lease() {
+    struct Pool;
+    impl cocoa_way_core::raster::ReceiveStorage<Vec<u8>> for Pool {
+        fn allocate(&mut self, _: usize, _: bool) -> Vec<u8> {
+            panic!("contiguous update should use the spare")
+        }
+        fn spare(&mut self, base: &Vec<u8>, busy: bool, band: bool) -> Option<Vec<u8>> {
+            assert!(!busy && band);
+            Some(vec![0xAA; base.len()])
+        }
+    }
+    let mut packet = [0; MAX_LEN];
+    let mut c = Commit::decode(&full()).unwrap().commit;
+    c.serial += 1;
+    c.full = false;
+    let band = cocoa_way_core::Rect {
+        x: 0,
+        y: 2,
+        w: 64,
+        h: 12,
+    };
+    let n = c.encode(&[band], &mut packet).unwrap();
+    let mut meta = Duplex::new(credit(10));
+    let mut bytes = vec![];
+    let format = Some(Format::Argb8888);
+    Channel::new(link(), &mut meta, &mut bytes)
+        .unwrap()
+        .transfer(&packet[..n], 9, format, &[7; 64 * 12 * 4])
+        .unwrap();
+    bytes.pop();
+    let mut rx = Receiver::new(7, PIXELS.len()).unwrap();
+    rx.create(SURFACE, Source::Wayland).unwrap();
+    rx.offer(&full(), 0, format)
+        .unwrap()
+        .accept(PIXELS.to_vec())
+        .unwrap();
+    let lease = rx.image(SURFACE).unwrap().lease();
+    let mut reply = Duplex::new(meta.output);
+    let mut lane = Channel::new(link(), &mut reply, &bytes[..]).unwrap();
+    assert!(
+        lane.receive_into::<(), _>(&mut rx, Source::Wayland, Pool, |_, _| unreachable!())
+            .is_err()
+    );
+    assert_eq!(lease.acquire().unwrap().bytes(), &PIXELS);
+    assert_eq!(rx.image(SURFACE).unwrap().serial, 9);
+    assert!(reply.output.is_empty());
+}
+
 #[test]
 fn partial_payload_never_enters_the_receiver_or_returns_credit() {
     let mut meta = Duplex::new(credit(9));
