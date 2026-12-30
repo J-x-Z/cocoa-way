@@ -38,6 +38,28 @@ enum Action {
     Confirm(&'static str, String, &'static str, Request),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Secondary {
+    Boot,
+    Network,
+    Maintenance,
+}
+
+impl Action {
+    fn secondary(&self) -> Option<Secondary> {
+        use Request::*;
+        match self {
+            Self::DataIso(_) | Self::InstallerOnce(_)
+            | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
+            | Self::Confirm(_, _, _, Start(_, Boot::Installer)) => Some(Secondary::Boot),
+            Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
+            Self::Confirm(_, _, _, Forget(_) | Trash(_) | Control(_, _, Op::Force)) =>
+                Some(Secondary::Maintenance),
+            _ => None,
+        }
+    }
+}
+
 struct Page {
     layout: panel_shell::WidePage,
     actions: HashMap<usize, Action>,
@@ -123,10 +145,15 @@ impl Cards<'_> {
         ui::arranged(parent, &label, true);
     }
 
-    fn button(&mut self, caption: &str, action: Action, enabled: bool) -> Retained<NSButton> {
+    fn register(&mut self, action: Action) -> usize {
         let tag = NEXT.get();
         NEXT.set(tag.wrapping_add(1));
         self.actions.insert(tag, action);
+        tag
+    }
+
+    fn button(&mut self, caption: &str, action: Action, enabled: bool) -> Retained<NSButton> {
+        let tag = self.register(action);
         let button = ui::button(
             &tr(caption),
             self.handler,
@@ -146,7 +173,63 @@ impl Cards<'_> {
             .into_iter()
             .map(|(caption, action)| self.button(caption, action, enabled))
             .collect();
-        let responsive = ResponsiveActions::new(&buttons, self.mtm);
+        self.button_row(parent, &buttons);
+    }
+
+    fn machine_actions(&mut self, parent: &NSStackView, row: &Row, view: &machines::View) {
+        use objc2_app_kit::{NSLayoutConstraintOrientation as Axis, NSMenuItem};
+
+        let enabled = !view.working;
+        let mut primary = Vec::new();
+        let mut more = Vec::new();
+        for (title, action) in actions(row, view) {
+            if let Some(group) = action.secondary() {
+                more.push((group, title, action));
+            } else {
+                primary.push(self.button(title, action, enabled));
+            }
+        }
+        if !more.is_empty() {
+            unsafe {
+                let popup = NSPopUpButton::initWithFrame_pullsDown(
+                    self.mtm.alloc(), rect(0., 0., 0., 0.), true,
+                );
+                popup.setAutoenablesItems(false);
+                popup.addItemWithTitle(&NSString::from_str(&tr("More…")));
+                if let Some(menu) = popup.menu() {
+                    let mut previous = None;
+                    for (group, title, action) in more {
+                        if previous.is_some_and(|old| old != group) {
+                            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+                        }
+                        previous = Some(group);
+                        // Dispatch by the same unique page tag as a button, never by title or list index.
+                        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            self.mtm.alloc(), &NSString::from_str(&tr(title)),
+                            Some(sel!(virtualMachineAction:)), &NSString::from_str(""),
+                        );
+                        item.setTarget(Some(&*self.handler));
+                        item.setTag(self.register(action) as isize);
+                        item.setEnabled(enabled);
+                        menu.addItem(&item);
+                    }
+                    popup.setEnabled(enabled);
+                    popup.setTranslatesAutoresizingMaskIntoConstraints(false);
+                    popup.setContentHuggingPriority_forOrientation(1000., Axis::Horizontal);
+                    popup.setContentCompressionResistancePriority_forOrientation(1000., Axis::Horizontal);
+                    primary.push(Retained::into_super(popup));
+                } else {
+                    primary.extend(more.into_iter().map(|(_, t, a)| self.button(t, a, enabled)));
+                }
+            }
+        }
+        if !primary.is_empty() {
+            self.button_row(parent, &primary);
+        }
+    }
+
+    fn button_row(&mut self, parent: &NSStackView, buttons: &[Retained<NSButton>]) {
+        let responsive = ResponsiveActions::new(buttons, self.mtm);
         // Buttons keep their intrinsic width. Leave room for the rest of the
         // document to stretch instead of asking the window to fit the buttons.
         ui::arranged(&responsive.stack, &ui::view(self.mtm), false);
@@ -925,19 +1008,7 @@ impl Cards<'_> {
             let media = view.limits.as_ref().is_some_and(|caps| caps.bridge_media);
             self.viewer(&body, row, phase, !view.working, media);
         }
-        let mut items = actions(row, view);
-        // Keep disk boot choices together, separate from settings and removal.
-        if items.len() > 3 && entry.spec.provider != Provider::MacOS
-            && let Some(index) = items.iter().position(|(_, action)| {
-                matches!(action, Action::Send(Request::SetOffline(..))
-                    | Action::Confirm(_, _, _, Request::SetOffline(..) | Request::Forget(_)))
-            })
-        {
-            let maintenance = items.split_off(index);
-            self.buttons(&body, items, !view.working);
-            items = maintenance;
-        }
-        self.buttons(&body, items, !view.working);
+        self.machine_actions(&body, row, view);
         let card = ui::card(&body, mtm);
         ui::arranged(&self.content.body, &card, true);
     }
@@ -2323,13 +2394,35 @@ mod setup_tests {
     }
 
     #[test]
-    fn linux_network_requires_confirmation_to_restore_nat_even_on_old_helpers() {
-        let (mut view, _) = linux_setup();
-        let mut entry: Entry = serde_json::from_value(serde_json::json!({
+    fn machine_actions_keep_routine_boot_and_recovery_accessible() {
+        let entry = linux_entry();
+        let start = |boot| Action::Send(Request::Start(entry.clone(), boot)).secondary();
+        assert!(start(Boot::Disk).is_none());
+        assert!(start(Boot::Viewer).is_none());
+        assert!(start(Boot::Installer).is_none());
+        assert!(matches!(start(Boot::GuestTools), Some(Secondary::Boot)));
+        assert!(matches!(
+            Action::Send(Request::SetOffline(entry.clone(), true)).secondary(),
+            Some(Secondary::Network)
+        ));
+        for req in [Request::Forget(entry.clone()), Request::Trash(entry)] {
+            let action = Action::Confirm("", String::new(), "", req);
+            assert!(matches!(action.secondary(), Some(Secondary::Maintenance)));
+        }
+    }
+
+    fn linux_entry() -> Entry {
+        serde_json::from_value(serde_json::json!({
             "spec": {"version":1, "id":"00112233445566778899aabbccddeeff", "name":"Linux",
                      "arch":"arm64", "cpus":2, "memory_mib":4096, "disk_gib":32},
             "bundle":"/machines/linux", "seal":"test"
-        })).unwrap();
+        })).unwrap()
+    }
+
+    #[test]
+    fn linux_network_requires_confirmation_to_restore_nat_even_on_old_helpers() {
+        let (mut view, _) = linux_setup();
+        let mut entry = linux_entry();
         assert!(network_action(&entry, &view).is_none());
         view.limits.as_mut().unwrap().linux_offline = true;
         assert!(matches!(network_action(&entry, &view),
