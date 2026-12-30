@@ -25,6 +25,10 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 as Manager,
+    zxdg_toplevel_decoration_v1::{self as decoration, Mode, ZxdgToplevelDecorationV1 as Frame},
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup::{self, XdgPopup},
     xdg_positioner::XdgPositioner,
@@ -36,6 +40,7 @@ use wayland_protocols::xdg::shell::client::{
 #[derive(Debug, PartialEq)]
 pub enum Wire {
     Top(u32, i32, i32, Vec<u8>),
+    Decoration(Mode),
     Close(u32),
     Placement(i32, i32, i32, i32),
     Configure(u32),
@@ -48,6 +53,7 @@ pub enum Wire {
 #[derive(Default)]
 pub struct Client {
     wm: Option<XdgWmBase>,
+    decorations: Option<Manager>,
     seat: Option<WlSeat>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
@@ -63,6 +69,26 @@ delegate_noop!(Client: ignore WlBuffer);
 delegate_noop!(Client: ignore WlCallback);
 delegate_noop!(Client: XdgWmBase);
 delegate_noop!(Client: XdgPositioner);
+delegate_noop!(Client: Manager);
+
+impl Dispatch<Frame, ()> for Client {
+    fn event(
+        c: &mut Self,
+        _: &Frame,
+        event: decoration::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let decoration::Event::Configure {
+            mode: wayland_client::WEnum::Value(mode),
+        } = event
+        else {
+            panic!("bad decoration configure");
+        };
+        c.wire.push(Wire::Decoration(mode));
+    }
+}
 
 impl Dispatch<XdgToplevel, ()> for Client {
     fn event(
@@ -106,6 +132,10 @@ impl Dispatch<WlRegistry, ()> for Client {
                 "wl_subcompositor" => assert_eq!(version, 1),
                 "wl_shm" => c.shm = Some(r.bind(name, version, q, ())),
                 "wl_seat" => c.seat = Some(r.bind(name, version, q, ())),
+                "zxdg_decoration_manager_v1" => {
+                    assert_eq!(version, 1);
+                    c.decorations = Some(r.bind(name, version, q, ()));
+                }
                 "xdg_wm_base" => {
                     assert_eq!(version, 1);
                     c.wm = Some(r.bind(name, version, q, ()));
@@ -219,7 +249,9 @@ pub struct Pair {
 
 impl Pair {
     pub fn new(enabled: bool) -> Self {
-        Self::setup(enabled, |_| {})
+        let pair = Self::setup(enabled, |_| {});
+        assert!(pair.decorations().is_none());
+        pair
     }
 
     pub fn setup(enabled: bool, configure: impl FnOnce(&mut Provider)) -> Self {
@@ -253,6 +285,10 @@ impl Pair {
         pair.seat().get_keyboard(&pair.q, ());
         pair.sync();
         pair
+    }
+
+    pub fn decorations(&self) -> Option<&Manager> {
+        self.client.decorations.as_ref()
     }
 
     pub fn wm(&self) -> &XdgWmBase {

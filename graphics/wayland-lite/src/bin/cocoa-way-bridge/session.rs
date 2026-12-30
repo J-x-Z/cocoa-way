@@ -791,6 +791,15 @@ pub fn run(
     }
     if link.toplevels() {
         provider.enable_toplevel_events()?;
+        if super::APPLICATION_KIT
+            && matches!(
+                options.device,
+                super::Device::Panel | super::Device::PanelClipboard
+            )
+            && link.window_actions()
+        {
+            provider.enable_server_decorations()?;
+        }
     }
     if link.popups() {
         provider.enable_popups()?;

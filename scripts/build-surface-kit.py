@@ -28,7 +28,7 @@ def panel_app(guest, release, choices):
         raise ValueError("Expected an ARM64 Linux guest bridge.")
     fields = (b"--capabilities", b'"panel_app":', b'"panel_check":')
     if choices:
-        fields += (b'"panel_choices":', b'"panel_clipboard":')
+        fields += (b'"panel_choices":', b'"panel_clipboard":', b'"panel_decorations":')
     if not all(field in binary for field in fields):
         raise ValueError("Expected a panel bridge with app, check and offer capabilities.")
     # Only the OUT_DIR referenced by *this* executable's Cargo dep-info counts.

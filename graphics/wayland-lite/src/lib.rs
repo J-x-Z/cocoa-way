@@ -35,6 +35,7 @@
 //! [Provider::interactive] adds a wl_seat v5 with a pointer and optionally
 //! a keyboard via [Provider::enable_keyboard] before the first dispatch.
 //! [Provider::enable_toplevel_activation] can mirror window focus to xdg-shell.
+//! [Provider::enable_server_decorations] advertises native window controls.
 //! The caller supplies focused input via [Provider::input] and can read the
 //! client's cursor selection via [Provider::cursor]. No host input is generated.
 //! A retained subsurface tree can also advertise wp_viewporter and fractional scale
@@ -209,6 +210,7 @@ pub struct Provider {
     state: State,
     peer: Arc<Peer>,
     dispatched: bool,
+    server_decorations: bool,
 }
 
 enum Mode {
@@ -285,6 +287,7 @@ impl Provider {
             client: client.id(),
             peer,
             dispatched: false,
+            server_decorations: false,
             state: State {
                 display_id: display_id.ok_or_else(|| io::Error::other("missing wl_display"))?,
                 sink: Box::new(sink),

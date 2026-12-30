@@ -167,19 +167,19 @@ struct Options {
     viewport_scale: Option<u32>,
 }
 
-const PANEL_CLIPBOARD_KIT: bool = cfg!(all(
+const APPLICATION_KIT: bool = cfg!(all(
     feature = "panel-keymap",
     not(feature = "app-slot"),
     not(feature = "game-session")
 ));
 
-fn panel_clipboard_capability() -> &'static str {
-    if !PANEL_CLIPBOARD_KIT {
+fn panel_capabilities() -> &'static str {
+    if !APPLICATION_KIT {
         ""
     } else if cfg!(target_os = "linux") {
-        r#","panel_clipboard":true"#
+        r#","panel_clipboard":true,"panel_decorations":true"#
     } else {
-        r#","panel_clipboard":false"#
+        r#","panel_clipboard":false,"panel_decorations":false"#
     }
 }
 
@@ -201,7 +201,7 @@ impl PanelFlags {
                     &args.next().ok_or_else(|| invalid("missing panel layout"))?,
                 )?);
             }
-            Some("--clipboard") if PANEL_CLIPBOARD_KIT && cfg!(any(target_os = "linux", test)) => {
+            Some("--clipboard") if APPLICATION_KIT && cfg!(any(target_os = "linux", test)) => {
                 if self.clipboard {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
@@ -806,7 +806,10 @@ fn main() -> ExitCode {
                 println!(
                     "Panel kit: cocoa-way-bridge offer [--layout us|gb|de|fr] /absolute/program [...]. Offer 1-8 local applications without arguments for one selection."
                 );
-                if PANEL_CLIPBOARD_KIT && cfg!(target_os = "linux") {
+                if APPLICATION_KIT && cfg!(target_os = "linux") {
+                    println!(
+                        "App and offer: supporting Wayland apps can use the native title bar (xdg-decoration v1)."
+                    );
                     println!(
                         "For this boot only, choose Start + Manual Clipboard on the Mac, then use:\n  \
                          cocoa-way-bridge app --clipboard [--layout us|gb|de|fr] [--paced] /absolute/program [args...]\n  \
@@ -834,7 +837,7 @@ fn main() -> ExitCode {
                     cfg!(target_os = "linux"),
                     cfg!(all(target_os = "linux", feature = "panel-keymap")),
                     layouts,
-                    panel_clipboard_capability()
+                    panel_capabilities()
                 );
                 return ExitCode::SUCCESS;
             }

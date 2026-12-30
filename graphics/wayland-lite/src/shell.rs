@@ -1,4 +1,5 @@
 //! Opt-in xdg-shell v1 subset for offscreen clients.
+mod decoration;
 mod popup;
 mod position;
 
@@ -43,6 +44,7 @@ pub(crate) struct Shell {
     owner: XdgWmBase,
     resource: XdgSurface,
     role: Option<Role>,
+    decoration: Option<decoration::Decoration>,
     child: Option<ObjectId>,
     window: Option<Rect>,
     pending_window: Option<Rect>,
@@ -114,6 +116,9 @@ impl Shell {
                         .extend_from_slice(&(xdg_toplevel::State::Activated as u32).to_ne_bytes());
                 }
                 top.configure(size.w as i32, size.h as i32, states);
+                if let Some(frame) = &mut self.decoration {
+                    frame.configure(*serial);
+                }
             }
             Role::Popup(popup) => popup.configure(),
         }
@@ -121,6 +126,13 @@ impl Shell {
     }
 
     pub fn can_attach(&self) -> bool {
+        if self
+            .decoration
+            .as_ref()
+            .is_some_and(|frame| !frame.can_attach())
+        {
+            return false;
+        }
         if self.role.is_none() || !self.configured || self.dismissed() {
             self.resource.post_error(
                 Error::UnconfiguredBuffer,
@@ -146,6 +158,9 @@ impl Shell {
             // Unlike a toplevel, a v1 popup has only one initial configuration.
             if let Some(Role::Popup(p)) = &mut self.role {
                 p.dismiss();
+            }
+            if let Some(frame) = &mut self.decoration {
+                frame.unmap();
             }
             self.pending.clear();
             self.deferred_size = None;
@@ -223,6 +238,7 @@ impl Dispatch<XdgWmBase, ()> for State {
                     owner: wm.clone(),
                     resource: init.init(id, surface.id()),
                     role: None,
+                    decoration: None,
                     child: None,
                     window: None,
                     pending_window: None,
@@ -303,6 +319,9 @@ impl Dispatch<XdgSurface, ObjectId> for State {
                     return resource
                         .post_error(Error::InvalidSerial, "unknown or consumed configure serial");
                 };
+                if let Some(frame) = &mut shell.decoration {
+                    frame.ack(&shell.pending[..=i]);
+                }
                 shell.pending.drain(..=i);
                 shell.configured = true;
                 shell.flush_updates(&mut state.serial);
@@ -349,6 +368,9 @@ impl Dispatch<XdgToplevel, ObjectId> for State {
         };
         match request {
             Request::Destroy => {
+                if let Some(frame) = &shell.decoration {
+                    return frame.orphaned();
+                }
                 shell.role = None;
                 state.dismiss_children(surface);
                 state.unmap_xdg(surface);

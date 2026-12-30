@@ -486,6 +486,7 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     assert_eq!(lab["viewer_kit"]["manual_start_default"], false);
     assert_eq!(lab["viewer_kit"]["panel_build"], "python3 -B scripts/build-surface-kit.py --panel");
     assert_eq!(lab["viewer_kit"]["panel_guest"], "./cocoa-way-bridge app /absolute/program");
+    assert_eq!(lab["viewer_kit"]["panel_decorations"]["mode"], "server_side");
     let choices = &lab["viewer_kit"]["panel_choices"];
     assert_eq!(choices["mcp_launch"], false);
     assert!(choices["require"].as_str().unwrap().contains("limits.viewer_choices"));

@@ -1,5 +1,7 @@
 #[path = "popup/client.rs"]
 mod client;
+#[path = "popup/decoration.rs"]
+mod decoration;
 
 use client::{Pair, Wire};
 use cocoa_way_core::{

@@ -1617,6 +1617,7 @@ mod tests {
             assert_eq!(viewer["mcp_can_approve"], false);
             assert_eq!(viewer["panel_guest"], "./cocoa-way-bridge app /absolute/program");
             assert_eq!(viewer["panel_choices"]["mcp_launch"], false);
+            assert_eq!(viewer["panel_decorations"]["crop_client_frame"], false);
             assert_eq!(viewer["panel_clipboard"]["mcp_transfer"], false);
             assert!(viewer["panel_clipboard"]["require"].as_str().unwrap().contains("limits.viewer_clipboard"));
             assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");

@@ -370,15 +370,18 @@ fn panel_clipboard_is_explicit_and_panel_only() {
     ] {
         assert!(args(bad).is_err(), "{bad}");
     }
-    if !PANEL_CLIPBOARD_KIT {
-        assert!(panel_clipboard_capability().is_empty());
+    if !APPLICATION_KIT {
+        assert!(panel_capabilities().is_empty());
         assert!(args("app --clipboard /app").is_err());
         assert!(args("offer --clipboard /bin/ls").is_err());
         return;
     }
     assert_eq!(
-        panel_clipboard_capability(),
-        format!(r#","panel_clipboard":{}"#, cfg!(target_os = "linux"))
+        panel_capabilities(),
+        format!(
+            r#","panel_clipboard":{0},"panel_decorations":{0}"#,
+            cfg!(target_os = "linux")
+        )
     );
     let opts = args("app --layout de --clipboard --paced /app").unwrap();
     assert_eq!(opts.device, Device::PanelClipboard);
