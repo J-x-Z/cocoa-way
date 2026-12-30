@@ -79,14 +79,16 @@ pub fn plan(
     if selection.is_none() {
         result["reason"] = json!(match provider {
             "native" =>
-                "Cocoa Native needs the matching VM host and private VirtIO lanes. No user application route in the installed app.",
+                "Cocoa Native needs the matching VM host and private VirtIO lanes. This plan cannot launch an app.",
             "external" => "No external transport plugin is wired to the launcher.",
             "waypipe-stdio" => "Only Apple Container supports the stdio relay.",
             _ if target == "vm" =>
                 "The VM console cannot forward individual windows or provide a Waypipe endpoint.",
             _ => "This target does not support the requested provider.",
         });
-        result["next"] = json!(if target == "vm" {
+        result["next"] = json!(if target == "vm" && provider == "native" {
+            "For a matching Linux App Windows kit, see comparison.viewer_kit.panel_keyboard before requesting an app in Linux. Approval is still required on the Mac."
+        } else if target == "vm" {
             "Use vm desktop for the Linux console. For forwarding, configure a guest endpoint and plan remote-ssh or local-socket."
         } else {
             "Request automatic for this target to see its supported route and prerequisites."
@@ -264,7 +266,17 @@ fn viewer_kit() -> Value {
         "panel_pacing":"Optional in the matched OUT1 kit. Throttle Wayland frame callbacks to the main display rate negotiated at launch. Does not delay input or SHM release, force vsync on the client, or import GPU buffers. Leave off for browsers and terminals.",
         "panel_check":"./cocoa-way-bridge check /absolute/program",
         "panel_check_scope":"Local executable, embedded keymap and four VirtIO port permissions. Does not open ports, start the app or test the host. If a lane is denied, ask the Linux administrator for read/write access to only the named devices, not the entire /dev tree. Do not run the bridge as root.",
-        "panel_setup":"Build with xkbcli and xkeyboard-config on the Mac. Copy cocoa-way-bridge from the COCOA_WAY disk (or the matching kit) to a user directory in Linux. Use chmod +x if needed. Run as a regular user with access to the control, input, graphics and cursor ports and the absolute path of an installed Wayland app. US keyboard, cursor images, clipped menus and SHM subsurfaces. No host clipboard.",
+        "panel_setup":"Copy cocoa-way-bridge from the COCOA_WAY disk (or the matching kit) to a user directory in Linux. Use chmod +x if needed. Run as a regular user with access to the control, input, graphics and cursor ports and the absolute path of an installed Wayland app. US by default, cursor images, clipped menus and SHM subsurfaces. No host clipboard.",
+        "panel_keyboard":{
+            "default":"us",
+            "capabilities":"./cocoa-way-bridge --capabilities",
+            "require":"Run in Linux on the exact bridge you will use. Require panel_app and panel_check true. If panel_layouts is present it must include us. Do not infer layouts from help text or the host keyboard.",
+            "select":"Replace LAYOUT with one advertised lowercase code (us, gb, de or fr). Run check first; only on success request the same layout with app. Right Alt is AltGr for non-US layouts. No host IME forwarding.",
+            "check":"./cocoa-way-bridge check --layout LAYOUT /absolute/program",
+            "app":"./cocoa-way-bridge app --layout LAYOUT /absolute/program",
+            "fallback":"For US, omit --layout and use panel_check then panel_guest. This is the only preset for legacy panels without panel_layouts or kits listing only us. US needs no extra build tools.",
+            "missing":"If the requested layout is absent, stop. Do not silently substitute US. Use a matching kit built with xkbcli and xkeyboard-config on the Mac and check again."
+        },
         "panel_media":{"probe":"bridge_media","volume":"COCOA_WAY","read_only":true,"host_share":false,"automatic_install":false,"worker":"Optional --bridge-media immediately before --manual-start. Only a matched Linux viewer kit can attach the single-file tools disk."},
         "panel_custom_keyboard":"./cocoa-way-bridge run-virtio --manual-start --cursor-images --popups --subsurfaces --rect-diff --keymap /absolute/expanded.xkb -- /absolute/program",
         "panel_permissions":"Only approve a request you initiated. The app controls its windows and receives focused input. No guest paths, viewer tickets, acceptance or launch commands via MCP.",
@@ -354,7 +366,7 @@ fn vm_comparison() -> Value {
         "firefox":{
             "native":format!("{boot} --firefox --viewer --viewer-pointer"),
             "panel":format!("{boot} --firefox --viewer --viewer-pointer --viewer-manual --viewer-on-demand"),
-            "panel_scope":"Test-only VM declines the first launch and accepts the next. The app preset uses the embedded US keyboard and a one-time main display mode (backing pixels, integer scale, nominal refresh). Moving between monitors does not renegotiate the guest output.",
+            "panel_scope":"Test-only VM declines the first launch and accepts the next. This test uses the default embedded US keyboard and a one-time main display mode (backing pixels, integer scale, nominal refresh). Moving between monitors does not renegotiate the guest output.",
             "drawables":format!("{boot} --firefox --viewer --viewer-pointer --abba"),
             "scheduler":format!("{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2"),
             "resources":format!("{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2 --viewer-resources"),

@@ -4,4 +4,4 @@ package main
 
 import "errors"
 
-func runVirtioSerial() error { return errors.ErrUnsupported }
+func runVirtioSerial(string) error { return errors.ErrUnsupported }

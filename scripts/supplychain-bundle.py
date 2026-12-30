@@ -4,9 +4,13 @@
 Requires already-built --locked release binaries and native macOS tools. Never
 downloads or starts a container/VM/image. Refuses an existing output directory.
 Use --check to verify an existing bundle without changing it.
+For a trusted local Linux viewer kit, pass --surface-kit DIR and the independently
+approved --surface-kit-sha256 of its kit.json to both creation and verification.
 """
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -14,11 +18,17 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 VM_HELPER = "cocoa-way-vm"
-EXECUTABLES = ("cocoa-way", "cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp", VM_HELPER)
+VIEWER = "cocoa-way-viewer"
+MEDIA = "cocoa-way-tools.iso"
+BRIDGE = "cocoa-way-bridge"
+SURFACE_FILES = (VM_HELPER, VIEWER, MEDIA)
+TOOLS = ("cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp")
+EXECUTABLES = ("cocoa-way", *TOOLS, VM_HELPER)
 
 
 def require(condition, message):
@@ -28,6 +38,73 @@ def require(condition, message):
 
 def run(*command):
     return subprocess.check_output(command, text=True, cwd=ROOT)
+
+
+def kit_file(path, limit):
+    require(path.resolve(strict=True) == path and path.is_file(), f"Not a regular kit file: {path.name}")
+    meta = path.stat()
+    require(meta.st_nlink == 1 and 0 < meta.st_size <= limit, f"Invalid kit file: {path.name}")
+    return path
+
+
+def verify_surface_files(directory, pins, *, source=False):
+    names = (*SURFACE_FILES, BRIDGE) if source else SURFACE_FILES
+    for name in names:
+        path = kit_file(directory / name, 32 << 20)
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == pins.get(name),
+                    f"Surface kit SHA-256 mismatch: {name}")
+        if name == MEDIA:
+            require(not path.stat().st_mode & 0o333, "Tools ISO must be read-only and non-executable")
+        else:
+            require(os.access(path, os.X_OK), f"Non-executable kit file: {name}")
+
+
+def load_surface_kit(directory, digest):
+    require(digest and re.fullmatch("[0-9a-f]{64}", digest), "Expected --surface-kit-sha256 for kit.json")
+    data = kit_file(directory / "kit.json", 64 << 10).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == digest, "Surface kit manifest SHA-256 mismatch")
+    kit = json.loads(data)
+    require(isinstance(kit, dict) and type(kit.get("version")) is int and kit["version"] == 1
+            and kit.get("protocol") == "CWT1"
+            and kit.get("host") == "macos-arm64" and kit.get("guest") == "linux-aarch64"
+            and kit.get("worker_option") == "--surface-viewer" and kit.get("guest_mode") == "run-virtio"
+            and kit.get("gtk_fixture") is False and "app_slot" not in kit and "app_presentation" not in kit,
+            "Expected an interactive ARM64 Linux CWT1 kit, not a QA or app-slot kit")
+    require(isinstance(kit.get("app"), dict) and kit["app"].get("requires_approval") is True
+            and kit["app"].get("clipboard") is False
+            and kit.get("manual_start") == dict(option="--manual-start", offer="viewer_offer",
+                                                start="viewer-start", skip="viewer-skip")
+            and kit.get("bridge_media") == dict(option="--bridge-media", label="COCOA_WAY",
+                                                read_only=True, contents=[BRIDGE]),
+            "Missing one-shot approval or read-only bridge media contract")
+    pins = kit.get("sha256")
+    require(isinstance(pins, dict), "Missing kit digests")
+    verify_surface_files(directory, pins, source=True)
+    # The raw Linux ELF is a reference only. Ship just the worker-pinned ISO.
+    image = directory / MEDIA
+    with image.open("rb") as stream:
+        stream.seek(16 * 2048)
+        header = stream.read(72)
+    require(header[:7] == b"\x01CD001\x01" and header[40:].rstrip(b" ") == b"COCOA_WAY",
+            "Expected a COCOA_WAY ISO 9660 primary volume")
+    names = subprocess.check_output(["/usr/bin/bsdtar", "-tf", image]).splitlines()
+    require([name for name in names if name not in (b".", b"./")] == [BRIDGE.encode()]
+            and hashlib.sha256(subprocess.check_output(["/usr/bin/bsdtar", "-xOf", image, BRIDGE])).hexdigest()
+            == pins[BRIDGE], "Tools ISO does not contain exactly the matching Linux bridge")
+    return {name: pins[name] for name in SURFACE_FILES}
+
+
+def check_surface_probe(worker):
+    raw = subprocess.check_output([str(worker), "--probe"], cwd="/", stdin=subprocess.DEVNULL,
+                                  env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, timeout=15)
+    caps = json.loads(raw)
+    require(isinstance(caps, dict) and caps.get("state") == "ready" and caps.get("arch") == "arm64"
+            and caps.get("surface_viewer") is True and caps.get("bridge_media") is True,
+            "Packaged VM worker did not recognize the viewer and tools ISO")
+    for field in ("cpus", "memory_mib"):
+        low, high = caps.get("min_" + field), caps.get("max_" + field)
+        require(type(low) is int and type(high) is int and 0 < low <= high, "Invalid VM capacity limits")
 
 
 def inside(path, app):
@@ -80,7 +157,7 @@ def resolve_dependency(name, binary, executable, search_paths, app):
     return inside(expand_path(name, binary, executable), app)
 
 
-def check_bundle(app, version, arch):
+def check_bundle(app, version, arch, surface=None):
     app = app.resolve()
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
@@ -92,8 +169,16 @@ def check_bundle(app, version, arch):
     for name in ("LICENSE", "NOTICE"):
         inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
-    binaries = [app / "Contents/MacOS" / name for name in EXECUTABLES]
-    vm_helper = app / "Contents/MacOS" / VM_HELPER
+    macos = app / "Contents/MacOS"
+    binaries = [macos / name for name in EXECUTABLES]
+    vm_helper = macos / VM_HELPER
+    if surface is not None:
+        require(arch == "arm64" and declared_minimum >= version_tuple("14.0"), "Invalid surface kit target")
+        verify_surface_files(macos, surface)
+        binaries.append(macos / VIEWER)
+    else:
+        require(not any((macos / name).exists() or (macos / name).is_symlink() for name in (VIEWER, MEDIA)),
+                "Unexpected surface kit files; specify the approved kit for --check")
     framework_dir = app / "Contents/Frameworks"
     require(framework_dir.is_dir() and not framework_dir.is_symlink(), "Missing/invalid Frameworks directory")
     for path in framework_dir.rglob("*"):
@@ -106,9 +191,8 @@ def check_bundle(app, version, arch):
         commands = run("otool", "-l", str(binary))
         minimums = minimum_versions(commands)
         require(minimums, f"No macOS deployment target in {binary}")
-        # Only the optional VM process requires macOS 13. The parent checks
-        # availability before launching it, including in Homebrew installs.
-        allowed = version_tuple("13.0") if binary == vm_helper else declared_minimum
+        # Only the stock worker has an independent macOS 13 launch guard.
+        allowed = version_tuple("13.0") if binary == vm_helper and surface is None else declared_minimum
         require(all(version_tuple(value) <= allowed for value in minimums),
                 f"Bundle understates minimum macOS for {binary}")
         for entry in rpaths(commands):
@@ -135,7 +219,7 @@ def check_bundle(app, version, arch):
             search_paths = [expand_path(name, binary, executable)
                             for name in rpaths(run("otool", "-l", str(binary)))] + executable_rpaths
             for line in run("otool", "-L", str(binary)).splitlines()[1:]:
-                name = line.strip().split(" (compatibility version", 1)[0]
+                name = line.strip().rsplit(" (compatibility version ", 1)[0]
                 require(name, f"Malformed dependency in {binary}")
                 resolved = resolve_dependency(name, binary, executable, search_paths, app)
                 if resolved:
@@ -146,23 +230,33 @@ def check_bundle(app, version, arch):
         inside(resources / "xkb" / relative, app)
     run("bash", "scripts/bundle-example-resources.sh", "--check", str(resources / "container-images"))
     run("codesign", "--verify", "--deep", "--strict", str(app))
-    subprocess.run([str(binaries[1]), "--help"], check=True, stdout=subprocess.DEVNULL, timeout=15)
-    subprocess.run([str(binaries[2])], check=True, input=b"", stdout=subprocess.DEVNULL, timeout=15)
-    subprocess.run([str(binaries[3])], check=True, input=b"", stdout=subprocess.DEVNULL, timeout=15)
+    if surface is not None:
+        check_surface_probe(vm_helper)
+    # Check installed siblings without relying on the checkout or a PATH copy.
+    for name in TOOLS:
+        args = ["--help"] if name == "cocoa-wayctl" else []
+        subprocess.run([str(macos / name), *args], cwd="/", check=True, input=b"",
+                       stdout=subprocess.DEVNULL, timeout=15)
     print(f"Verified {len(binaries)} executables, {len(libraries)} transitive dylibs, resources and ad-hoc signatures")
 
 
-def create_bundle(app, version):
+def create_bundle(app, version, kit=None, surface=None):
     require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
     binaries = app / "Contents/MacOS"
     resources = app / "Contents/Resources"
     binaries.mkdir(parents=True)
     resources.mkdir()
     for name in EXECUTABLES:
-        if name == VM_HELPER:
-            run("bash", "scripts/build-vm-helper.sh", str(binaries / name))
-        else:
+        if name != VM_HELPER:
             shutil.copy2(ROOT / "target/release" / name, binaries / name)
+    if kit is None:
+        run("bash", "scripts/build-vm-helper.sh", str(binaries / VM_HELPER))
+    else:
+        for member in SURFACE_FILES:
+            dest = binaries / member
+            shutil.copyfile(kit / member, dest)
+            dest.chmod(0o444 if member == MEDIA else 0o755)
+        verify_surface_files(binaries, surface)
     shutil.copy2(ROOT / "assets/AppIcon.icns", resources / "AppIcon.icns")
     credits = resources / "AetherGlass"
     credits.mkdir()
@@ -173,29 +267,50 @@ def create_bundle(app, version):
         "CFBundleName": "Cocoa-Way", "CFBundleDisplayName": "Cocoa-Way",
         "CFBundleVersion": version, "CFBundleShortVersionString": version,
         "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon.icns",
-        "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "14.0" if kit else "11.0", "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
     }
     with (app / "Contents/Info.plist").open("wb") as stream:
         plistlib.dump(info, stream)
     run("bash", "scripts/bundle-example-resources.sh", str(resources / "container-images"))
-    run("bash", "scripts/bundle-macos-app.sh", str(app))
+    run("bash", "scripts/bundle-macos-app.sh", str(app), *(["--preserve-surface-kit"] if kit else []))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("app", type=Path)
     parser.add_argument("--version")
     parser.add_argument("--arch", default=platform.machine())
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--surface-kit", type=Path, help="explicit trusted local build-surface-kit.py directory")
+    parser.add_argument("--surface-kit-sha256", help="approved SHA-256 of the staged kit.json")
     args = parser.parse_args()
     require(platform.system() == "Darwin", "Native macOS bundle tools are required")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     require(args.version in (None, version), "Release tag/package version mismatch")
     app = args.app.absolute()
+    require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
+            "Specify both --surface-kit and --surface-kit-sha256, or neither")
+    kit = surface = None
+    if args.surface_kit is not None:
+        require(args.arch == platform.machine() == "arm64" and version_tuple(platform.mac_ver()[0]) >= (14, 0, 0),
+                "Surface kits require Apple Silicon and macOS 14 or newer")
+        kit = args.surface_kit.absolute()
+        surface = load_surface_kit(kit, args.surface_kit_sha256)
+    if not args.check and kit is not None:
+        # Keep a rejected signature or failed worker probe out of the install path.
+        require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
+        app.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=app.parent, prefix=".surface-") as staging:
+            candidate = Path(staging) / app.name
+            create_bundle(candidate, version, kit, surface)
+            check_bundle(candidate, version, args.arch, surface)
+            require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
+            candidate.rename(app)
+        return
     if not args.check:
         create_bundle(app, version)
-    check_bundle(app, version, args.arch)
+    check_bundle(app, version, args.arch, surface)
 
 
 if __name__ == "__main__":

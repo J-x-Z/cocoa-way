@@ -16,14 +16,20 @@ const END: usize = 480;
 const LAPS: usize = 3;
 
 pub fn mode(name: &std::ffi::OsStr) -> Option<Check> {
-    let limit = match name.to_str()? {
-        "--check-game" => None,
-        "--check-game-one" => Some(1),
-        "--check-game-two" => Some(2),
+    let (limit, _slot) = match name.to_str()? {
+        "--check-game" => (None, false),
+        "--check-game-one" => (Some(1), false),
+        "--check-game-two" => (Some(2), false),
+        #[cfg(feature = "app-slot")]
+        "--check-game-slot-one" => (Some(1), true),
+        #[cfg(feature = "app-slot")]
+        "--check-game-slot-two" => (Some(2), true),
         _ => return None,
     };
     Some(Check {
         limit,
+        #[cfg(feature = "app-slot")]
+        snapshots: _slot.then(Default::default),
         ..Check::default()
     })
 }
@@ -100,6 +106,8 @@ pub fn receive(mut ports: crate::Ports) -> io::Result<()> {
 #[derive(Default)]
 pub struct Check {
     limit: Option<usize>,
+    #[cfg(feature = "app-slot")]
+    pub snapshots: Option<std::sync::Arc<crate::app_slot::Snapshots>>,
     root: Option<Key>,
     frames: BTreeMap<u64, (f64, u32, bool)>,
     presses: Vec<(f64, u16, bool)>,
@@ -225,6 +233,14 @@ impl Check {
             }
         }
         print!("{timeline}");
+        #[cfg(feature = "app-slot")]
+        if let Some(stats) = &self.snapshots {
+            let (frames, bytes) = stats.totals();
+            println!("CW_SLOT_SNAPSHOTS {frames} {bytes}");
+            if frames == 0 {
+                return Err(Error::other("no game slot snapshots"));
+            }
+        }
         println!(
             "CW_GAME_END {} {} {shown} {} {sent} {acks}",
             self.frames.len(),
@@ -242,4 +258,19 @@ impl Check {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn game_slot_requires_opt_in_and_keeps_the_same_playthrough() {
+    for depth in ["one", "two"] {
+        let normal = mode(format!("--check-game-{depth}").as_ref()).unwrap();
+        let slot = mode(format!("--check-game-slot-{depth}").as_ref());
+        assert_eq!(slot.is_some(), cfg!(feature = "app-slot"));
+        if let Some(slot) = slot {
+            assert_eq!((slot.depth(), slot.laps()), (normal.depth(), normal.laps()));
+            #[cfg(feature = "app-slot")]
+            assert!(slot.snapshots.is_some() && normal.snapshots.is_none());
+        }
+    }
+    assert!(mode("--check-game-slot".as_ref()).is_none());
 }

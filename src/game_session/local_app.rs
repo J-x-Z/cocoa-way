@@ -1,0 +1,623 @@
+//! Explicit owner-selected Windows payloads in disposable Linux guests.
+//! Only the launcher receives a read-only descriptor. Never forward a path,
+//! an environment, application arguments or a path-bearing log over control IPC.
+use super::{BAD, Game, GameSession, PreviewLease, fte, windows_payload};
+use crate::game_preview::AppRoute as Route;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdout, Command, Stdio};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Stats {
+    pub(crate) dx12: bool,
+    pub(crate) continuous: bool,
+    pub(crate) gpu_frames: u64,
+    pub(crate) presented_frames: u64,
+    pub(crate) pointer_protocols_advertised: bool,
+    pub(crate) primitive_restart_warnings: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) playback: Option<Playback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rx_to_presented: Option<Presentation>,
+}
+
+// Viewer rx and Core Animation presentedTime share the host clock. This
+// interval excludes input, guest rendering and any work before frame receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Presentation {
+    pub(crate) samples: u64,
+    pub(crate) truncated: bool,
+    pub(crate) p50_ns: u64,
+    pub(crate) p95_ns: u64,
+    pub(crate) p99_ns: u64,
+}
+
+impl Presentation {
+    fn read(video: &serde_json::Value, unique: u64) -> Option<Self> {
+        let samples = video["rx_to_presented_samples"].as_u64()?;
+        let truncated = video["rx_to_presented_truncated"].as_bool()?;
+        let p50_ns = video["rx_to_presented_p50_ns"].as_u64()?;
+        let p95_ns = video["rx_to_presented_p95_ns"].as_u64()?;
+        let p99_ns = video["rx_to_presented_p99_ns"].as_u64()?;
+        (samples > 0 && samples == unique.min(65_536) && truncated == (unique > samples)
+            && p50_ns <= p95_ns && p95_ns <= p99_ns)
+            .then_some(Self { samples, truncated, p50_ns, p95_ns, p99_ns })
+    }
+}
+
+// Device buffer returns are not playback timestamps or proof of audibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Playback {
+    pub(crate) streams: u64,
+    pub(crate) packets: u64,
+    #[serde(alias = "accepted")]
+    pub(crate) queued_frames: u64,
+    #[serde(alias = "completed")]
+    pub(crate) callback_frames: u64,
+    #[serde(alias = "busy")]
+    pub(crate) busy_frames: u64,
+    #[serde(alias = "rejected")]
+    pub(crate) rejected_packets: u64,
+    #[serde(alias = "lost")]
+    pub(crate) guest_drops: u64,
+    pub(crate) unavailable: u8,
+    #[serde(alias = "io")]
+    pub(crate) transport_error: u8,
+}
+
+impl Playback {
+    fn read(value: &serde_json::Value) -> Option<Self> {
+        let p: Self = serde_json::from_value(value.clone()).ok()?;
+        let received = p.queued_frames.checked_add(p.busy_frames)?;
+        (p.unavailable <= 1 && p.transport_error <= 1 && p.streams <= p.packets
+            && (p.streams == 0) == (p.packets == 0)
+            && p.callback_frames <= p.queued_frames
+            && received <= p.packets.checked_mul(480)?
+            && (p.unavailable == 1 || received >= p.packets))
+            .then_some(p)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Stopped(pub(crate) i32);
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Local application stopped (status {}).", self.0)
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+pub(crate) const VOLUME_BUSY: &str =
+    "Disk use grew by at least 16 MiB during startup checks. Pause other writes to this volume and retry.";
+pub(crate) const PROBE_TIMED_OUT: &str =
+    "The Vulkan startup check timed out. Retry when the Mac is less busy.";
+pub(crate) const PROBE_STOPPED: &str =
+    "The startup check stopped at a resource limit or lost its host connection.";
+
+fn preflight_failure(end: &serde_json::Value) -> &'static str {
+    // The supervisor measures volume-wide growth, not just the guest's writes.
+    match end["provider_status"].as_u64() {
+        Some(124) => PROBE_TIMED_OUT,
+        Some(125) if end["whole_volume_growth_peak"].as_u64().is_some_and(|b| b >= 16 << 20) => {
+            VOLUME_BUSY
+        }
+        Some(125) => PROBE_STOPPED,
+        _ => "The local Vulkan provider did not pass preflight.",
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::other(BAD)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn storage_available(free: u64, remaining: u64) -> bool {
+    // Keep the controller's full growth budget above the external volume floor.
+    const RESERVE: u64 = (300 << 30) + (120 << 20);
+    free.saturating_sub(remaining) > RESERVE
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn storage(folder: &Path, remaining: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = File::open(folder)?;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs fills the output on success; file owns the descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fs = unsafe { fs.assume_init() };
+    let free = (fs.f_bavail as u64).saturating_mul(fs.f_bsize as u64);
+    if !folder.starts_with("/Volumes")
+        || fs.f_flags & libc::MNT_LOCAL as u32 == 0
+        || file.metadata()?.dev() == std::fs::metadata("/")?.dev()
+        || !fs
+            .f_fstypename
+            .starts_with(&b"apfs\0".map(|b| b as libc::c_char))
+    {
+        return Err(io::Error::other(
+            "The app preview needs its local external APFS volume.",
+        ));
+    }
+    if !storage_available(free, remaining) {
+        return Err(io::Error::other(
+            SPACE_REQUIRED,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn storage(_: &Path, _: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Requires an Apple silicon Mac.",
+    ))
+}
+
+// The panel commits its launch token only after packaging and both kit
+// checks. Dropping this value closes the anonymous input and the lease.
+pub(crate) struct PreparedLocal {
+    lease: PreviewLease,
+    runtime: super::library::Lease,
+    dx12: bool,
+    route: Route,
+    command: Command,
+    input: Stdio,
+    package: windows_payload::Package,
+}
+
+impl PreparedLocal {
+    pub(crate) fn start(self) -> io::Result<(GameSession, ChildStdout)> {
+        let (mut session, stream) = GameSession::spawn_leased(
+            self.lease,
+            Game::LocalApp(self.dx12),
+            false,
+            self.command,
+            self.input,
+            Some(self.package),
+        )?;
+        session.local = Some((self.route, self.runtime));
+        Ok((session, stream))
+    }
+}
+
+impl GameSession {
+    #[allow(dead_code)] // The foreground CLI has no panel cancellation token.
+    pub(crate) fn start_local_mode(
+        dx12: bool,
+        continuous: bool,
+        exe: &Path,
+        assets: &[PathBuf],
+        argv: &[String],
+        selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
+    ) -> io::Result<(Self, ChildStdout)> {
+        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true)?.start()
+    }
+
+    pub(crate) fn prepare_local_mode(
+        dx12: bool,
+        continuous: bool,
+        exe: &Path,
+        assets: &[PathBuf],
+        argv: &[String],
+        selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
+        active: impl Fn() -> bool,
+    ) -> io::Result<PreparedLocal> {
+        let route = if continuous { Route::Session } else { Route::Preview };
+        Self::prepare_package(dx12, route, &active, |root| {
+            windows_payload::pack(root, dx12, exe, assets, argv, selected, &active)
+        })
+    }
+
+    pub(crate) fn prepare_catalog(
+        key: &str,
+        install: &Path,
+        active: impl Fn() -> bool,
+    ) -> io::Result<PreparedLocal> {
+        let book = match key {
+            "heaven-4.0" => include_str!("../../native/guest/proton/catalog/heaven-4.0.json"),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown application catalog entry.")),
+        };
+        // The interactive Basic scene needs its resource root and project
+        // bootstrap. No scoring, automation or edition-specific options.
+        let argv = [
+            "-project_name", "Heaven",
+            "-data_path", "../",
+            "-engine_config", "../data/heaven_4.0.cfg",
+            "-system_script", "heaven/unigine.cpp",
+            "-sound_app", "openal",
+            "-extern_define", "RELEASE,QUALITY_HIGH,TESSELLATION_DISABLED",
+            "-video_app", "direct3d11",
+            "-video_mode", "-1",
+            "-video_width", "1920",
+            "-video_height", "1080",
+            "-video_fullscreen", "0",
+            "-video_multisample", "1",
+        ].map(String::from);
+        Self::prepare_package(false, Route::Wow64, &active, |root| {
+            windows_payload::pack_catalog(root, install, book, &argv, &active)
+        })
+    }
+
+    fn prepare_package(
+        dx12: bool,
+        route: Route,
+        active: &impl Fn() -> bool,
+        pack: impl FnOnce(&Path) -> Result<windows_payload::Package, String>,
+    ) -> io::Result<PreparedLocal> {
+        let bin = std::env::current_exe()?;
+        let dir = bin.parent().ok_or_else(invalid)?;
+        let lease = PreviewLease::acquire(dir)?;
+        let runtime = super::library::Lease::acquire(dir)?;
+        let discover = |api| route.runner(&runtime.root, api);
+        let runner = discover(dx12)
+            .ok_or_else(|| io::Error::other("Missing or invalid local Proton preview runtime."))?;
+        let kit = runner.parent().ok_or_else(invalid)?;
+        let root = kit.parent().ok_or_else(invalid)?;
+        storage(root, (513 << 20) + 72)?;
+        let package = pack(root)
+            .map_err(io::Error::other)?;
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        storage(root, 0)?;
+        if package.input.metadata()?.len() != package.bytes
+            || discover(dx12).as_ref() != Some(&runner)
+        {
+            return Err(io::Error::other(
+                "The local preview runtime or selection changed.",
+            ));
+        }
+        let mut command = Command::new(&runner);
+        command
+            .current_dir(kit)
+            .args(["run", "--interactive", &package.sha256]);
+        let input = Stdio::from(package.input.try_clone()?);
+        Ok(PreparedLocal {
+            lease,
+            runtime,
+            dx12,
+            route,
+            command,
+            input,
+            package,
+        })
+    }
+
+    // Available to the one-shot foreground CLI for signal forwarding only.
+    #[allow(dead_code)]
+    pub(crate) fn local_pid(&self) -> Option<libc::pid_t> {
+        matches!(self.game, Game::LocalApp(_)).then(|| self.child.id() as libc::pid_t)
+    }
+
+    // Only the owning panel may stop an active local child. Let the existing
+    // receipt reader drive wait() and keep the lease until cleanup completes.
+    pub(crate) fn cancel_local(&mut self) -> io::Result<()> {
+        if !matches!(self.game, Game::LocalApp(_)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, BAD));
+        }
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // No other thread reaps this child, so its pid cannot be reassigned.
+        if unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) } < 0 {
+            let error = io::Error::last_os_error();
+            if self.child.try_wait()?.is_none() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+const SPACE_REQUIRED: &str =
+    "The external drive must have 300 GiB free plus temporary app and session space.";
+
+pub(super) fn finish(
+    dx12: bool,
+    route: Route,
+    bin: &Path,
+    digest: &str,
+    status: Option<i32>,
+    bytes: &[u8],
+) -> io::Result<Stats> {
+    let code = match status {
+        Some(code @ (0 | 5 | 6 | 129 | 130 | 143)) => code,
+        Some(7) => return Err(io::Error::other(SPACE_REQUIRED)),
+        Some(3) => {
+            return Err(io::Error::other(
+                "The app or offline runtime failed validation before launch.",
+            ));
+        }
+        Some(4) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "The game preview is already running.",
+            ));
+        }
+        _ => {
+            return Err(io::Error::other(
+                "The app preview stopped without a receipt.",
+            ));
+        }
+    };
+    let continuous = route != Route::Preview;
+    let pin = route.pin(dx12);
+    let end = fte::panel_envelope(
+        bytes,
+        code,
+        pin.manifest.1,
+        false,
+        false,
+        "local-app",
+        if dx12 { "dx12" } else { "dx11" },
+    )?;
+    let start: serde_json::Value =
+        serde_json::from_slice(fte::rows(bytes)?[0]).map_err(|_| invalid())?;
+    if start.as_object().map(|o| o.len()) != Some(10)
+        || start["payload_sha256"] != digest
+        || end["payload_sha256"] != digest
+    {
+        return Err(invalid());
+    }
+    let run = end["run"].as_str().ok_or_else(invalid)?;
+    let runner = route.runner(bin, dx12)
+        .ok_or_else(invalid)?;
+    fte::persisted(
+        runner.parent().and_then(Path::parent).ok_or_else(invalid)?,
+        run,
+        bytes,
+    )?;
+    if !fte::bounded_runtime(&end)
+        || (end["host_status"].is_number() && end["clone_reclaimed"] != true)
+    {
+        return Err(io::Error::other(
+            "The guest or runtime did not confirm cleanup. Check the local preview status.",
+        ));
+    }
+    if matches!(code, 129 | 130 | 143) {
+        if end["owned_child_reaped"] != true
+            || end["forced_group_stop"] != false
+            || (end["host_status"].is_number() && end["guest_off"] != true)
+        {
+            return Err(io::Error::other(
+                "The guest or runtime did not confirm cleanup. Check the local preview status.",
+            ));
+        }
+        return Err(io::Error::new(io::ErrorKind::Interrupted, Stopped(code)));
+    }
+    if end["provider_valid"] != true {
+        return Err(io::Error::other(preflight_failure(&end)));
+    }
+    if continuous {
+        match end["host_status"].as_u64() {
+            Some(124) => return Err(io::Error::other("The local session timed out during startup or shutdown.")),
+            Some(125) => return Err(io::Error::other("The session exceeded a runtime limit or lost its host connection.")),
+            _ => {}
+        }
+        if end["window_owned"] != true {
+            return Err(io::Error::other(
+                "The guest did not confirm the session service policy. Check the runtime or try Preview.",
+            ));
+        }
+        if end["cw_app_seen"] != true {
+            return Err(io::Error::other(
+                "The app did not finish. Check the DirectX version and selected data files.",
+            ));
+        }
+    } else if end["cw_app_seen"] != true {
+        return Err(io::Error::other(
+            "The app did not complete on the selected Direct3D runtime. Check the API, files and time limit.",
+        ));
+    }
+    if code != 0 {
+        let why = if end["guest_off"] != true {
+            "The app ran, but guest shutdown was not confirmed."
+        } else if end["renderer_drained"] != true {
+            "The renderer did not confirm all GPU resources were released."
+        } else if end["native_modules_verified"] != true {
+            "The selected Direct3D modules were not confirmed in the application process."
+        } else if end["swapchain_verified"] != true {
+            "The application did not confirm a Vulkan swapchain on the selected device."
+        } else if end["cw_app_gpu"] != true {
+            "The Vulkan driver or GPU completion check failed."
+        } else {
+            "The viewer or application did not complete its shutdown checks."
+        };
+        return Err(io::Error::other(why));
+    }
+    summary(&end, dx12, continuous)
+}
+
+fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<Stats> {
+    let video = &end["presentation"];
+    let counter = |name: &str| video[name].as_u64().ok_or_else(invalid);
+    let gpu_frames = counter("mtl_submitted")?;
+    let presented_frames = counter("presented_nonzero")?;
+    let unique = counter("unique_presented")?;
+    let timed = presented_frames > 0 && unique > 0;
+    if continuous {
+        let folded = end["folded_submissions"].as_u64().ok_or_else(invalid)?;
+        let groups = end["submit_spans"].as_u64().ok_or_else(invalid)?;
+        if folded > end["renderer_submissions"].as_u64().ok_or_else(invalid)?
+            || groups > folded
+            || folded > groups.checked_mul(1024).ok_or_else(invalid)?
+            || counter("rx_to_presented_samples")? != unique.min(65536)
+            || video["rx_to_presented_truncated"] != (unique > 65536)
+        {
+            return Err(invalid());
+        }
+    }
+    if gpu_frames == 0
+        || unique > presented_frames
+        || presented_frames.checked_add(counter("presented_missing")?) != Some(gpu_frames)
+        || video["receipt_pending"] != 0
+        || video["receipt_overflow"] != 0
+        || end["cw_app_api"] != if dx12 { "d3d12" } else { "d3d11" }
+        || end["cw_app_presented"] != timed
+        || end["presentation_valid"] != timed
+        || end["forced_group_stop"] != false
+        || [
+            "owned_child_reaped",
+            "clone_reclaimed",
+            "guest_off",
+            "renderer_drained",
+            "viewer_released",
+            "release_valid",
+            "evidence_valid",
+            "cw_app_gpu",
+            "native_modules_verified",
+            "swapchain_verified",
+        ]
+        .iter()
+        .any(|k| end[*k] != true)
+        || [
+            "guest_status",
+            "bridge_status",
+            "host_status",
+            "viewer_exit",
+            "provider_status",
+        ]
+        .iter()
+        .any(|k| end[*k] != 0)
+    {
+        return Err(invalid());
+    }
+    Ok(Stats {
+        dx12,
+        continuous,
+        gpu_frames,
+        presented_frames,
+        playback: if continuous { Playback::read(&end["playback"]) } else { None },
+        rx_to_presented: Presentation::read(video, unique),
+        pointer_protocols_advertised: end["pointer_protocols_advertised"]
+            .as_bool()
+            .ok_or_else(invalid)?,
+        primitive_restart_warnings: end["primitive_restart_warnings"]
+            .as_u64()
+            .ok_or_else(invalid)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_app_storage_keeps_growth_and_pending_package_above_floor() {
+        let reserve = (300_u64 << 30) + (120 << 20);
+        for remaining in [0, (513 << 20) + 72] {
+            assert!(!storage_available(reserve + remaining, remaining));
+            assert!(storage_available(reserve + remaining + 1, remaining));
+        }
+        assert!(!storage_available(reserve + 1, u64::MAX));
+    }
+
+    #[test]
+    fn app_preflight_reports_the_volume_guard_only_for_a_matching_stop() {
+        let mut end = json!({"provider_status":125, "whole_volume_growth_peak":(16 << 20) - 1});
+        assert_eq!(preflight_failure(&end), PROBE_STOPPED);
+        end["whole_volume_growth_peak"] = json!(16 << 20);
+        assert_eq!(preflight_failure(&end), VOLUME_BUSY);
+        end["provider_status"] = json!(124);
+        assert_eq!(preflight_failure(&end), PROBE_TIMED_OUT);
+        end["provider_status"] = json!(1);
+        assert_eq!(preflight_failure(&end), "The local Vulkan provider did not pass preflight.");
+    }
+
+    #[test]
+    fn local_app_playback_reports_only_bounded_host_counters() {
+        let mut audio = json!({
+            "streams": 2, "packets": 200, "accepted": 89280, "completed": 89280,
+            "busy": 6720, "rejected": 0, "lost": 0, "unavailable": 0, "io": 0,
+        });
+        let p = Playback::read(&audio).unwrap();
+        assert_eq!(p.busy_frames, 6720);
+        assert_eq!(p.callback_frames, 89280);
+        audio["completed"] = json!(89281);
+        assert!(Playback::read(&audio).is_none());
+        audio["completed"] = json!(0);
+        audio["busy"] = json!(6721);
+        assert!(Playback::read(&audio).is_none());
+        audio["busy"] = json!(u64::MAX);
+        assert!(Playback::read(&audio).is_none());
+    }
+
+    #[test]
+    fn local_app_timing_distinguishes_samples_and_redraws() {
+        let mut video = json!({
+            "rx_to_presented_samples": 2, "rx_to_presented_truncated": false,
+            "rx_to_presented_p50_ns": 100, "rx_to_presented_p95_ns": 200,
+            "rx_to_presented_p99_ns": 210
+        });
+        assert!(Presentation::read(&video, 0).is_none());
+        assert!(Presentation::read(&video, 3).is_none());
+        let timing = Presentation::read(&video, 2).unwrap();
+        assert_eq!(timing.p95_ns, 200);
+        video["rx_to_presented_samples"] = json!(65_536);
+        assert!(Presentation::read(&video, 70_000).is_none());
+        video["rx_to_presented_truncated"] = json!(true);
+        assert!(Presentation::read(&video, 70_000).unwrap().truncated);
+        video["rx_to_presented_p95_ns"] = json!(211);
+        assert!(Presentation::read(&video, 70_000).is_none());
+        video["rx_to_presented_p95_ns"] = serde_json::Value::Null;
+        assert!(Presentation::read(&video, 70_000).is_none());
+    }
+
+    #[test]
+    fn untimed_frames_do_not_mean_the_app_failed_or_was_shown() {
+        let mut proof = json!({
+            "presentation": {"mtl_submitted":3, "presented_nonzero":0, "unique_presented":0,
+                             "presented_missing":3, "receipt_pending":0,"receipt_overflow":0},
+            "cw_app_api":"d3d11", "cw_app_presented":false, "presentation_valid":false,
+            "owned_child_reaped":true,"clone_reclaimed":true,"forced_group_stop":false,
+            "guest_off":true, "renderer_drained":true,"viewer_released":true,"release_valid":true,
+            "evidence_valid":true,"cw_app_gpu":true,"provider_status":0,"host_status":0,
+            "guest_status":0, "bridge_status":0,"viewer_exit":0,
+            "native_modules_verified":true,"swapchain_verified":true,
+            "pointer_protocols_advertised":false,"primitive_restart_warnings":1
+        });
+        let result = summary(&proof, false, false).unwrap();
+        assert_eq!(result.presented_frames, 0);
+        assert_eq!(result.primitive_restart_warnings, 1);
+        assert!(!result.pointer_protocols_advertised);
+        proof["swapchain_verified"] = json!(false);
+        assert!(summary(&proof, false, false).is_err());
+        proof["swapchain_verified"] = json!(true);
+        assert!(summary(&proof, true, false).is_err());
+        proof["presentation"]["presented_nonzero"] = json!(2);
+        proof["presentation"]["unique_presented"] = json!(1);
+        proof["presentation_valid"] = json!(true);
+        proof["cw_app_presented"] = json!(true);
+        assert!(summary(&proof, false, false).is_err());
+        proof["presentation"]["presented_missing"] = json!(1);
+        assert_eq!(summary(&proof, false, false).unwrap().presented_frames, 2);
+        assert!(summary(&proof, false, true).is_err());
+        proof["renderer_submissions"] = json!(1030);
+        proof["folded_submissions"] = json!(1024);
+        proof["submit_spans"] = json!(1);
+        proof["presentation"]["rx_to_presented_samples"] = json!(1);
+        proof["presentation"]["rx_to_presented_truncated"] = json!(false);
+        assert!(summary(&proof, false, true).unwrap().continuous);
+        proof["folded_submissions"] = json!(1025);
+        assert!(summary(&proof, false, true).is_err());
+        proof["folded_submissions"] = json!(1024);
+        for key in ["mtl_submitted", "presented_nonzero", "unique_presented"] {
+            proof["presentation"][key] = json!(65_537);
+        }
+        proof["presentation"]["presented_missing"] = json!(0);
+        proof["presentation"]["rx_to_presented_samples"] = json!(65_536);
+        assert!(summary(&proof, false, true).is_err());
+        proof["presentation"]["rx_to_presented_truncated"] = json!(true);
+        assert!(summary(&proof, false, true).is_ok());
+        proof["clone_reclaimed"] = json!(false);
+        assert!(summary(&proof, false, false).is_err());
+    }
+}

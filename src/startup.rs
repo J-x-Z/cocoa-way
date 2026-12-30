@@ -462,11 +462,12 @@ mod tests {
         let path = runtime.join("display.log");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("final-worker-record")
-            {
-                break;
+            // Rotation renames the previous log before creating its successor.
+            match std::fs::read_to_string(&path) {
+                Ok(text) if text.contains("final-worker-record") => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("reading diagnostic log: {e}"),
             }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));

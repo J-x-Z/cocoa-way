@@ -372,12 +372,7 @@ mod tests {
         let mut page = [b, g, r, 255].repeat((size.w * size.h) as usize);
         assert!(!matches(&page, size, STEPS[1].1));
         for row in page.chunks_exact_mut(4 * size.w as usize) {
-            for pixel in row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .skip(size.w as usize / 2)
-            {
+            for pixel in row.as_chunks_mut::<4>().0.iter_mut().skip(size.w as usize / 2) {
                 pixel.copy_from_slice(&[RIGHT[2], RIGHT[1], RIGHT[0], 255]);
             }
         }

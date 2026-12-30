@@ -142,13 +142,25 @@ pub enum Turn {
 }
 
 #[derive(Debug, Default)]
-struct Peer(OnceLock<Turn>);
+struct Peer(OnceLock<Turn>, OnceLock<String>);
 
 impl ClientData for Peer {
     fn disconnected(&self, _: ClientId, reason: DisconnectReason) {
         let _ = self.0.set(match reason {
             DisconnectReason::ConnectionClosed => Turn::Disconnected,
-            DisconnectReason::ProtocolError(_) => Turn::ProtocolError,
+            DisconnectReason::ProtocolError(err) => {
+                let message: String = err
+                    .message
+                    .chars()
+                    .take(160)
+                    .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                    .collect();
+                let _ = self.1.set(format!(
+                    "{}@{} code={}: {}",
+                    err.object_interface, err.object_id, err.code, message
+                ));
+                Turn::ProtocolError
+            }
         });
     }
 }
@@ -346,6 +358,11 @@ impl Provider {
         surface.pulse(self.state.started);
         self.flush_peer()?;
         Ok(true)
+    }
+
+    /// Bounded server diagnostic for the terminal [Turn::ProtocolError] turn.
+    pub fn protocol_error(&self) -> Option<&str> {
+        self.peer.1.get().map(String::as_str)
     }
 
     /// Retry only the pending bytes after WouldBlock. A global backend flush

@@ -26,6 +26,7 @@ final class GuestDiagnostics {
     private var probed = false
     private var stopped = false
     private var baseline: Client.Status?
+    private var query = GuestGraphics.Query.graphics
     private var report: GuestGraphics?
 
     convenience init(port: FileHandle) throws {
@@ -68,9 +69,7 @@ final class GuestDiagnostics {
             // Do not send a hello into a disconnected virtserialport. There
             // may be no signed driver, or the agent may not have started yet.
             if windowsVirtio {
-                guard try await exchange(nil) == Data("CW_WINDOWS_V1".utf8) else {
-                    throw WindowsPortError.unavailable
-                }
+                query = try GuestGraphics.Query(windowsMarker: await exchange(nil))
             }
             try Client.checkHello(await exchange(Client.helloRequest), requireCatalog: false, statusOnly: windowsVirtio)
             let status = try Client.decodeStatus(await exchange(Client.statusRequest))
@@ -98,8 +97,7 @@ final class GuestDiagnostics {
         if let report { return report }
         guard !probed else { throw Client.Failure.invalidState }
         probed = true
-        let request = Data((#"{"v":1,"id":4,"method":"status","diagnostics":"graphics"}"# + "\n").utf8)
-        let result = try GuestGraphics.decode(await exchange(request), matching: baseline)
+        let result = try GuestGraphics.decode(await exchange(query.request), matching: baseline, query: query)
         report = result
         return result
     }

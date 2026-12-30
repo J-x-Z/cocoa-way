@@ -1,6 +1,8 @@
 //! Optional run-virtio observation. No additional drawable callbacks, GPU work
 //! or event-loop wakeups. Keep only the small Metal receipts, never textures.
 mod marker;
+#[cfg(feature = "panel-lab")]
+mod native;
 
 use cocoa_way_surface_metal::Presentation;
 use std::{
@@ -81,8 +83,21 @@ pub struct Report {
 }
 
 impl Report {
+    #[cfg(feature = "panel-lab")]
+    pub fn track_native(&mut self) {
+        self.stats.native = Some(Box::default());
+    }
+
     // Inspect once, before retain/coalescing or any Metal upload retries.
     pub fn observe(&mut self, update: &crate::Update) -> Option<u16> {
+        #[cfg(feature = "panel-lab")]
+        if let Some(track) = &mut self.stats.native {
+            let image = update.rx.image(update.commit.surface)?;
+            if image.serial != update.commit.serial {
+                return None;
+            }
+            return track.receive(image.desc, image.bytes(), image.serial, update.received?);
+        }
         let marker = self.stats.marker.as_mut()?;
         let image = update.rx.image(update.commit.surface)?;
         if image.serial != update.commit.serial {
@@ -129,6 +144,10 @@ impl Report {
     }
 
     fn write_lines(mut self, mut out: impl Write) -> io::Result<()> {
+        #[cfg(feature = "panel-lab")]
+        if let Some(track) = self.stats.native.take() {
+            track.write(&mut out)?;
+        }
         if let Some(marker) = self.stats.marker.take() {
             writeln!(out, "{}", marker.json())?;
         }
@@ -142,6 +161,8 @@ impl Report {
 #[derive(Default)]
 struct Stats {
     marker: Option<Box<marker::Track>>,
+    #[cfg(feature = "panel-lab")]
+    native: Option<Box<native::Track>>,
     submitted: u64,
     nonzero: u64,
     unique: u64,
@@ -162,6 +183,10 @@ impl Stats {
         }
         if !frame.rx.is_finite() || frame.rx <= 0. || time < frame.rx {
             return;
+        }
+        #[cfg(feature = "panel-lab")]
+        if let (Some(track), Some(n)) = (&mut self.native, frame.marker) {
+            track.presented(n, frame.serial, frame.rx, time);
         }
         if let (Some(marker), Some(n)) = (&mut self.marker, frame.marker) {
             marker.presented(n, frame.rx, time);

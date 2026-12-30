@@ -1,4 +1,5 @@
 use crate::{Error, MAX_DAMAGE, MAX_EDGE, MAX_REGION, Result};
+use alloc::vec::Vec;
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
 pub struct Key {

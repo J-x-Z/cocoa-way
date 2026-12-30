@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 import subprocess
@@ -17,6 +18,56 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
 SWIFT = ROOT / "native/machines"
+
+
+def panel_app(guest, release):
+    """Mirror Layout::bytes().is_empty() without executing a Linux ELF on macOS."""
+    binary = guest.read_bytes()
+    if not binary.startswith(b"\x7fELF\x02\x01") or binary[18:20] != b"\xb7\x00":
+        raise ValueError("Expected an ARM64 Linux guest bridge.")
+    if not all(field in binary for field in (b"--capabilities", b'"panel_app":', b'"panel_check":')):
+        raise ValueError("Expected a panel bridge with app and check capabilities.")
+    # Only the OUT_DIR referenced by *this* executable's Cargo dep-info counts.
+    # Other builds may have different feature flags or optional XKB data.
+    dep = release / "cocoa-way-bridge.d"
+    if dep.resolve(strict=True) != dep or not dep.is_file() or dep.stat().st_size > 1 << 20:
+        raise ValueError("Unexpected bridge dependency file.")
+    deps = dep.read_text().replace(r"\ ", " ")
+    build = release / "build"
+    pattern = re.escape(str(build)) + r"/(cocoa-wayland-lite-[0-9a-f]+)/out/panel-(us|gb|de|fr)\.xkb(?=\s|$)"
+    entries = re.findall(pattern, deps)
+    dirs = {directory for directory, _ in entries}
+    if len(dirs) != 1:
+        raise ValueError("Expected a single set of panel bridge keymap dependencies.")
+    out = build / dirs.pop() / "out"
+    selectable = b'"panel_layouts":' in binary and b"--layout" in binary
+    codes = ("us", "gb", "de", "fr") if selectable else ("us",)
+    if {code for _, code in entries} != set(codes):
+        raise ValueError("Panel keyboard dependencies do not match the staged guest bridge.")
+    layouts = []
+    for code in codes:
+        path = out / f"panel-{code}.xkb"
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > 1 << 20:
+            raise ValueError(f"Unexpected panel keymap dependency: {code}")
+        data = path.read_bytes()
+        symbols = f'xkb_symbols "pc_{code}'.encode()
+        if not data and code != "us":
+            if symbols in binary:
+                raise ValueError(f"Stale empty keymap for embedded layout: {code}")
+            continue
+        if (not data.startswith(b"xkb_keymap {") or not data.endswith(b"\0")
+                or (code != "us" and symbols not in data)
+                or data.count(b"\0") != 1 or data not in binary):
+            raise ValueError(f"Missing or mismatched embedded panel keymap: {code}")
+        layouts.append(code)
+    app = dict(command="cocoa-way-bridge app /absolute/program", keyboard="us",
+               requires_approval=True, clipboard=False, pacing_option="--paced",
+               capabilities="cocoa-way-bridge --capabilities", check="cocoa-way-bridge check /absolute/program")
+    if selectable:
+        app.update(panel_layouts=layouts, panel_layouts_source="embedded-keymaps")
+        if len(layouts) > 1:
+            app["layout_option"] = "--layout"
+    return app
 
 
 def bridge_media(guest):
@@ -64,6 +115,8 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
         shutil.copyfile(path, program)
         program.chmod(0o700)
 
+    app_info = panel_app(guest, bridge["PROBE"] / bridge["ARCH"] / "release")
+
     def run(*args):
         subprocess.run(args, cwd=ROOT, check=True, env=dict(os.environ, TMPDIR=str(folder)),
                        stdin=subprocess.DEVNULL)
@@ -88,8 +141,7 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
         run("/usr/bin/codesign", "--verify", "--strict", exe)
     meta = dict(version=1, protocol="CWT1", guest="linux-aarch64", host="macos-arm64",
                 worker_option="--surface-viewer", guest_mode="run-virtio", gtk_fixture=gtk_fixture,
-                app=dict(command="cocoa-way-bridge app /absolute/program", keyboard="us",
-                         requires_approval=True, clipboard=False, pacing_option="--paced"),
+                app=app_info,
                 manual_start=dict(option="--manual-start", offer="viewer_offer",
                                   start="viewer-start", skip="viewer-skip"),
                 bridge_media=dict(option="--bridge-media", label="COCOA_WAY", read_only=True,
@@ -97,6 +149,7 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
                 sha256={p.name: bridge["digest"](p) for p in (worker, viewer, guest, media)})
     if app_slot:
         meta["app_slot"] = "CWT1_SLOT1"
+        meta["app_presentation"] = "CWT1_PRESENT1"
     if panel:
         # The panel resolves the VM worker next to itself. Never replace an
         # installed helper or pass a guest-controlled path to the application.

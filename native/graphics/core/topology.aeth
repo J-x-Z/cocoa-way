@@ -1,0 +1,12 @@
+// D3D12 IA class -> exact list key. Zero keeps the original dynamic PSO.
+#![no_std]
+
+#[no_mangle]
+pub fn cw_ia_key_v1(vendor:u32, stages:u32, family:u32, excluded:u32)->u32 {
+    // Vulkan VS or VS|FS only. Any exclusion, including unknown bits, wins.
+    if vendor!=0x106b || (stages!=1 && stages!=17) || excluded!=0 {return 0;}
+    if family==1 {return 1;}
+    if family==2 {return 2;}
+    if family==3 {return 4;}
+    0
+}

@@ -9,29 +9,40 @@ struct Host {
     static let arch = "x86_64"
     #endif
 
-    let minCPUs = VZVirtualMachineConfiguration.minimumAllowedCPUCount
-    let maxCPUs = VZVirtualMachineConfiguration.maximumAllowedCPUCount
-    // The platform's raw minimum may be as low as 4 MiB. Advertise the
-    // effective Linux machine minimum used by the catalog and create form.
-    let minMiB = max(512, Int(VZVirtualMachineConfiguration.minimumAllowedMemorySize >> 20))
-    let maxMiB = Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize >> 20)
+    enum Unavailable: String, LocalizedError {
+        case signing = "Rebuild or re-sign cocoa-way-vm with com.apple.security.virtualization enabled."
+        case translated = "Run the native arm64 cocoa-way-vm helper instead of using Rosetta."
+        case unsupported = "Virtualization is unavailable. Run the native helper on a supported Mac with virtualization enabled."
+
+        var errorDescription: String? { rawValue }
+    }
+
+    let minCPUs: Int
+    let maxCPUs: Int
+    let minMiB: Int
+    let maxMiB: Int
 
     init() throws {
         guard let task = SecTaskCreateFromSelf(nil),
               SecTaskCopyValueForEntitlement(task, "com.apple.security.virtualization" as CFString, nil)
                 as? Bool == true else {
-            throw WorkerError("Rebuild or re-sign cocoa-way-vm with com.apple.security.virtualization enabled.")
+            throw Unavailable.signing
         }
         #if arch(x86_64)
         var translated: Int32 = 0
         var length = MemoryLayout.size(ofValue: translated)
         if sysctlbyname("sysctl.proc_translated", &translated, &length, nil, 0) == 0, translated != 0 {
-            throw WorkerError("Run the native arm64 cocoa-way-vm helper instead of using Rosetta.")
+            throw Unavailable.translated
         }
         #endif
         guard VZVirtualMachine.isSupported else {
-            throw WorkerError("Virtualization is unavailable. Run the native helper on a supported Mac with virtualization enabled.")
+            throw Unavailable.unsupported
         }
+        minCPUs = VZVirtualMachineConfiguration.minimumAllowedCPUCount
+        maxCPUs = VZVirtualMachineConfiguration.maximumAllowedCPUCount
+        // Keep the effective Linux minimum even when VZ permits less.
+        minMiB = max(512, Int(VZVirtualMachineConfiguration.minimumAllowedMemorySize >> 20))
+        maxMiB = Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize >> 20)
     }
 }
 
@@ -124,6 +135,7 @@ struct Machine {
     let configuration: VZVirtualMachineConfiguration
     let preparedInodes: [UInt64]
     let restoreImage: BundleFile?
+    let selectedMedia: SelectedMedia?
     let guestPort: FileHandle?
     #if SURFACE_KIT
     let viewerLaunch: SurfaceViewer?
@@ -132,7 +144,10 @@ struct Machine {
 
     init(bundle: String, id: String, host: Host, prepare: Bool, installer: Bool,
          macOS: Bool = false, translation: String = "native", guestTools: Bool = false,
-         viewer: SurfaceOptions? = nil) async throws {
+         viewer: SurfaceOptions? = nil, selection: SelectedMedia.Grant? = nil) async throws {
+        guard selection == nil || (!prepare && !installer && !macOS && !guestTools && viewer == nil) else {
+            throw WorkerError("Invalid one-time media boot mode.")
+        }
         #if SURFACE_KIT
         guard viewer == nil || (!macOS && !installer && !prepare) else {
             throw WorkerError("The surface viewer requires a normal Linux boot.")
@@ -169,6 +184,8 @@ struct Machine {
             guard expected == found else {
                 throw WorkerError("Virtual machine files changed during setup.")
             }
+        } else if selection?.mode == .installerOnce {
+            throw WorkerError("Virtual machine files changed during setup.")
         }
         guard try disk.check() == spec.diskSize else {
             throw WorkerError("Disk.raw size does not match disk_gib.")
@@ -192,6 +209,16 @@ struct Machine {
         restoreImage = macOS && installer ? media : nil
         let image = try VZDiskImageStorageDeviceAttachment(url: disk.url, readOnly: false)
         storage.append(VZVirtioBlockDeviceConfiguration(attachment: image))
+        selectedMedia = try selection.map {
+            try SelectedMedia(grant: $0, excluding: disk, installer: spec.installer, arch: Host.arch, windows: false)
+        }
+        if let selectedMedia {
+            let attachment = try VZDiskImageStorageDeviceAttachment(url: selectedMedia.file.url, readOnly: true)
+            try selectedMedia.check()
+            let device = VZUSBMassStorageDeviceConfiguration(attachment: attachment)
+            if selectedMedia.mode == .installerOnce { storage.insert(device, at: 0) }
+            else { storage.append(device) }
+        }
         #if SURFACE_KIT
         if viewer?.bridgeMedia == true {
             let tools = try SurfaceViewer.toolsDisk()
@@ -256,6 +283,7 @@ struct Machine {
         try config.validate()
         // VZ takes file URLs, not descriptors. Recheck the named objects after attachment.
         for file in held { try file.check() }
+        try selectedMedia?.check()
         guard try disk.check() == spec.diskSize else {
             throw WorkerError("Disk.raw changed during validation.")
         }

@@ -13,6 +13,9 @@ class CocoaWay < Formula
 
   def install
     system "cargo", "install", *std_cargo_args
+    if File.exist?("scripts/build-vm-helper.sh")
+      system "bash", "scripts/build-vm-helper.sh", bin/"cocoa-way-vm"
+    end
     system "bash", "scripts/bundle-example-resources.sh", share/"cocoa-way/container-images"
     (share/"cocoa-way/AetherGlass").install "src/container_mode/glass/LICENSE", "src/container_mode/glass/NOTICE"
   end
@@ -37,6 +40,7 @@ class CocoaWay < Formula
     assert_match "cocoa-way", shell_output("#{bin}/cocoa-way --help 2>&1")
     assert_match "applications", shell_output("#{bin}/cocoa-wayctl --help")
     assert_predicate bin/"cocoa-way-mcp", :executable?
+    assert_predicate bin/"cocoa-way-vm", :executable? if build.head?
     assert_predicate share/"cocoa-way/AetherGlass/NOTICE", :file?
     assert_predicate share/"cocoa-way/container-images/examples/container-images/Containerfile.niri", :file?
     assert_predicate share/"cocoa-way/container-images/examples/container-images/cocoa-way-clipboard-relay", :executable?

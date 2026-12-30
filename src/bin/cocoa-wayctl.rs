@@ -4,6 +4,20 @@ use std::path::PathBuf;
 mod acceleration;
 #[path = "../app_runtime.rs"]
 mod app_runtime;
+#[path = "../config_file.rs"]
+mod config_file;
+#[path = "../game_preview.rs"]
+mod game_preview;
+#[path = "../game_session.rs"]
+mod game_session;
+#[path = "../game_session/owner_qa.rs"]
+mod owner_qa;
+#[cfg(feature = "desktop-seat-lab")]
+#[path = "../desktop_seat.rs"]
+mod desktop_seat;
+#[cfg(feature = "desktop-seat-lab")]
+#[path = "../desktop_seat_pin.rs"]
+mod desktop_seat_pin;
 #[path = "../guest_desktop.rs"]
 mod guest_desktop;
 #[path = "../runtime_guide.rs"]
@@ -25,15 +39,7 @@ use control_protocol::{ControlRequest, ControlResponse};
 fn main() {
     match run() {
         Ok(response) => {
-            let json = if std::env::args().any(|argument| argument == "--json") {
-                serde_json::to_string(&response)
-            } else {
-                serde_json::to_string_pretty(&response)
-            };
-            match json {
-                Ok(json) => println!("{json}"),
-                Err(error) => fail(&format!("failed to encode response: {error}")),
-            }
+            print_response(&response);
             if !response.ok {
                 std::process::exit(1);
             }
@@ -42,8 +48,134 @@ fn main() {
     }
 }
 
+fn print_response(response: &ControlResponse) {
+    let json = if std::env::args().take_while(|s| s != "--").any(|argument| argument == "--json") {
+        serde_json::to_string(response)
+    } else {
+        serde_json::to_string_pretty(response)
+    };
+    match json {
+        Ok(json) => println!("{json}"),
+        Err(error) => fail(&format!("failed to encode response: {error}")),
+    }
+}
+
+struct AppLaunch<'a> {
+    continuous: bool,
+    dx12: bool,
+    exe: PathBuf,
+    assets: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    argv: &'a [String],
+}
+
+fn application_args(args: &[String]) -> Result<AppLaunch<'_>, String> {
+    let usage = "Expected app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]";
+    let continuous = args.first().is_some_and(|arg| arg == "--session");
+    let args = &args[usize::from(continuous)..];
+    let [api, exe, tail @ ..] = args else {
+        return Err(usage.into());
+    };
+    let dx12 = match api.as_str() {
+        "dx11" => false,
+        "dx12" => true,
+        _ => return Err(usage.into()),
+    };
+    if exe.is_empty() || exe.starts_with('-') {
+        return Err(usage.into());
+    }
+    let mut rest = tail;
+    let mut assets = Vec::new();
+    let mut folders = Vec::new();
+    while let Some(arg) = rest.first() {
+        if arg == "--" {
+            rest = &rest[1..];
+            break;
+        }
+        if rest.len() < 2 || rest[1].is_empty() || rest[1].starts_with('-') {
+            return Err(usage.into());
+        }
+        match arg.as_str() {
+            "--asset" => assets.push(PathBuf::from(&rest[1])),
+            "--asset-dir" => folders.push(PathBuf::from(&rest[1])),
+            _ => return Err(usage.into()),
+        }
+        rest = &rest[2..];
+    }
+    Ok(AppLaunch { continuous, dx12, exe: PathBuf::from(exe), assets, folders, argv: rest })
+}
+
+// app-run is a single foreground command. Forward Ctrl-C only while its
+// supervisor is unreaped, and wait for the controller's cleanup receipt.
+fn collect_app(session: &game_session::GameSession, out: std::process::ChildStdout) -> std::io::Result<Vec<u8>> {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static FOREGROUND: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn interrupt(_: libc::c_int) {
+        let pid = FOREGROUND.load(Ordering::Relaxed);
+        if pid > 0 {
+            unsafe { libc::kill(pid, libc::SIGINT); }
+        }
+    }
+    let pid = session.local_pid().ok_or_else(|| std::io::Error::other("Missing local supervisor."))?;
+    FOREGROUND.store(pid, Ordering::Relaxed);
+    // SIGINT remains unblocked. In this single-threaded CLI, wait() cannot
+    // race the handler; the child has its own handler for cleanup.
+    let old = unsafe { libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t) };
+    if old == libc::SIG_ERR {
+        FOREGROUND.store(0, Ordering::Relaxed);
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes = game_session::GameSession::collect(out);
+    FOREGROUND.store(0, Ordering::Relaxed);
+    unsafe { libc::signal(libc::SIGINT, old); }
+    bytes
+}
+
 fn run() -> Result<ControlResponse, String> {
     let mut arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    // Never route file selection to the service or consume flags after the guest separator.
+    let local_args = &arguments[usize::from(arguments.first().is_some_and(|a| a == "--json"))..];
+    if local_args.first().is_some_and(|arg| arg == "app-library") {
+        let folder = match local_args {
+            [_, verb, path] if verb == "use" => Some(std::path::Path::new(path)),
+            [_, verb] if verb == "reset" => None,
+            _ => return Err("Expected app-library use DIRECTORY or app-library reset".into()),
+        };
+        game_session::library::select(folder).map_err(|e| e.to_string())?;
+        return Ok(ControlResponse::success("app-library", serde_json::json!({
+            "external_selection":folder.is_some(),"vm_started":false,"files_copied":false
+        })));
+    }
+    if local_args.first().is_some_and(|arg| arg == "app-run") {
+        let (session, out) = if local_args.get(1).is_some_and(|a| a == "--catalog") {
+            let [_, _, key, folder] = local_args else {
+                return Err("Expected app-run --catalog heaven-4.0 INSTALL_DIRECTORY".into());
+            };
+            game_session::GameSession::prepare_catalog(key, folder.as_ref(), || true)
+                .and_then(|app| app.start())
+        } else {
+            let app = application_args(&local_args[1..])?;
+            let data = game_session::windows_payload::assets::select(
+                &app.exe, app.assets, &app.folders, usize::MAX, || true,
+            ).map_err(|e| e.to_string())?;
+            game_session::GameSession::start_local_mode(
+                app.dx12, app.continuous, &app.exe, &data.files, app.argv, |name, meta| data.matches(name, meta),
+            )
+        }.map_err(|e| e.to_string())?;
+        let bytes = collect_app(&session, out);
+        let result = session.finish(bytes).map_err(|e| {
+            // Only the verified cleanup receipt is a stop. A broken pipe,
+            // interrupted read or missing receipt remains a launch error.
+            if let Some(stop) = e.get_ref().and_then(|v| v.downcast_ref::<game_session::local_app::Stopped>()) {
+                let mut response = ControlResponse::failure("app-run", stop.to_string());
+                response.data = serde_json::json!({"stopped": true, "exit_code": stop.0});
+                print_response(&response);
+                std::process::exit(stop.0);
+            }
+            e.to_string()
+        })?;
+        return Ok(ControlResponse::success("app-run", serde_json::to_value(result).map_err(|e| e.to_string())?));
+    }
     if arguments
         .iter()
         .any(|argument| argument == "--help" || argument == "-h")
@@ -74,6 +206,9 @@ fn run() -> Result<ControlResponse, String> {
                     .parse::<usize>()
                     .map_err(|_| "--limit must be a positive integer".to_string())?;
             }
+            "--owner-console" if positional == ["game-run", "sopwith", "qa", "windows"] => {
+                positional.push(arguments[index].clone());
+            }
             option if option.starts_with('-') => {
                 return Err(format!("unknown option: {option}"));
             }
@@ -86,6 +221,10 @@ fn run() -> Result<ControlResponse, String> {
         .first()
         .cloned()
         .ok_or_else(|| "missing command; run cocoa-wayctl --help".to_string())?;
+    #[cfg(feature = "desktop-seat-lab")]
+    if command == "desktop-seat" && arguments != positional {
+        return Err("desktop-seat does not accept --socket or --limit".into());
+    }
     if let Some(value) = local(&command, &positional[1..])? {
         return Ok(ControlResponse::success(command, value));
     }
@@ -104,6 +243,74 @@ fn run() -> Result<ControlResponse, String> {
 
 fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, String> {
     let value = match (command, args) {
+        ("app-preview", []) => runtime_guide::app_preview(
+            game_preview::local_app_runner(false).is_some(),
+            game_preview::local_app_runner(true).is_some(),
+            game_preview::local_session_runner(false).is_some(),
+            game_preview::local_session_runner(true).is_some(),
+            game_preview::wow64_runner().is_some(),
+            game_preview::library::selected(),
+        ),
+        ("game-preview", []) => runtime_guide::game_preview(
+            &game_preview::available(), game_preview::LibreKits::available(),
+            runtime_guide::windows_qa::WindowsKits::available(),
+            game_preview::ProtonKit::available(),
+            game_preview::scene12_runner().is_some(),
+        ),
+        ("game-run", [name, mode, kit, flag]) if name == "sopwith" && mode == "qa"
+            && kit == "windows" && flag == "--owner-console" => {
+            owner_qa::run().map_err(|e| e.to_string())?
+        }
+        ("game-run", [name, mode, rest @ ..]) if matches!(mode.as_str(), "play" | "qa") => {
+            use game_preview::Kit;
+            use game_session::{Game, GameSession};
+            let game = match (name.as_str(), rest) {
+                ("sopwith", []) => Game::Sopwith(Kit::Portable),
+                ("sopwith", [id]) if id == "portable" => Game::Sopwith(Kit::Portable),
+                ("sopwith", [id]) if id == "q2" => Game::Sopwith(Kit::Delta),
+                ("sopwith", [id]) if id == "gamepad" => Game::Sopwith(Kit::Gamepad),
+                ("sopwith", [id]) if id == "windows" => Game::WindowsSopwith,
+                ("sopwith", [id]) if id == "windows-ready" && mode == "play" => Game::WindowsReady,
+                ("sopwith", [id]) if id == "windows-ready" => return Err("The prewarmed window requires interactive play.".into()),
+                ("sopwith", [id]) if id == "windows-direct" => Game::WindowsScanout,
+                ("sopwith", [id]) if id == "proton" && mode == "qa" => Game::ProtonQa(
+                    game_preview::ProtonKit::available().ok_or("Missing or invalid local Proton QA kit.")?,
+                ),
+                ("sopwith", [id]) if id == "proton" => return Err("Proton testing requires scripted mode.".into()),
+                ("sopwith", _) => return Err("Expected portable, q2, gamepad, windows, windows-ready (play only), windows-direct or proton (qa only).".into()),
+                ("scene12", [id]) if mode == "play" && id == "linux-x64-umu" => Game::Scene12,
+                ("scene12", _) => return Err("Expected game-run scene12 play linux-x64-umu.".into()),
+                ("librequake", []) => Game::LibreQuake,
+                ("librequake", [id]) if id == "x64" => Game::Fte(
+                    game_preview::FteKit::discover(mode == "qa")
+                        .ok_or("LibreQuake x64 needs a complete play and QA pair. Check the first installed kit: FTEPayload3, FTEPayload2, FTEVenus, then FTEJournal. Do not mix versions.")?
+                        .0,
+                ),
+                ("librequake", [id]) if mode == "qa" && id == "audio" => Game::LibreAudioQa,
+                ("librequake", [id]) if mode == "qa" && id == "x64-audio" => {
+                    Game::Fte(game_preview::FteKit::StreamCadence)
+                }
+                ("librequake", [id]) if mode == "qa" && id == "x64-sustain" => {
+                    Game::Fte(game_preview::FteKit::Sustain92)
+                }
+                _ => return Err("Expected sopwith play|qa [kit], librequake play|qa [x64], librequake qa audio|x64-audio|x64-sustain, or scene12 play linux-x64-umu.".into()),
+            };
+            let (session, out) = GameSession::start(game, mode == "qa").map_err(|e| e.to_string())?;
+            if game == Game::WindowsReady {
+                eprintln!("Use the Windows console to start D:\\QA.CMD. Wait for the game window before playing. Shut down the temporary guest after the game.");
+            } else if game == Game::WindowsSopwith {
+                eprintln!("In the guest console: Win+R, Type D:\\QA.CMD, Enter. After the game closes dismiss the pause, then Win+R, Type shutdown, Enter.");
+            } else if game == Game::WindowsScanout {
+                eprintln!("Wait for the desktop. In the guest console run D:\\QA.CMD and approve this worker once. Shut down Windows from the console afterwards.");
+                if mode == "play" {
+                    eprintln!("Click inside the game window to play.");
+                } else {
+                    eprintln!("QA uses scripted input. Leave the game window visible without interacting.");
+                }
+            }
+            let checked = session.finish(GameSession::collect(out)).map_err(|e| e.to_string())?;
+            serde_json::to_value(checked).map_err(|e| e.to_string())?
+        }
         ("acceleration-plan", _) if args.len() <= 2 => acceleration::plan(
             args.first().map(String::as_str),
             args.get(1).map(String::as_str),
@@ -118,6 +325,20 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
         ("app-plan", []) => runtime_guide::catalog(),
         ("app-plan", [format, arch]) => runtime_guide::plan(format, arch)?,
         ("app-inspect", [path]) => app_runtime::inspect(path.as_ref())?,
+        #[cfg(feature = "desktop-seat-lab")]
+        ("desktop-seat", [intent]) if intent == "info" => desktop_seat::guide(),
+        #[cfg(feature = "desktop-seat-lab")]
+        ("desktop-seat", [intent, dir]) if intent == "inspect" => {
+            desktop_seat_pin::inspect(dir.as_ref())?
+        }
+        #[cfg(feature = "desktop-seat-lab")]
+        ("desktop-seat", [intent, dir, expected]) if intent == "verify-pin" => {
+            desktop_seat_pin::verify(dir.as_ref(), expected)?
+        }
+        #[cfg(feature = "desktop-seat-lab")]
+        ("desktop-seat", _) => {
+            return Err("Expected desktop-seat info, inspect DIR or verify-pin DIR SHA256.".into());
+        }
         ("guest-desktops", []) => guest_desktop::catalog(),
         ("guest-desktops", [name, ..]) if args.len() <= 3 => guest_desktop::plan(
             name,
@@ -126,7 +347,7 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
         )?,
         (
             "machine-plan" | "app-plan" | "app-inspect" | "guest-desktops" | "acceleration-plan"
-            | "acceleration-check" | "transport-plan",
+            | "acceleration-check" | "transport-plan" | "game-preview" | "game-run" | "app-preview" | "app-run",
             _,
         ) => {
             return Err("Invalid local command arguments; run cocoa-wayctl --help".into());
@@ -139,11 +360,17 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
 fn print_help() {
     println!(
         "cocoa-wayctl [--json] [--socket PATH] [--limit N] COMMAND [ARGS...]\n\n\
-         Offline commands (no VM startup or installation):\n  machine-plan [PROFILE]\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
+         Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching external APFS runtime without copying files)\n  app-preview (check installed entries only)\n  app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Trusted standalone x64 .exe and selected data (512 MiB, 2047 additional files). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline, temporary Linux VM with Proton; no saved changes. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
+         Optional local game preview (macOS arm64):\n  game-preview (offline entry check)\n  game-run sopwith play|qa [portable|q2|gamepad] (boots a diskless guest; portable by default; Escape ends play; qa uses synthetic input)\n  In gamepad play, focus the window: P cycles controllers, Return selects, 0 returns to keyboard only.\n  game-run sopwith play|qa windows (private Windows ARM copy; manual console start and shutdown even in qa)\n  game-run sopwith play windows-ready (prewarm the game window; interactive Windows console only)\n  game-run sopwith play|qa windows-direct (local console approval required even in scripted qa)\n  game-run sopwith qa windows --owner-console (developer TTY; inspect frame before each fixed QA action)\n  game-run sopwith qa proton (x64 D3D12 via Proton 11 in a temporary Linux guest; automatic 301-frame check)\n  game-run scene12 play linux-x64-umu (local x64 D3D12 workload via Proton 11 in a temporary offline Linux guest)\n  game-run librequake play|qa (temporary Linux guest; WASD, mouse, Space; quit via the game menu; qa uses a separate scripted viewer)\n  game-run librequake play|qa x64 (FTE for Windows via Proton 11, FEX and DXVK in a temporary offline Linux guest; click and move inside the game, F8 captures the mouse, Esc releases it, F10 quits)\n  game-run librequake qa audio (muted 48 kHz focus/transport check; separate local kit, no playback or capture)\n  game-run librequake qa x64-sustain (dedicated offline 92-step movement and frame pacing check)\n  game-run librequake qa x64-audio (x64 game and muted PCM lane; QA only, no playback or capture)\n\n\
+         Offline commands (no VM startup or installation):\n  machine-plan [PROFILE] (install media, GUI-only read-only data ISO and device limits)\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
          Commands:\n  status\n  debug-snapshot\n  performance\n  clipboard\n  applications\n  sessions (compatibility alias)\n  running\n  displays\n  machines\n  images\n  volumes\n  runtimes\n  tasks\n  environment\n  features\n  diagnostics [APPLICATION]\n  logs APPLICATION\n  open-panel [applications|displays|machines|diagnostics]\n  check APPLICATION\n  launch APPLICATION\n  stop APPLICATION\n  display-create [NAME]\n  display-close NAME\n\n\
          debug-snapshot returns redacted cached status, applications, running, displays and features without subprocess probes or VM startup. performance reports sampled status/display performance and cursor paths, not end-to-end latency or proof of physical presentation. clipboard returns metadata only, never clipboard contents. These three read commands take no selector.\n\n\
          open-panel queues a GUI panel request; its optional page is passed as the selector. Check, launch, stop and display commands also queue actions: acceptance is not completion or success. Inspect status, tasks, running and displays afterward.\n\n\
          APPLICATION is a persistent profile ID, an exact profile name, or the zero-based index shown by `applications`. Prefer IDs in automation; indices are only a current view. Display names are normalized to stable lowercase slots. MCP is read-only unless explicitly started with --allow-control, and its profile actions accept only persistent 32-lowercase-hex IDs."
+    );
+    #[cfg(feature = "desktop-seat-lab")]
+    println!(
+        "\nPlyra developer window (no launch):\n  desktop-seat info\n  desktop-seat inspect DIR (kit parent; read-only, does not authorize a launch)\n  desktop-seat verify-pin DIR SHA256 (kit parent; compare bytes only, not trust or external drive identity)"
     );
 }
 
@@ -175,10 +402,7 @@ fn transport_plan_validates_locally_and_never_promotes_the_vm_lab() {
     assert_eq!(cursor["separate_raw_deltas"], false);
     assert_eq!(cursor["paired_motion"]["bytes"], 40);
     assert_eq!(cursor["paired_motion"]["default"], false);
-    assert_eq!(
-        vm["comparison"]["viewer_kit"]["panel_window"],
-        "./cocoa-way-bridge app --window-state /absolute/program"
-    );
+    assert_eq!(vm["comparison"]["viewer_kit"]["panel_window"], "./cocoa-way-bridge app --window-state /absolute/program");
     assert_eq!(cursor["update_bytes"], 48);
     assert_eq!(cursor["bound_update_bytes"], 56);
     assert!(
@@ -236,9 +460,7 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     );
     assert_eq!(
         lab["firefox"]["resources"],
-        format!(
-            "{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2 --viewer-resources"
-        )
+        format!("{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2 --viewer-resources")
     );
     assert_eq!(
         lab["firefox"]["regions"],
@@ -262,31 +484,22 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     assert_eq!(lab["viewer_kit"]["clipboard_default"], false);
     assert_eq!(lab["viewer_kit"]["catalog_default"], false);
     assert_eq!(lab["viewer_kit"]["manual_start_default"], false);
-    assert_eq!(
-        lab["viewer_kit"]["panel_build"],
-        "python3 -B scripts/build-surface-kit.py --panel"
-    );
-    assert_eq!(
-        lab["viewer_kit"]["panel_guest"],
-        "./cocoa-way-bridge app /absolute/program"
-    );
-    assert!(
-        lab["viewer_kit"]["panel_metrics"]["source"]
-            .as_str()
-            .unwrap()
-            .contains("cocoa-wayctl --json machines")
-    );
+    assert_eq!(lab["viewer_kit"]["panel_build"], "python3 -B scripts/build-surface-kit.py --panel");
+    assert_eq!(lab["viewer_kit"]["panel_guest"], "./cocoa-way-bridge app /absolute/program");
+    assert_eq!(lab["viewer_kit"]["panel_check"], "./cocoa-way-bridge check /absolute/program");
+    let keyboard = &lab["viewer_kit"]["panel_keyboard"];
+    assert_eq!(keyboard["default"], "us");
+    assert_eq!(keyboard["capabilities"], "./cocoa-way-bridge --capabilities");
+    assert_eq!(keyboard["check"], "./cocoa-way-bridge check --layout LAYOUT /absolute/program");
+    assert_eq!(keyboard["app"], "./cocoa-way-bridge app --layout LAYOUT /absolute/program");
+    assert!(lab["viewer_kit"]["panel_metrics"]["source"]
+        .as_str().unwrap().contains("cocoa-wayctl --json machines"));
     let disk = &lab["viewer_kit"]["panel_media"];
     assert_eq!(disk["volume"], "COCOA_WAY");
     assert_eq!(disk["read_only"], true);
     assert_eq!(disk["host_share"], false);
     assert_eq!(disk["automatic_install"], false);
-    assert!(
-        lab["viewer_kit"]["panel_custom_keyboard"]
-            .as_str()
-            .unwrap()
-            .contains("--manual-start")
-    );
+    assert!(lab["viewer_kit"]["panel_custom_keyboard"].as_str().unwrap().contains("--manual-start"));
     assert_eq!(lab["viewer_kit"]["audio_default"], false);
     assert_eq!(
         lab["gtk"]["playback"],
@@ -419,12 +632,97 @@ fn acceleration_plan_pins_game_pacing_separately() {
     assert_eq!(plan("guest-presentation")["experiment"]["build"], "9b1ec0e");
 }
 
+#[cfg(all(test, not(feature = "desktop-seat-lab")))]
+#[test]
+fn desktop_seat_has_no_default_local_handler() {
+    for args in [vec!["info"], vec!["inspect", "dir"], vec!["verify-pin", "dir", "bad"]] {
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        assert!(local("desktop-seat", &args).unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "desktop-seat-lab"))]
+#[test]
+fn desktop_seat_requires_explicit_local_info() {
+    let info = local("desktop-seat", &["info".into()]).unwrap().unwrap();
+    assert_eq!(info, desktop_seat::guide());
+    assert_eq!(info["status"], "guide_only");
+    assert_eq!(info["preflight"], serde_json::json!({"available":null,"checked":false}));
+    assert!(info["launch"].is_null());
+    assert_eq!(info["manual"]["ticket_scope"], "window_only");
+    for args in [
+        vec![], vec!["boot"], vec!["run"], vec!["check"], vec!["qa"], vec!["info", "extra"],
+        vec!["--run", "pin"], vec!["login"], vec!["preview"], vec!["info", "--owner-fd", "3"],
+        vec!["inspect"], vec!["inspect", ""], vec!["inspect", "dir", "extra"],
+        vec!["verify-pin"], vec!["verify-pin", "dir"], vec!["verify-pin", "dir", "bad"],
+    ] {
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        assert!(local("desktop-seat", &args).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_app_options_are_separate_from_guest_argv() {
+    let args = ["dx12", "file name.exe", "--asset", "media/a.dat", "--asset-dir", "my maps",
+                "--", "--help", "--json", "one two", "--asset-dir"]
+        .map(String::from);
+    let app = application_args(&args).unwrap();
+    assert!(app.dx12 && !app.continuous);
+    assert_eq!(app.exe, PathBuf::from("file name.exe"));
+    assert_eq!(app.assets, [PathBuf::from("media/a.dat")]);
+    assert_eq!(app.folders, [PathBuf::from("my maps")]);
+    assert_eq!(app.argv, ["--help", "--json", "one two", "--asset-dir"]);
+    let session = ["--session", "dx11", "test.exe", "--", "--session"].map(String::from);
+    let app = application_args(&session).unwrap();
+    assert!(app.continuous && !app.dx12);
+    assert_eq!(app.argv, ["--session"]);
+    assert!(application_args(&session[..1]).is_err());
+    assert!(application_args(&["dx12", "test.exe", "--session"].map(String::from)).is_err());
+    for args in [&["dx11"][..], &["dx12", "a.exe", "--asset-dir"], &["dx12", "a.exe", "--asset"],
+                 &["dx11", "a.exe", "--socket", "test"],
+                 &["dx12", "--json"], &["dx9", "a.exe"]] {
+        assert!(application_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err());
+    }
+    assert!(local("app-run", &["dx11".into(), "a.exe".into()]).is_err());
+    assert!(local("app-preview", &["a.exe".into()]).is_err());
+}
+
 #[cfg(test)]
 #[test]
 fn local_guides_validate_arity_before_any_socket_request() {
     assert!(local("machines", &[]).unwrap().is_none());
     assert!(local("app-inspect", &[]).is_err());
+    let tcg = local("machine-plan", &["windows-tcg".into()]).unwrap().unwrap();
+    assert_eq!(tcg["profiles"][0]["data_iso"]["mcp_can_attach"], false);
+    assert_eq!(tcg["profiles"][0]["installer_once"]["requires_local_confirmation"], true);
+    assert!(local("machine-plan", &["windows-tcg".into(), "installer.iso".into()]).is_err());
     assert!(local("machine-plan", &["bad".into()]).is_err());
+    assert_eq!(local("game-preview", &[]).unwrap().unwrap()["vm_started"], false);
+    for args in [vec![], vec!["sopwith".into()], vec!["other".into(), "qa".into()],
+                 vec!["scene12".into(), "play".into()],
+                 vec!["scene12".into(), "qa".into(), "linux-x64-umu".into()],
+                 vec!["scene12".into(), "play".into(), "/tmp/kit".into()],
+                 vec!["scene12".into(), "play".into(), "linux-x64-umu".into(), "extra".into()],
+                 vec!["librequake".into(), "qa".into(), "portable".into()],
+                 vec!["librequake".into(), "play".into(), "audio".into()],
+                 vec!["librequake".into(), "qa".into(), "audio".into(), "audio".into()],
+                 vec!["librequake".into(), "qa".into(), "x64".into(), "--interactive".into()],
+                 vec!["librequake".into(), "play".into(), "x64".into(), "qa".into()],
+                 vec!["librequake".into(), "play".into(), "/tmp/kit".into()],
+                 vec!["librequake".into(), "start".into()],
+                 vec!["librequake".into(), "play".into(), "x64-audio".into()],
+                 vec!["librequake".into(), "play".into(), "x64-sustain".into()],
+                 vec!["librequake".into(), "qa".into(), "x64-audio".into(), "/tmp".into()],
+                 vec!["librequake".into(), "qa".into(), "x64-sustain".into(), "/tmp".into()],
+                 vec!["sopwith".into(), "unknown".into()],
+                 vec!["sopwith".into(), "play".into(), "windows".into(), "--owner-console".into()],
+                 vec!["sopwith".into(), "qa".into(), "q2".into(), "--owner-console".into()],
+                 vec!["sopwith".into(), "qa".into(), "/tmp/kit".into()],
+                 vec!["sopwith".into(), "play".into(), "gamepad".into(), "q2".into()],
+                 vec!["sopwith".into(), "qa".into(), "q2".into(), "portable".into()]] {
+        assert!(local("game-run", &args).is_err());
+    }
     assert!(local("app-plan", &["pe".into()]).is_err());
     assert!(local("acceleration-check", &["systems".into()]).is_err());
     assert!(local("acceleration-check", &["unsupported".into(), ".".into()]).is_err());

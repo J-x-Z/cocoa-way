@@ -32,20 +32,40 @@ use std::{
 // broken application protocol. Never signal an unrelated process or group.
 struct Client(Child);
 
+enum Launch {
+    Inherited(UnixStream),
+    #[cfg(all(feature = "app-slot", target_os = "linux"))]
+    Registered(Client),
+}
+
+#[cfg(all(feature = "app-slot", target_os = "linux"))]
+#[path = "wine_display.rs"]
+mod wine_display;
+
 impl Client {
-    fn spawn(options: &Options, endpoint: UnixStream) -> io::Result<Self> {
+    fn spawn(
+        options: &Options,
+        endpoint: UnixStream,
+        path: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
         let mut cmd = Command::new(&options.program);
         cmd.args(&options.args)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env("WAYLAND_SOCKET", endpoint.as_raw_fd().to_string());
-        // Some toolkits select the Wayland backend before libwayland reads
-        // WAYLAND_SOCKET. Never inherit a different compositor's display.
-        #[cfg(target_os = "linux")]
-        cmd.env(
-            "WAYLAND_DISPLAY",
-            format!("/proc/self/fd/{}", endpoint.as_raw_fd()),
-        );
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("CW_PRIMARY_FD");
+        if let Some(path) = path {
+            cmd.env("WAYLAND_DISPLAY", path)
+                .env("CW_PRIMARY_FD", endpoint.as_raw_fd().to_string());
+        } else {
+            cmd.env("WAYLAND_SOCKET", endpoint.as_raw_fd().to_string());
+            // Some toolkits select the backend before reading WAYLAND_SOCKET.
+            #[cfg(target_os = "linux")]
+            cmd.env(
+                "WAYLAND_DISPLAY",
+                format!("/proc/self/fd/{}", endpoint.as_raw_fd()),
+            );
+        }
         // SAFETY: the child only runs fcntl (async-signal-safe) before exec.
         // The socket remains CLOEXEC in the parent. It isn't used as stdin.
         unsafe {
@@ -85,6 +105,59 @@ impl Drop for Client {
     }
 }
 
+// The viewer uses the US mask for both Alt keys. The other embedded maps
+// assign Left Alt to Mod1 and Right Alt (ISO_Level3_Shift) to Mod5.
+#[derive(Clone, Copy, Default)]
+struct AltGr {
+    masks: [u32; 4],
+}
+
+impl AltGr {
+    fn for_map(map: Option<&super::Keymap>) -> Option<Self> {
+        match map {
+            Some(super::Keymap::Panel(layout)) if *layout != super::Layout::Us => {
+                Some(Self::default())
+            }
+            _ => None,
+        }
+    }
+
+    fn translate(
+        &mut self,
+        event: cocoa_way_core::input::Event,
+        supplied: Option<[u32; 4]>,
+    ) -> Option<[u32; 4]> {
+        use cocoa_way_core::input::Event::{Focus, Key};
+        const ALT: u32 = 1 << 3;
+        const LEVEL3: u32 = 1 << 7;
+        let mut held = self.masks[0] & (ALT | LEVEL3);
+        match event {
+            Focus(active) => {
+                self.masks = [0; 4];
+                if !active || supplied.is_none() {
+                    return supplied;
+                }
+                held = 0;
+            }
+            Key { code, down, repeat } => {
+                let bit = match code {
+                    56 => ALT,
+                    100 => LEVEL3,
+                    _ => 0,
+                };
+                if !repeat {
+                    held = if down { held | bit } else { held & !bit };
+                }
+            }
+            _ => return supplied,
+        }
+        let mut masks = supplied.unwrap_or(self.masks);
+        masks[0] = (masks[0] & !(ALT | LEVEL3)) | held;
+        self.masks = masks;
+        Some(masks)
+    }
+}
+
 fn input_event(
     pipe: &mut Port,
     lane: &mut Stream,
@@ -92,6 +165,7 @@ fn input_event(
     socket: &UnixStream,
     link: Link,
     previous: u64,
+    altgr: &mut Option<AltGr>,
 ) -> io::Result<u64> {
     let mut data = [0u8; 48];
     let message = lane.receive(pipe, &mut data).map_err(stage("read input"))?;
@@ -103,8 +177,19 @@ fn input_event(
     }
     let bytes = data[..32].try_into().unwrap();
     let sample = || Sample::decode(bytes).map_err(|_| invalid("invalid input sample"));
+    let mut next = *altgr;
+    let mut deliver = |sample: Sample, masks| {
+        let masks = match &mut next {
+            Some(state) => state.translate(sample.event, masks),
+            None => masks,
+        };
+        match masks {
+            Some([a, b, c, d]) => provider.input_with_modifiers(sample, a, b, c, d),
+            None => provider.input(sample),
+        }
+    };
     let result = match (message.kind, message.length) {
-        (1, 32) => provider.input(sample()?),
+        (1, 32) => deliver(sample()?, None),
         (RelativePair::KIND, RelativePair::LEN) if link.relative_pair() => {
             let (sample, pair) = RelativePair::decode(data.first_chunk().unwrap())
                 .map_err(|_| invalid("invalid relative pair"))?;
@@ -120,13 +205,13 @@ fn input_event(
             provider.window_request(req)
         }
         (4, 48) => {
-            let [a, b, c, d] = data[32..]
+            let masks = data[32..]
                 .as_chunks::<4>()
                 .0
                 .first_chunk::<4>()
                 .unwrap()
                 .map(u32::from_le_bytes);
-            provider.input_with_modifiers(sample()?, a, b, c, d)
+            deliver(sample()?, Some(masks))
         }
         _ => return Err(invalid("unsupported bridge input")),
     };
@@ -149,6 +234,11 @@ fn input_event(
         }
         Ok(()) => 2,
     };
+    // A successful flush retry completed an already-applied edge. Rejected
+    // input (including a stale focus) must not affect the next key.
+    if status != WindowRequest::REJECTED {
+        *altgr = next;
+    }
     lane.send(pipe, status, &data[..8])
         .map_err(stage("acknowledge input"))?;
     Ok(serial)
@@ -341,6 +431,7 @@ fn flush_blocked(socket: &UnixStream, provider: &mut Provider, e: io::Error) -> 
 struct SeatPort {
     input: Port,
     lane: Stream,
+    altgr: Option<AltGr>,
     feedback: Option<Feedback>,
     clipboard: Option<Clipboard>,
     link: Link,
@@ -387,6 +478,7 @@ fn dispatch(
     let SeatPort {
         input,
         lane,
+        altgr,
         feedback,
         clipboard,
         link,
@@ -425,7 +517,7 @@ fn dispatch(
             );
         }
         if events {
-            applied = input_event(input, lane, provider, socket, *link, applied)
+            applied = input_event(input, lane, provider, socket, *link, applied, altgr)
                 .map_err(stage("apply input"))?;
             #[cfg(feature = "app-slot")]
             if let Some(timing) = &sink.timing {
@@ -450,7 +542,14 @@ fn dispatch(
                 Turn::Idle => false,
                 Turn::More => true,
                 Turn::Disconnected => return Ok(()),
-                Turn::ProtocolError => return Err(invalid("client Wayland protocol error").into()),
+                Turn::ProtocolError => {
+                    let detail = provider.protocol_error().unwrap_or("unknown reason");
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("client Wayland protocol error: {detail}"),
+                    )
+                    .into());
+                }
             };
             if let Some(feedback) = feedback {
                 feedback.observe(provider, applied, |key| sink.version(key))?;
@@ -584,6 +683,16 @@ pub fn run(
         .bind(Lane::Input)
         .map_err(|_| invalid("missing input lane"))?;
     let (server, client) = UnixStream::pair()?;
+    #[cfg(all(feature = "app-slot", target_os = "linux"))]
+    let (server, client, _display) = if options.private_display {
+        let (primary, child, display) =
+            wine_display::start(&options, server, client, keymap.as_ref())?;
+        (primary, Launch::Registered(child), Some(display))
+    } else {
+        (server, Launch::Inherited(client), None)
+    };
+    #[cfg(not(all(feature = "app-slot", target_os = "linux")))]
+    let client = Launch::Inherited(client);
     let stats = options.stats.then(forward::CaptureStats::default);
     let (sender, events) = stats
         .clone()
@@ -636,6 +745,7 @@ pub fn run(
     let mut seat = SeatPort {
         input,
         lane,
+        altgr: AltGr::for_map(options.keymap.as_ref()),
         link,
         clipboard: clipboard
             .map(|port| Clipboard::start(link, port))
@@ -646,7 +756,11 @@ pub fn run(
     };
     let (mut ready, pulse) = UnixStream::pair()?;
     pulse.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let mut app = Client::spawn(&options, client)?;
+    let mut app = match client {
+        Launch::Inherited(endpoint) => Client::spawn(&options, endpoint, None)?,
+        #[cfg(all(feature = "app-slot", target_os = "linux"))]
+        Launch::Registered(child) => child,
+    };
     let writer = forward::Sender::new(display, true);
     let writer = match options.rows {
         super::Rows::All => writer,
@@ -803,6 +917,57 @@ mod tests {
     }
 
     #[test]
+    fn panel_altgr_tracks_both_keys_repeats_and_focus_lifetime() {
+        use super::super::{Keymap, Layout};
+        use cocoa_way_core::input::Event::{Focus, Key};
+        assert!(AltGr::for_map(None).is_none());
+        assert!(AltGr::for_map(Some(&Keymap::File("/map".into()))).is_none());
+        assert!(AltGr::for_map(Some(&Keymap::Panel(Layout::Us))).is_none());
+        for layout in [Layout::Gb, Layout::De, Layout::Fr] {
+            let mut state = AltGr::for_map(Some(&Keymap::Panel(layout))).unwrap();
+            let edge = |code, down| Key {
+                code,
+                down,
+                repeat: false,
+            };
+            for (event, host, guest) in [
+                (Focus(true), 0, 0),
+                (edge(100, true), 8, 128),
+                (edge(16, true), 9, 129),
+                (
+                    Key {
+                        code: 16,
+                        down: true,
+                        repeat: true,
+                    },
+                    9,
+                    129,
+                ),
+                (edge(16, false), 8, 128),
+                (edge(56, true), 8, 136),
+                (edge(100, false), 8, 8),
+                (edge(100, true), 8, 136),
+                (edge(56, false), 8, 128),
+                (edge(100, false), 0, 0),
+            ] {
+                assert_eq!(
+                    state.translate(event, Some([host, 0, 18, 0])),
+                    Some([guest, 0, 18, 0])
+                );
+            }
+            assert_eq!(
+                state.translate(edge(100, true), None),
+                Some([128, 0, 18, 0])
+            );
+            assert_eq!(state.translate(Focus(false), None), None);
+            assert_eq!(state.masks, [0; 4]);
+            let _ = state.translate(edge(100, true), None);
+            // A direct enter can replace a destroyed surface without a leave.
+            assert_eq!(state.translate(Focus(true), Some([0; 4])), Some([0; 4]));
+        }
+    }
+
+    #[test]
     fn optional_window_rejection_never_replays_an_unbound_input() {
         use cocoa_way_core::transport::{Hello, LIVE, TOPLEVELS, WINDOW_ACTIONS};
         let mask = LIVE | TOPLEVELS | WINDOW_ACTIONS;
@@ -820,6 +985,18 @@ mod tests {
         let mut provider = Provider::interactive(server, |_| {}).unwrap();
         let (left, mut right) = UnixStream::pair().unwrap();
         let mut port = Port::new(File::from(std::os::fd::OwnedFd::from(left))).unwrap();
+        let mut altgr = Some(AltGr::default());
+        let mut receive = |last, state: &mut Option<AltGr>| {
+            input_event(
+                &mut port,
+                &mut lane,
+                &mut provider,
+                &socket,
+                link,
+                last,
+                state,
+            )
+        };
         let sample = Sample {
             serial: 7,
             target: Key::new(4, 1).unwrap(),
@@ -829,15 +1006,36 @@ mod tests {
             },
         };
         host.send(&mut right, 1, &sample.encode()).unwrap();
-        let last = input_event(&mut port, &mut lane, &mut provider, &socket, link, 0).unwrap();
+        let last = receive(0, &mut altgr).unwrap();
         let mut answer = [0; 8];
         assert_eq!(
             host.receive(&mut right, &mut answer).unwrap().kind,
             WindowRequest::REJECTED
         );
         assert_eq!(u64::from_le_bytes(answer), 7);
-        let layout = WindowRequest {
+        let rejected = Sample {
             serial: 8,
+            target: sample.target,
+            event: cocoa_way_core::input::Event::Key {
+                code: 100,
+                down: true,
+                repeat: false,
+            },
+        };
+        let mut body = [0; 48];
+        body[..32].copy_from_slice(&rejected.encode());
+        body[32..36].copy_from_slice(&8u32.to_le_bytes());
+        host.send(&mut right, 4, &body).unwrap();
+        let last = receive(last, &mut altgr).unwrap();
+        assert_eq!(last, 8);
+        assert_eq!(
+            host.receive(&mut right, &mut answer).unwrap().kind,
+            WindowRequest::REJECTED
+        );
+        assert_eq!(u64::from_le_bytes(answer), 8);
+        assert_eq!(altgr.unwrap().masks, [0; 4]);
+        let layout = WindowRequest {
+            serial: 9,
             target: sample.target,
             action: cocoa_way_core::input::WindowAction::Configure(
                 cocoa_way_core::Size { w: 600, h: 400 },
@@ -846,11 +1044,10 @@ mod tests {
         };
         host.send(&mut right, WindowRequest::KIND, &layout.encode().unwrap())
             .unwrap();
-        let err =
-            input_event(&mut port, &mut lane, &mut provider, &socket, link, last).unwrap_err();
+        let err = receive(last, &mut altgr).unwrap_err();
         assert_eq!(err.to_string(), "window state not negotiated");
         host.send(&mut right, 1, &sample.encode()).unwrap();
-        assert!(input_event(&mut port, &mut lane, &mut provider, &socket, link, last).is_err());
+        assert!(receive(last, &mut altgr).is_err());
     }
 
     #[test]

@@ -6,7 +6,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::container_sessions::ProfileId;
 
 pub(crate) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(100);
@@ -110,7 +109,9 @@ pub(crate) fn atomic_write(path: &Path, original: Option<&str>, updated: &str) -
     let parent = path
         .parent()
         .ok_or_else(|| invalid("configuration has no parent directory"))?;
-    let temporary = Temporary(parent.join(format!(".profiles-{}.tmp", ProfileId::new()?)));
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let temporary = Temporary(parent.join(format!(".profiles-{:032x}.tmp", u128::from_be_bytes(nonce))));
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)

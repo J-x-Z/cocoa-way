@@ -25,6 +25,24 @@ enum MacGuestTests {
     }
 
     static func run() async throws {
+        var shutdown = VMShutdownLatch()
+        var deliveries = 0
+        do { try shutdown.request { throw WorkerError("rejected") } }
+        catch { /* A rejected delivery must remain retryable. */ }
+        try require(!shutdown.pending, "A failed power request was latched.")
+        shutdown.request { deliveries += 1 }
+        shutdown.observe(.pausing, disconnected: false)
+        shutdown.observe(.running, disconnected: false)
+        shutdown.request { deliveries += 1 }
+        try require(shutdown.pending && deliveries == 1, "Rejected pause lost the pending power request.")
+        shutdown.observe(.paused, disconnected: false)
+        shutdown.observe(.running, disconnected: false)
+        shutdown.request { deliveries += 1 }
+        try require(deliveries == 2, "Confirmed pause and resume did not re-enable shutdown.")
+        shutdown.observe(.paused, disconnected: true)
+        shutdown.request { deliveries += 1 }
+        try require(shutdown.pending && deliveries == 2, "Late pause rearmed shutdown during exit.")
+
         for base in [["--surface-viewer"], ["--surface-viewer", "--clipboard-text"],
                      ["--surface-viewer", "--clipboard-text", "--clipboard-png"]] {
             let plain = SurfaceOptions(base[...])
@@ -61,6 +79,15 @@ enum MacGuestTests {
             try require(SurfaceOptions(invalid[...]) == nil, "Unexpected viewer option accepted.")
         }
         let host = try Host()
+        let unavailable = ["available": false]
+        let probe = ProtocolIO.probeEvent(vz: .success(host), hvf: unavailable, tcg: unavailable)
+        try require(probe["state"] as? String == "ready" &&
+                    (probe["vz"] as? [String: Bool])?["available"] == true &&
+                    probe["min_cpus"] as? Int == host.minCPUs &&
+                    probe["max_cpus"] as? Int == host.maxCPUs &&
+                    probe["min_memory_mib"] as? Int == host.minMiB &&
+                    probe["max_memory_mib"] as? Int == host.maxMiB,
+                    "VZ-only probe lost the verified host limits.")
         let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
             .appendingPathComponent("mac-test-\(UUID().uuidString)", isDirectory: true)
         let fm = FileManager.default

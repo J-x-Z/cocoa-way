@@ -2,9 +2,11 @@ use crate::{
     Buffer, Damage, Error, Key, MAX_BUFFERS, MAX_DEPTH, MAX_LAYERS, MAX_SLOTS, Result, Role,
     Source, State,
 };
-use std::{
+use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    vec,
+    vec::Vec,
 };
 
 const MAX_CALLBACKS: usize = 256;
@@ -518,7 +520,7 @@ impl Scene {
                 role: n.role,
                 parent: n.parent,
                 state: u.state.clone(),
-                damage: std::mem::replace(&mut u.damage, Damage::Pixels(Vec::new())),
+                damage: core::mem::replace(&mut u.damage, Damage::Pixels(Vec::new())),
             });
         }
         self.flights.insert(ticket.serial, flight);

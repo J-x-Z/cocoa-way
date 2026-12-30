@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use cocoa_wayland_lite::{Event, Key, Provider, Turn};
+use cocoa_wayland_lite::{Damage, Event, Key, Provider, Turn};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
@@ -183,15 +183,19 @@ pub struct Pair {
 
 impl Pair {
     pub fn open(enabled: bool, paced: bool) -> Self {
-        Self::start(enabled, paced, false, None)
+        Self::start(enabled, paced, false, None, None)
     }
 
     pub fn interactive() -> Self {
-        Self::start(true, false, true, None)
+        Self::start(true, false, true, None, None)
     }
 
     pub fn scaled() -> Self {
-        Self::start(true, false, true, Some(180))
+        Self::start(true, false, true, Some(180), None)
+    }
+
+    pub fn incremental(allow: fn(Key, Damage) -> bool) -> Self {
+        Self::start(true, true, true, Some(180), Some(allow))
     }
 
     pub fn viewport(&self, wl: &WlSurface) -> WpViewport {
@@ -228,12 +232,20 @@ impl Pair {
         std::mem::take(&mut self.client.pointer)
     }
 
-    fn start(enabled: bool, paced: bool, interactive: bool, scale: Option<u32>) -> Self {
+    fn start(
+        enabled: bool,
+        paced: bool,
+        interactive: bool,
+        scale: Option<u32>,
+        allow: Option<fn(Key, Damage) -> bool>,
+    ) -> Self {
         let (server, peer) = UnixStream::pair().unwrap();
         let sink = Rc::new(RefCell::new(Vec::new()));
         let out = sink.clone();
         let sink_fn = move |e| out.borrow_mut().push(e);
-        let mut provider = if interactive {
+        let mut provider = if let Some(allow) = allow {
+            Provider::incremental(server, allow, sink_fn)
+        } else if interactive {
             Provider::interactive(server, sink_fn)
         } else {
             Provider::events(server, sink_fn)

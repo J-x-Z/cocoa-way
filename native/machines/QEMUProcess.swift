@@ -22,13 +22,29 @@ extension QEMUMachine {
                 args += ["-add-fd", "fd=\(file.handle.fileDescriptor),set=\(index)"]
             }
         }
-        args += ["-drive", "if=pflash,id=firmware,unit=0,file=/dev/fdset/0,format=raw,readonly=on",
+        let media: Removable
+        if selectedMedia?.mode == .dataISO { media = .data }
+        else if attachments.count == 4 { media = .installer(raw: rawInstaller != nil) }
+        else { media = .none }
+        return args + Self.drives(uuid: uuid, media: media)
+    }
+
+    enum Removable { case none, data, installer(raw: Bool) }
+
+    static func drives(uuid: UUID, media: Removable) -> [String] {
+        var args = ["-drive", "if=pflash,id=firmware,unit=0,file=/dev/fdset/0,format=raw,readonly=on",
                  "-drive", "if=pflash,id=variables,unit=1,file=/dev/fdset/1,format=raw",
                  "-drive", "if=none,id=system,file=/dev/fdset/2,format=raw",
                  "-device", "nvme,drive=system,serial=\(uuid.uuidString.prefix(18)),bootindex=2"]
-        if attachments.count == 4 {
-            let media = rawInstaller == nil ? "cdrom" : "disk"
-            args += ["-drive", "if=none,id=install,media=\(media),file=/dev/fdset/3,format=raw,readonly=on",
+        switch media {
+        case .none: break
+        case .data:
+            // Keep NVMe first. A data disc is never the bootindex=1 installer.
+            args += ["-drive", "if=none,id=dataiso,media=cdrom,file=/dev/fdset/3,format=raw,readonly=on",
+                     "-device", "usb-storage,drive=dataiso,bootindex=3"]
+        case .installer(let raw):
+            let kind = raw ? "disk" : "cdrom"
+            args += ["-drive", "if=none,id=install,media=\(kind),file=/dev/fdset/3,format=raw,readonly=on",
                      "-device", "usb-storage,drive=install,bootindex=1"]
         }
         return args
@@ -84,6 +100,7 @@ final class QEMUChild {
         guard !argv.dropLast().contains(nil), env[0] != nil else { throw WorkerError("Out of memory.") }
         try machine.profile.binary.check()
         try machine.rawInstaller?.check()
+        try machine.selectedMedia?.check()
         try check(posix_spawn(&pid, machine.profile.executable, &actions, &attributes, argv, env))
         for stream in streams { try? stream.close() }
     }

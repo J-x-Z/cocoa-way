@@ -6,7 +6,7 @@ if [[ $# != 1 || -z "${1:-}" ]]; then
     exit 2
 fi
 
-root="$(cd "$(dirname "$0")/.." && pwd -P)"
+root="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)"
 src="$root/native/machines"
 output="$1"
 if [[ "$output" != /* ]]; then
@@ -16,7 +16,12 @@ cache="${SWIFT_MODULE_CACHE_PATH:-$root/target/vm-helper-module-cache}"
 mkdir -p "$(dirname "$output")" "$cache"
 export CLANG_MODULE_CACHE_PATH="$cache"
 
-xcrun --sdk macosx swiftc -O -target "$(uname -m)-apple-macosx13.0" \
+# Machine.swift rejects a translated VM process, even in a Rosetta shell.
+arch=$(uname -m)
+if [[ "$arch" == x86_64 && $(/usr/sbin/sysctl -in sysctl.proc_translated 2>/dev/null || true) == 1 ]]; then
+    arch=arm64
+fi
+xcrun --sdk macosx swiftc -O -target "${arch}-apple-macosx13.0" \
     -module-cache-path "$cache" -module-name CocoaWayVM -no-stdlib-rpath \
     -framework Virtualization -framework AppKit -framework Security \
     "$src"/*.swift "$root/native/guest"/*.swift -o "$output"

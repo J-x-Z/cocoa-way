@@ -7,6 +7,13 @@ publish = false
 
 [workspace]
 
+[lib]
+path = "current/lib.rs"
+
+[[test]]
+name = "relative"
+path = "current/relative_test.rs"
+
 [features]
 app-slot = ["cocoa-way-core/app-slot", "rustix/time"]
 panel-keymap = []

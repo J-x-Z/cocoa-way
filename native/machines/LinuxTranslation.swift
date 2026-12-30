@@ -4,7 +4,7 @@ import Virtualization
 enum LinuxTranslation {
     private static let tag = "rosetta"
 
-    private static func makeShare() throws -> VZDirectoryShare {
+    private static func makeShare(probing: Bool = false) throws -> VZDirectoryShare {
         #if arch(arm64)
         guard VZVirtualMachine.isSupported else {
             throw WorkerError("Linux x86_64 translation is unavailable because virtualization is not supported.")
@@ -25,6 +25,7 @@ enum LinuxTranslation {
         do {
             return try VZLinuxRosettaDirectoryShare()
         } catch {
+            if probing { throw WorkerError("The Linux x86_64 translation runtime is unavailable.") }
             throw WorkerError("The Linux x86_64 translation runtime is unavailable. \(error.localizedDescription)")
         }
         #else
@@ -35,7 +36,7 @@ enum LinuxTranslation {
     static func capability() -> [String: Any] {
         do {
             // Check the runtime without attaching it to any VM or requesting installation.
-            _ = try makeShare()
+            _ = try makeShare(probing: true)
             return ["available": true, "tag": tag,
                     "reason": "Linux x86_64 user-space translation is available. Guest setup is required."]
         } catch {

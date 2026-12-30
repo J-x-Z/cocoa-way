@@ -78,6 +78,120 @@ fn check(gpu: &mut MetalReceiver, image: &Image, work: bool) {
     }
 }
 
+#[cfg(feature = "late-latch")]
+#[test]
+fn deferred_full_images_preserve_the_latest_base_and_rebase_patches() {
+    use cocoa_way_surface_metal::{FrameLatch, LatchPoll};
+    let mut gpu = MetalReceiver::new().unwrap();
+    gpu.prepare_present().unwrap();
+    let mut latch = FrameLatch::default();
+    let mut f = Fixture::new(30, 19, Format::Xrgb8888);
+    const LEN: usize = 30 * 19 * 4;
+    let full = || Damage::Full;
+    let first = f.update(&full(), vec![11; LEN]);
+    assert!(!latch.offer(&gpu, first, &mut full(), true).unwrap());
+    gpu.submit(first, &full()).unwrap();
+    check(&mut gpu, first, true);
+
+    let second = f.update(&full(), vec![20; LEN]);
+    assert!(latch.offer(&gpu, second, &mut full(), true).unwrap());
+    let third = f.update(&full(), vec![30; LEN]);
+    assert!(latch.offer(&gpu, third, &mut full(), true).unwrap());
+    assert!(latch.offer(&gpu, third, &mut full(), true).is_err());
+    assert_eq!(latch.poll(&mut gpu).unwrap(), LatchPoll::Ready);
+    check(&mut gpu, third, true);
+    assert_eq!(latch.poll(&mut gpu).unwrap(), LatchPoll::Ready);
+    assert_eq!(
+        (latch.uploaded, latch.coalesced, latch.staged_bytes),
+        (1, 1, LEN as u64)
+    );
+
+    let next = f.update(&full(), vec![40; LEN]);
+    assert!(latch.offer(&gpu, next, &mut full(), true).unwrap());
+    let held = next.lease();
+    let base = next.bytes().as_ptr();
+    let mut patch = Damage::Pixels(vec![Rect {
+        x: 3,
+        y: 2,
+        w: 5,
+        h: 4,
+    }]);
+    let patched = f.update(&patch, vec![51; 80]);
+    assert_eq!(base, patched.bytes().as_ptr());
+    assert!(held.acquire().is_none());
+    assert_eq!(latch.poll(&mut gpu).unwrap(), LatchPoll::AwaitUpdate);
+    assert!(!latch.offer(&gpu, patched, &mut patch, false).unwrap());
+    assert_eq!(patch, Damage::Full);
+    assert_eq!(latch.rebased, 1);
+    gpu.submit(patched, &patch).unwrap();
+    check(&mut gpu, patched, true);
+    let mut last = Damage::Pixels(vec![Rect {
+        x: 2,
+        y: 3,
+        w: 1,
+        h: 1,
+    }]);
+    let tail = f.update(&last, vec![88; 4]);
+    assert!(latch.offer(&gpu, tail, &mut last, true).unwrap());
+    let both = tail.lease().acquire().unwrap();
+    let mut overlap = Damage::Pixels(vec![Rect {
+        x: 2,
+        y: 3,
+        w: 1,
+        h: 1,
+    }]);
+    let final_image = f.update(&overlap, vec![99; 4]);
+    assert_eq!(both.bytes()[(3 * 30 + 2) * 4], 88);
+    assert!(latch.offer(&gpu, final_image, &mut overlap, true).unwrap());
+    assert_eq!(latch.poll(&mut gpu).unwrap(), LatchPoll::Ready);
+    assert_eq!(
+        latch.staged_bytes,
+        LEN as u64
+            + if cocoa_way_kernels::engine() == "rust" {
+                8
+            } else {
+                4
+            }
+    );
+    check(&mut gpu, final_image, true);
+    // Both packets update the same sub-viewport. Their sum exceeds a
+    // complete image, but the union does not.
+    let before = latch.staged_bytes;
+    let viewport = Rect {
+        x: 1,
+        y: 2,
+        w: 28,
+        h: 16,
+    };
+    for byte in [22, 33] {
+        let mut patch = Damage::Pixels(vec![viewport]);
+        let next = f.update(&patch, vec![byte; 28 * 16 * 4]);
+        assert!(latch.offer(&gpu, next, &mut patch, true).unwrap());
+    }
+    assert_eq!(latch.poll(&mut gpu).unwrap(), LatchPoll::Ready);
+    assert_eq!(
+        latch.staged_bytes - before,
+        if cocoa_way_kernels::engine() == "rust" {
+            LEN as u64
+        } else {
+            28 * 16 * 4
+        }
+    );
+    check(&mut gpu, f.rx.image(f.commit.surface).unwrap(), true);
+    let mut end = Damage::Full;
+    assert!(
+        latch
+            .offer(&gpu, f.update(&end, vec![9; LEN]), &mut end, true)
+            .unwrap()
+    );
+    latch.clear();
+    assert_eq!(latch.abandoned, 1);
+    assert_eq!(
+        latch.offered,
+        latch.coalesced + latch.uploaded + latch.rebased + latch.abandoned
+    );
+}
+
 #[cfg(feature = "present")]
 #[test]
 fn sibling_windows_keep_independent_rasters_without_display_ticks() {
@@ -176,6 +290,34 @@ fn xrgb_partial_and_queued_updates() {
     }]);
     let image = f.update(&last, vec![15, 207, 1, 128]);
     assert_eq!(gpu.submit(image, &last).unwrap().uploaded_bytes, 4);
+    check(&mut gpu, image, true);
+}
+
+#[test]
+fn overlapping_damage_stages_the_final_image_once() {
+    let mut gpu = MetalReceiver::new().unwrap();
+    let mut f = Fixture::new(40, 20, Format::Xrgb8888);
+    let first = f.update(&Damage::Full, vec![0; 40 * 20 * 4]);
+    gpu.submit(first, &Damage::Full).unwrap();
+    check(&mut gpu, first, true);
+
+    let a = Rect {
+        x: 4,
+        y: 3,
+        w: 10,
+        h: 5,
+    };
+    let b = Rect { x: 10, ..a };
+    let patches = Damage::Pixels(vec![a, b]);
+    let pixels = [[1, 2, 3, 0].repeat(50), [4, 5, 6, 0].repeat(50)].concat();
+    let image = f.update(&patches, pixels);
+    let submit = gpu.submit(image, &patches).unwrap();
+    let width = if cocoa_way_kernels::engine() == "rust" {
+        20
+    } else {
+        16
+    };
+    assert_eq!(submit.uploaded_bytes, width * 5 * 4);
     check(&mut gpu, image, true);
 }
 

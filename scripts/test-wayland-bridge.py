@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = runpy.run_path(str(ROOT / "tests/surface/vm/terminal_pairs.py"))
 PAIRS = TERMINAL["PAIRS"]
 TARGET = ROOT / "target"
-PROBE = TARGET / "lite-provider"
+# Keep the pre-pointer-frame provider reproducible for earlier guest runs.
+PROBE = TARGET / "lite-provider-next"
 CRATE = ROOT / "graphics/wayland-lite"
 ARCH = "aarch64-unknown-linux-musl"
 FIELDS = ("events", "replaced", "withheld_ns", "metadata_wire_bytes", "acks_wire_bytes",

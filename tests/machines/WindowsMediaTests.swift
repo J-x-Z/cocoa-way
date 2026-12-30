@@ -45,6 +45,52 @@ private extension Data {
 }
 
 // Small, deterministic on-disc structures, not bootable Windows images.
+private func dataDisc() -> Data {
+    var iso = Data(count: 32 * sector)
+    func big(_ i: Int, _ value: Int, _ width: Int) {
+        for j in 0..<width { iso[i + width - 1 - j] = UInt8(truncatingIfNeeded: value >> (8 * j)) }
+    }
+    func both(_ i: Int, _ value: Int, _ width: Int = 2) {
+        iso.put(i, value, width)
+        big(i + width, value, width)
+    }
+    let p = 16 * sector, root = 20 * sector
+    iso.descriptor(16, 1)
+    iso.descriptor(17, 255)
+    both(p + 80, 32, 4)
+    both(p + 120, 1)
+    both(p + 124, 1)
+    both(p + 128, sector)
+    both(p + 132, 10, 4)
+    iso.put(p + 140, 18, 4)
+    big(p + 148, 19, 4)
+    iso[p + 881] = 1
+    iso[18 * sector] = 1
+    iso.put(18 * sector + 2, 20, 4)
+    iso.put(18 * sector + 6, 1)
+    iso[19 * sector] = 1
+    big(19 * sector + 2, 20, 4)
+    big(19 * sector + 6, 1, 2)
+    for i in [p + 156, root, root + 34] {
+        iso[i] = 34
+        both(i + 2, 20, 4)
+        both(i + 10, sector, 4)
+        iso[i + 25] = 2
+        both(i + 28, 1)
+        iso[i + 32] = 1
+    }
+    iso[root + 67] = 1
+    let file = root + 68
+    iso[file] = 40
+    both(file + 2, 21, 4)
+    both(file + 10, 3, 4)
+    both(file + 28, 1)
+    iso[file + 32] = 7
+    iso.text(file + 33, "A.BIN;1")
+    iso.text(21 * sector, "ABC")
+    return iso
+}
+
 private func torito(_ machine: Int, section: Bool = false, bits: Int = 12) -> Data {
     let sectors = bits == 12 ? 64 : (bits == 16 ? 5000 : 66080)
     var data = Data(count: image + sectors * 512)
@@ -216,10 +262,10 @@ enum WindowsMediaTests {
                 let path = URL(fileURLWithPath: args[2], isDirectory: false).path
                 let file = try BundleFile(path)
                 print(try WindowsMedia.architecture(file) ?? "unknown")
-            } else if args.count == 1 {
-                try fixtures()
+            } else if args.count == 1 || (args.count == 2 && args[1] == "--selected-media") {
+                try fixtures(selectionOnly: args.count == 2)
             } else {
-                throw WorkerError("Usage: WindowsMediaTests [--inspect PATH]")
+                throw WorkerError("Usage: WindowsMediaTests [--inspect PATH | --selected-media]")
             }
         } catch {
             FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -262,7 +308,7 @@ enum WindowsMediaTests {
     }
     #endif
 
-    private static func rawFixtures(in folder: URL) throws -> Int {
+    private static func rawFixtures(in folder: URL, disk: BundleFile) throws -> Int {
         let url = folder.appendingPathComponent("Windows,snapshot=on.RAW")
         let writer = try BundleFile(url.path, flags: O_RDWR | O_CREAT | O_EXCL)
         let start = 2048 * 512
@@ -356,11 +402,20 @@ enum WindowsMediaTests {
                   let raw = try WindowsMedia.rejectMismatch(file, expected: expected),
                   try file.handle.offset() == 37 else { throw WorkerError("Invalid raw \(expected) probe.") }
             count += 1
+            func select(windows: Bool) throws -> SelectedMedia {
+                let token = try SelectedMedia.version(dup(file.handle.fileDescriptor), mode: .installerOnce)
+                return try SelectedMedia(grant: .init(mode: .installerOnce, token: token),
+                                         excluding: disk, installer: nil, arch: expected, windows: windows)
+            }
+            try rejects("Linux raw installer") { _ = try select(windows: false) }
+            let once = try select(windows: true)
+            guard once.rawInstaller != nil else { throw WorkerError("Missing one-time setup disk.") }
             try rejects("wrong profile \(other)") { try WindowsMedia.rejectMismatch(file, expected: other) }
             try rejects("system disk alias") { try raw.check(excluding: writer) }
             try rejects("writable descriptor") { _ = try WindowsMedia.architecture(writer) }
             try put(440, 1)
             try rejects("same-size modification") { try raw.check() }
+            try rejects("one-time setup disk changed") { try once.check() }
             try writer.handle.truncate(atOffset: UInt64(bytes - 512))
             try rejects("size change") { try raw.check() }
             try invalid("truncated partition")
@@ -437,14 +492,81 @@ enum WindowsMediaTests {
         return count
     }
 
-    private static func fixtures() throws {
+    private static func fixtures(selectionOnly: Bool) throws {
         let fm = FileManager.default
         let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
             .appendingPathComponent("fixtures-" + UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: folder) }
-        let rawCount = try rawFixtures(in: folder)
         let url = folder.appendingPathComponent("Windows11_arm64_x64.iso")
+        let diskURL = folder.appendingPathComponent("system.raw")
+        try Data(count: sector).write(to: diskURL)
+        let disk = try BundleFile(diskURL.path, flags: O_RDWR)
+        func mount(_ data: Data, sameDisk: Bool = false, sameInstaller: Bool = false,
+                   mode: SelectedMedia.Mode = .dataISO, arch: String = "arm64",
+                   windows: Bool = false) throws -> SelectedMedia {
+            try data.write(to: url)
+            let source = try BundleFile(url.path)
+            let fd = dup(source.handle.fileDescriptor)
+            guard fd >= 3 else { throw WorkerError("Missing test descriptor.") }
+            let token = try SelectedMedia.version(fd, mode: mode)
+            let verb = mode == .dataISO ? "--run-data-iso-v1" : "--run-installer-once-v1"
+            let options = windows ? [arch == "arm64" ? "--windows-hvf" : "--windows-tcg"] : []
+            guard let grant = try SelectedMedia.Grant.parse([verb, "bundle", "id"] + options + [token]),
+                  grant.mode == mode else { throw WorkerError("Missing media grant.") }
+            return try SelectedMedia(grant: grant, excluding: sameDisk ? source : disk,
+                                     installer: sameInstaller ? url.path : nil, arch: arch, windows: windows)
+        }
+        func reject(_ name: String, _ test: () throws -> Void) throws {
+            do { try test() } catch is WorkerError { return }
+            throw WorkerError("Unexpectedly accepted media: \(name)")
+        }
+        let plain = dataDisc()
+        try reject("same system disk") { _ = try mount(plain, sameDisk: true) }
+        try reject("configured installer") { _ = try mount(plain, sameInstaller: true) }
+        do {
+            let attached = try mount(plain)
+            try attached.check()
+            let fd = attached.file.handle.fileDescriptor
+            let stale = try SelectedMedia.version(fd)
+            guard fcntl(fd, F_GETFD) & FD_CLOEXEC != 0 else { throw WorkerError("Inheritable ISO descriptor.") }
+            let writer = try BundleFile(url.path, flags: O_RDWR)
+            try reject("writable descriptor") { _ = try SelectedMedia.version(writer.handle.fileDescriptor) }
+            try writer.handle.truncate(atOffset: 4096)
+            try reject("length changed") { try attached.check() }
+            try reject("stale grant") { _ = try SelectedMedia.descriptor(stale) }
+        }
+        for (offset, byte) in [(510, 85), (16 * sector + 87, 33), (17 * sector, 0),
+                               (18 * sector + 2, 22), (20 * sector, 33), (20 * sector + 70, 33)] {
+            var malformed = plain
+            malformed[offset] = UInt8(byte)
+            try reject("malformed at \(offset)") { _ = try mount(malformed) }
+        }
+        var outside = plain
+        outside[20 * sector + 70] = 32
+        outside[20 * sector + 77] = 32
+        try reject("file beyond volume") { _ = try mount(outside) }
+        try reject("boot disc") { _ = try mount(torito(arm)) }
+        try reject("data as installer") { _ = try mount(plain, mode: .installerOnce) }
+        try reject("installer is system disk") { _ = try mount(torito(arm), sameDisk: true, mode: .installerOnce) }
+        try reject("wrong EFI") { _ = try mount(torito(x64), mode: .installerOnce) }
+        try mount(torito(x64), mode: .installerOnce, arch: "x86_64", windows: true).check()
+        do {
+            let once = try mount(torito(arm), sameInstaller: true, mode: .installerOnce)
+            let token = try SelectedMedia.version(once.file.handle.fileDescriptor, mode: .installerOnce)
+            for flag in ["--macos", "--installer", "--guest-tools", "--surface-viewer", "--windows-diagnostics"] {
+                try reject(flag) {
+                    _ = try SelectedMedia.Grant.parse(["--run-installer-once-v1", "bundle", "id", flag, token])
+                }
+            }
+            try plain.write(to: url, options: .atomic)
+            try reject("replaced one-time installer") { try once.check() }
+        }
+        if selectionOnly {
+            print("One-time installer and data ISO checks passed.")
+            return
+        }
+        let rawCount = try rawFixtures(in: folder, disk: disk)
         var count = 0
         func expect(_ name: String, _ data: Data, _ expected: String? = nil) throws {
             try data.write(to: url)
@@ -537,6 +659,7 @@ enum WindowsMediaTests {
         var marker = Data(count: 64 * 1024)
         marker.text(32769, "CD001")
         try expect("QEMUChecks marker", marker)
+        try reject("signature only") { _ = try mount(marker) }
         try BundleFile(url.path).checkInstaller()
         marker.text(512, "EFI/BOOT/BOOTAA64.EFI BOOTX64.EFI")
         marker.loader(4096, machine: x64)

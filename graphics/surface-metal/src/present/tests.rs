@@ -77,6 +77,11 @@ fn upload(
     size: Size,
     pixels: &[[u8; 4]],
 ) -> Result<Submission> {
+    let (rx, surface) = raster(serial, size, pixels);
+    gpu.submit(rx.image(surface).unwrap(), &Damage::Full)
+}
+
+fn raster(serial: u64, size: Size, pixels: &[[u8; 4]]) -> (Receiver, Key) {
     let mut rx = Receiver::new(1, 4 << 20).unwrap();
     let surface = Key::new(1, 1).unwrap();
     rx.create(surface, Source::Wayland).unwrap();
@@ -97,7 +102,134 @@ fn upload(
         .unwrap()
         .accept(pixels.concat())
         .unwrap();
-    gpu.submit(rx.image(surface).unwrap(), &Damage::Full)
+    (rx, surface)
+}
+
+// Occupy every slot without racing GPU completion. Never commit or wait on
+// these placeholders; restore the original slots before encoding/readback.
+fn saturated(gpu: &mut MetalReceiver, poll: impl FnOnce(&mut MetalReceiver)) {
+    let saved = std::mem::take(&mut gpu.slots);
+    for slot in &mut gpu.slots {
+        slot.command = Some(gpu.queue.commandBuffer().unwrap());
+    }
+    poll(gpu);
+    gpu.slots = saved;
+}
+
+const ROW: Size = Size { w: 3, h: 1 };
+const INITIAL: [[u8; 4]; 3] = [[10, 20, 30, 255]; 3];
+const PATCHED: [[u8; 4]; 3] = [INITIAL[0], [90, 55, 4, 255], INITIAL[2]];
+
+fn patch(x: i32) -> Damage {
+    Damage::Pixels(vec![Rect {
+        x,
+        y: 0,
+        w: 1,
+        h: 1,
+    }])
+}
+
+#[test]
+fn ordered_retry_preserves_dirty_base() {
+    let mut gpu = MetalReceiver::new().unwrap();
+    upload(&mut gpu, 1, ROW, &INITIAL).unwrap();
+    let original = gpu.frame.as_ref().unwrap().texture.clone();
+    let (rx, key) = raster(5, ROW, &PATCHED);
+    let image = rx.image(key).unwrap();
+    let mut token = UploadRetry::default();
+    saturated(&mut gpu, |gpu| {
+        for _ in 0..2 {
+            assert!(
+                gpu.poll_ordered(image, &patch(1), &mut token)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(gpu.serial, 1);
+        }
+    });
+    let done = gpu
+        .poll_ordered(image, &patch(1), &mut token)
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.serial, done.uploaded_bytes), (5, 4));
+    assert!(std::ptr::eq(
+        &*original,
+        &*gpu.frame.as_ref().unwrap().texture
+    ));
+    assert_eq!(gpu.readback_blocking().unwrap().bgra, PATCHED.concat());
+}
+
+#[test]
+fn ordered_retry_replacement_forces_full() {
+    let gpu = MetalReceiver::new().unwrap();
+    let (rx, key) = raster(5, ROW, &PATCHED);
+    let first = rx.image(key).unwrap();
+    let changed = [[1, 2, 3, 255], PATCHED[1], PATCHED[2]];
+    let (other, _) = raster(5, ROW, &changed);
+    // In-place patch application can advance the serial without moving the Vec.
+    let skipped = Raster {
+        serial: 6,
+        ..first.into()
+    };
+    for (image, damage, abandon) in [
+        (skipped, patch(1), false),
+        (other.image(key).unwrap().into(), patch(1), false),
+        (first.into(), patch(0), false),
+        (first.into(), patch(1), true),
+    ] {
+        let mut target = gpu.sibling().unwrap();
+        upload(&mut target, 1, ROW, &INITIAL).unwrap();
+        let mut token = UploadRetry::default();
+        saturated(&mut target, |target| {
+            assert!(
+                target
+                    .poll_ordered(first, &patch(1), &mut token)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        if abandon {
+            token = UploadRetry::default();
+        }
+        let done = target
+            .try_upload(image, &damage, Some(&mut token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.uploaded_bytes, image.bytes.len());
+        assert_eq!(target.readback_blocking().unwrap().bgra, image.bytes);
+    }
+}
+
+#[test]
+fn ordered_retry_cannot_change_public_submit_contract() {
+    let mut gpu = MetalReceiver::new().unwrap();
+    let (rx, key) = raster(5, ROW, &PATCHED);
+    let image = rx.image(key).unwrap();
+    upload(&mut gpu, 1, ROW, &INITIAL).unwrap();
+    saturated(&mut gpu, |gpu| {
+        assert_eq!(
+            gpu.submit(image, &patch(1)).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    });
+    assert_eq!(
+        gpu.readback_blocking().unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(gpu.submit(image, &patch(1)).unwrap().uploaded_bytes, 12);
+
+    let (next, _) = raster(6, ROW, &INITIAL);
+    let image = next.image(key).unwrap();
+    let mut token = UploadRetry::default();
+    saturated(&mut gpu, |gpu| {
+        assert!(
+            gpu.poll_ordered(image, &patch(1), &mut token)
+                .unwrap()
+                .is_none()
+        );
+    });
+    assert_eq!(gpu.submit(image, &patch(1)).unwrap().uploaded_bytes, 12);
+    assert_eq!(gpu.readback_blocking().unwrap().bgra, INITIAL.concat());
 }
 
 fn target(gpu: &MetalReceiver, w: usize, h: usize) -> Metal<dyn MTLTexture> {

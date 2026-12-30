@@ -4,7 +4,7 @@ mod client;
 mod viewport;
 
 use client::{BG, Pair};
-use cocoa_wayland_lite::Event;
+use cocoa_wayland_lite::{Damage, Event};
 use std::os::unix::fs::FileExt;
 use wayland_client::protocol::{
     wl_subcompositor::Error as SubError, wl_subsurface::Error as StackError,
@@ -14,6 +14,87 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::Error as WmError;
 const R: u32 = 0xffff0000;
 const G: u32 = 0xff00ff00;
 const B: u32 = 0xff0000ff;
+
+#[test]
+fn packed_root_damage_survives_release_and_later_composition() {
+    let mut p = Pair::incremental(|_, _| true);
+    let root = p.top();
+    root.wl.frame(&p.q, "patch");
+    root.wl.damage_buffer(1, 0, 1, 2);
+    let (id, file) = p.paint(&root.wl, 3, &[BG, 0x8012ff34, BG, BG, G, BG]);
+    let events = p.sync();
+    let [Event::Attached(f)] = &events[..] else {
+        panic!("expected one patch: {events:?}");
+    };
+    assert_eq!(f.key, root.key);
+    assert_eq!((f.width, f.height), (3, 2));
+    assert!(f.packed_damage && f.viewport.is_none());
+    assert_eq!(
+        f.damage,
+        Some(Damage {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        })
+    );
+    assert_eq!(f.pixels, client::argb(&[0x80128034, G]));
+    assert_eq!(p.releases(id), 1);
+    file.write_all_at(&[0; 24], 0).unwrap();
+    assert!(p.done().is_empty());
+    assert!(p.provider.frame_ready(root.key).unwrap());
+    assert!(!p.provider.frame_ready(root.key).unwrap());
+    assert!(p.sync().is_empty());
+    assert_eq!(p.done(), ["patch"]);
+
+    let (child, _) = p.child(&root);
+    p.paint(&child.wl, 1, &[B]);
+    root.wl.commit();
+    p.image(&root, [B, 0x80128034, BG, BG, G, BG]);
+    assert_eq!(p.releases(id), 1);
+}
+
+#[test]
+fn queue_refusal_and_child_transitions_require_a_complete_root() {
+    let mut p = Pair::incremental(|_, d| d.x != 0);
+    let root = p.top();
+    root.wl.damage_buffer(0, 0, 1, 1);
+    p.paint(&root.wl, 3, &[R, BG, BG, BG, BG, BG]);
+    p.image(&root, [R, BG, BG, BG, BG, BG]);
+
+    let (child, role) = p.child(&root);
+    p.paint(&child.wl, 1, &[B]);
+    root.wl.damage_buffer(1, 0, 1, 1);
+    p.paint(&root.wl, 3, &[R, G, BG, BG, BG, BG]);
+    p.image(&root, [B, G, BG, BG, BG, BG]);
+
+    // Unlink and attach in the same dispatch: the receiver still sees blue.
+    role.destroy();
+    root.wl.damage_buffer(2, 1, 1, 1);
+    p.paint(&root.wl, 3, &[R, G, BG, BG, BG, R]);
+    p.image(&root, [R, G, BG, BG, BG, R]);
+}
+
+#[test]
+fn changing_or_removing_a_viewport_cannot_forward_source_damage() {
+    let mut p = Pair::incremental(|_, _| true);
+    let root = p.top();
+    let view = p.viewport(&root.wl);
+    view.set_source(1., 0., 1., 2.);
+    root.wl.damage_buffer(1, 0, 1, 1);
+    p.paint(&root.wl, 3, &[BG, R, BG, BG, BG, BG]);
+    let events = p.sync();
+    let [Event::Attached(f)] = &events[..] else {
+        panic!("expected one projected image: {events:?}");
+    };
+    assert!(!f.packed_damage && f.viewport.is_some());
+    assert_eq!(f.pixels, client::argb(&[R, BG]));
+
+    view.destroy();
+    root.wl.damage_buffer(2, 1, 1, 1);
+    p.paint(&root.wl, 3, &[BG, R, BG, BG, BG, G]);
+    p.image(&root, [BG, R, BG, BG, BG, G]);
+}
 
 #[test]
 fn stationary_pointer_gets_motion_when_origin_changes_even_during_grab() {

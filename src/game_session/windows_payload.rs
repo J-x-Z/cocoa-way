@@ -1,0 +1,955 @@
+//! Offline CWA1 input for the private Proton launcher. Only owner-selected inputs.
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{File, Metadata};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+#[path = "asset_pick.rs"]
+pub(crate) mod assets;
+#[path = "windows_payload/catalog.rs"]
+mod catalog;
+
+const ENTRY: &str = "game.exe";
+const MAX_FILES: usize = 2048;
+pub(crate) const MAX_DATA_FILES: usize = MAX_FILES - 1;
+pub(crate) const MAX_BYTES: u64 = 512 << 20;
+const HEADER: u64 = 4 + 4 + 64;
+const CHANGED: &str = "A selected game file changed while packaging.";
+const BAD_PATH: &str = "Invalid or conflicting Windows asset path.";
+const BAD_ASSET: &str = "Select data files only, not executables or runtime overrides.";
+const BAD_PE: &str = "Select a local x64 PE32+ Windows application.";
+const BAD_SDL: &str = "Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE.";
+
+#[derive(serde::Deserialize)]
+struct SdlPin<'a> {
+    bytes: u64,
+    sha256: &'a str,
+}
+
+// A whole relative name, not a basename. Folder walks still use valid_path.
+fn sdl_pin(name: &str) -> Option<&'static SdlPin<'static>> {
+    static SDL: std::sync::LazyLock<std::collections::BTreeMap<&str, SdlPin<'static>>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../native/guest/proton/sdl_pins.json"))
+                .expect("bundled SDL inventory")
+        });
+    SDL.iter()
+        .find(|(file, _)| name.eq_ignore_ascii_case(file))
+        .map(|(_, pin)| pin)
+}
+
+#[allow(dead_code)] // Used by the panel after an individual file or directory pick.
+pub(crate) fn allowed_asset_mode(name: &Path, mode: u32) -> bool {
+    mode & 0o111 == 0 || name.to_str().and_then(sdl_pin).is_some()
+}
+
+pub(crate) struct Package {
+    pub(crate) input: File,
+    pub(crate) sha256: String,
+    pub(crate) bytes: u64,
+}
+
+fn require(ok: bool, message: &'static str) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(message))
+    }
+}
+
+fn safe_component(part: &str) -> bool {
+    if !(1..=96).contains(&part.len())
+        || !part.as_bytes()[0].is_ascii_alphanumeric() && !part.starts_with('_')
+        || part.ends_with([' ', '.'])
+        || !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_. ()+-".contains(&b))
+    {
+        return false;
+    }
+    let lower = part.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap().trim_end();
+    !matches!(stem, "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+        )
+        && !lower.contains(".dll.")
+        && !lower.contains(".exe.")
+}
+
+fn valid_part(part: &str) -> bool {
+    safe_component(part) && data_name(&part.to_ascii_lowercase())
+}
+
+fn data_name(name: &str) -> bool {
+    !matches!(
+        name,
+        "proton"
+            | "wine"
+            | "wine64"
+            | "wineserver"
+            | "dxvk.conf"
+            | "vkd3d.conf"
+            | "game.exe.config"
+            | "game.exe.manifest"
+    ) && !name.contains(".so.")
+        && !matches!(
+            name.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "exe"
+                    | "com"
+                    | "bat"
+                    | "cmd"
+                    | "drv"
+                    | "sys"
+                    | "py"
+                    | "pyd"
+                    | "pyc"
+                    | "so"
+                    | "dylib"
+                    | "ocx"
+                    | "cpl"
+                    | "scr"
+                    | "pif"
+                    | "msi"
+                    | "msix"
+                    | "dll"
+                    | "asi"
+                    | "msp"
+                    | "ps1"
+                    | "vbs"
+                    | "vbe"
+                    | "wsf"
+                    | "wsh"
+                    | "js"
+                    | "jse"
+                    | "hta"
+                    | "lnk"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "jar"
+            )
+        )
+}
+
+fn valid_path(name: &str) -> bool {
+    (1..=180).contains(&name.len())
+        && name.split('/').count() <= 12
+        && name.split('/').all(valid_part)
+}
+
+fn arguments(argv: &[String]) -> io::Result<()> {
+    require(
+        argv.len() <= 64
+            && argv.iter().all(|a| {
+                (1..=512).contains(&a.len()) && a.bytes().all(|b| (32..=126).contains(&b))
+            })
+            && argv.iter().map(|a| a.len() + 1).sum::<usize>() <= 8192,
+        "Invalid Windows application arguments.",
+    )
+}
+
+fn check_tree(files: &BTreeSet<&str>, cwd: &str) -> io::Result<()> {
+    let mut dirs = BTreeSet::new();
+    for name in files {
+        for (i, _) in name.match_indices('/') {
+            dirs.insert(&name[..i]);
+            require(dirs.len() <= MAX_FILES, BAD_PATH)?;
+        }
+    }
+    require(cwd == "." || dirs.contains(cwd), BAD_PATH)?;
+    let mut folded = BTreeSet::new();
+    for name in files.iter().chain(&dirs) {
+        require(folded.insert(name.to_ascii_lowercase()), BAD_PATH)?;
+    }
+    Ok(())
+}
+
+fn inventory<'a>(assets: &'a [PathBuf], argv: &[String]) -> io::Result<BTreeSet<&'a str>> {
+    arguments(argv)?;
+    require(
+        assets.len() < MAX_FILES,
+        "Too many Windows application files.",
+    )?;
+    let mut files = BTreeSet::from([ENTRY]);
+    for asset in assets {
+        // Validate the raw spelling before Path components can normalize it.
+        let name = asset.to_str().ok_or_else(|| io::Error::other(BAD_PATH))?;
+        require(
+            (valid_path(name) || sdl_pin(name).is_some()) && files.insert(name),
+            BAD_PATH,
+        )?;
+    }
+    check_tree(&files, ".")?;
+    Ok(files)
+}
+
+fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // All lookups are single components relative to an already-open directory.
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o400 as libc::c_int) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor, owned only by this File.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn directory(base: &File, path: &Path) -> io::Result<File> {
+    let mut dir = base.try_clone()?;
+    for part in path.components() {
+        let name = CString::new(part.as_os_str().as_bytes())?;
+        dir = open_at(&dir, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    }
+    Ok(dir)
+}
+
+fn local(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: fstatfs initializes fs on success.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        require(
+            unsafe { fs.assume_init() }.f_flags & libc::MNT_LOCAL as u32 != 0,
+            "Select files on a local volume.",
+        )?;
+    }
+    Ok(())
+}
+
+fn stat_at(dir: &File, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstatat initializes stat on success and never follows the leaf.
+    let result = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn same_id(meta: &Metadata, named: &libc::stat) -> bool {
+    meta.dev() as libc::dev_t == named.st_dev && meta.ino() == named.st_ino as u64
+}
+
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mode() == b.mode()
+        && a.nlink() == b.nlink()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+enum Layout<'a> {
+    Selected { leaf: &'a OsStr, dx12: bool },
+    Catalog(&'a catalog::Book),
+}
+
+impl Layout<'_> {
+    fn entry(&self) -> &str {
+        match self {
+            Self::Selected { .. } => ENTRY,
+            Self::Catalog(book) => &book.entry,
+        }
+    }
+
+    fn pin(&self, name: &str) -> io::Result<Option<(u64, &str)>> {
+        Ok(match self {
+            Self::Selected { .. } => sdl_pin(name).map(|pin| (pin.bytes, pin.sha256)),
+            Self::Catalog(book) => {
+                let pin = book
+                    .files
+                    .get(name)
+                    .ok_or_else(|| io::Error::other(BAD_PATH))?;
+                Some((pin.bytes, pin.sha256.as_str()))
+            }
+        })
+    }
+
+    fn binary(&self, name: &str) -> bool {
+        match self {
+            Self::Selected { .. } => name == ENTRY || sdl_pin(name).is_some(),
+            Self::Catalog(_) => catalog::binary(name),
+        }
+    }
+}
+
+fn source(root: &File, layout: &Layout<'_>, name: &str) -> io::Result<(File, Metadata)> {
+    let path = match layout {
+        Layout::Selected { leaf, .. } if name == ENTRY => Path::new(leaf),
+        _ => Path::new(name),
+    };
+    let dir = directory(root, path.parent().unwrap())?;
+    let leaf = CString::new(path.file_name().unwrap().as_bytes())?;
+    let before = stat_at(&dir, &leaf)?;
+    require(
+        before.st_mode & libc::S_IFMT == libc::S_IFREG && before.st_nlink == 1,
+        "Select regular files without links.",
+    )?;
+    let file = open_at(&dir, &leaf, libc::O_RDONLY)?;
+    let meta = file.metadata()?;
+    require(
+        meta.is_file() && meta.nlink() == 1 && same_id(&meta, &before),
+        CHANGED,
+    )?;
+    local(&file)?;
+    require(meta.mode() & 0o111 == 0 || layout.binary(name), BAD_ASSET)?;
+    Ok((file, meta))
+}
+
+fn check_pe(layout: &Layout<'_>, file: &File, base: u64, size: u64) -> io::Result<()> {
+    let (machine, magic, minimum, error) = match layout {
+        Layout::Selected { .. } => (0x8664, 0x20b, 112, BAD_PE),
+        Layout::Catalog(_) => (0x014c, 0x10b, 96, "Expected an i386 PE32 application."),
+    };
+    require(size >= 256, error)?;
+    let mut dos = [0; 64];
+    file.read_exact_at(&mut dos, base)?;
+    let offset = u32::from_le_bytes(dos[60..].try_into().unwrap()) as u64;
+    require(
+        &dos[..2] == b"MZ" && (64..=1 << 20).contains(&offset) && offset + 94 <= size,
+        error,
+    )?;
+    let mut pe = [0; 94];
+    file.read_exact_at(&mut pe, base + offset)?;
+    let word = |i: usize| u16::from_le_bytes([pe[i], pe[i + 1]]);
+    let sections = word(6) as u64;
+    let optional = word(20) as u64;
+    require(
+        &pe[..4] == b"PE\0\0"
+            && word(4) == machine
+            && (1..=96).contains(&sections)
+            && optional >= minimum
+            && offset + 24 + optional + sections * 40 <= size
+            && word(22) & 0x2002 == 2
+            // The WoW64 entry must not be an IMAGE_FILE_SYSTEM image.
+            && (!matches!(layout, Layout::Catalog(_)) || word(22) & 0x1000 == 0)
+            && word(24) == magic
+            && matches!(word(92), 2 | 3),
+        error,
+    )
+}
+
+fn executable(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"#!")
+        || bytes.starts_with(b"\x7fELF")
+        || matches!(
+            bytes
+                .get(..4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap())),
+            Some(0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe | 0xcafebabe | 0xcafebabf)
+        )
+}
+
+// Cover only the gap between O_EXCL and unlink. Keep both descriptors open
+// so cleanup can recheck the exact directory entry, including on early error.
+struct PendingName<'a> {
+    dir: &'a File,
+    name: &'a CStr,
+    writer: &'a File,
+    linked: bool,
+}
+
+impl PendingName<'_> {
+    fn unlink(&mut self, meta: &Metadata) -> io::Result<()> {
+        let named = stat_at(self.dir, self.name)?;
+        require(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.len() == 0
+                && meta.uid() == unsafe { libc::geteuid() }
+                && same_id(meta, &named)
+                && named.st_nlink == 1
+                && named.st_size == 0,
+            CHANGED,
+        )?;
+        // SAFETY: name is the single component used for this exclusive create.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.linked = false;
+        Ok(())
+    }
+}
+
+impl Drop for PendingName<'_> {
+    fn drop(&mut self) {
+        if self.linked
+            && let Ok(meta) = self.writer.metadata()
+        {
+            let _ = self.unlink(&meta);
+        }
+    }
+}
+
+// Acquire the read handle before unlinking; no application bytes are ever
+// written to a named file, even if the owner is interrupted mid-copy.
+fn anonymous_package(dir: File) -> io::Result<(File, File)> {
+    let key = RandomState::new().hash_one(());
+    let name = CString::new(format!(".cwa1-{key:016x}"))?;
+    let writer = open_at(&dir, &name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    let input = {
+        let mut pending = PendingName {
+            dir: &dir,
+            name: &name,
+            writer: &writer,
+            linked: true,
+        };
+        let meta = writer.metadata()?;
+        let input = open_at(&dir, &name, libc::O_RDONLY);
+        pending.unlink(&meta)?;
+        input?
+    };
+    let anon = writer.metadata()?;
+    require(
+        anon.nlink() == 0
+            && anon.is_file()
+            && anon.uid() == unsafe { libc::geteuid() }
+            && anon.mode() & 0o7777 == 0o400
+            && anon.len() == 0
+            && unchanged(&anon, &input.metadata()?),
+        "A private read-only package file is required.",
+    )?;
+    Ok((input, writer))
+}
+
+struct Item<'a> {
+    name: &'a str,
+    meta: Metadata,
+    sha256: String,
+}
+
+fn manifest(layout: &Layout<'_>, argv: &[String], items: &[Item<'_>]) -> io::Result<Vec<u8>> {
+    let (backend, cwd) = match layout {
+        Layout::Selected { dx12: true, .. } => ("d3d12-vkd3d32-venus", "."),
+        Layout::Selected { dx12: false, .. } => ("d3d11-dxvk26", "."),
+        Layout::Catalog(book) => ("d3d11-wow64-dxvk26", book.cwd.as_str()),
+    };
+    // Insert in ASCII order too, in case serde_json is built with preserve_order.
+    let mut files = serde_json::Map::new();
+    for item in items {
+        files.insert(
+            item.name.to_owned(),
+            json!({"bytes":item.meta.len(),"sha256":item.sha256}),
+        );
+    }
+    let mut raw = serde_json::to_vec(&json!({
+        "argv":argv, "backend":backend, "cwd":cwd, "entry":layout.entry(), "files":files, "version":1
+    }))?;
+    raw.push(b'\n');
+    require(
+        raw.len() <= 1 << 20,
+        "Windows application manifest is too large.",
+    )?;
+    Ok(raw)
+}
+
+fn checkpoint(active: &impl Fn() -> bool) -> io::Result<()> {
+    if active() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+}
+
+// Even a growing file must never cause more than its declared bytes to be copied.
+fn transfer(
+    src: &mut File,
+    mut dst: impl Write,
+    mut left: u64,
+    buffer: &mut [u8],
+    asset: bool,
+    active: &impl Fn() -> bool,
+) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut first = true;
+    while left != 0 {
+        checkpoint(active)?;
+        let n = left.min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..n];
+        src.read_exact(chunk)?;
+        if asset && first {
+            require(!executable(chunk), BAD_ASSET)?;
+        }
+        first = false;
+        hash.update(&*chunk);
+        dst.write_all(chunk)?;
+        left -= n as u64;
+    }
+    require(src.read(&mut [0])? == 0, CHANGED)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// The caller owns external-volume selection and the free-space reservation.
+/// Keep Package alive and use input.try_clone() for the host's stdin.
+pub(crate) fn pack(
+    scratch: &Path,
+    dx12: bool,
+    exe: &Path,
+    assets: &[PathBuf],
+    argv: &[String],
+    selected: impl Fn(&Path, &Metadata) -> bool,
+    active: impl Fn() -> bool,
+) -> Result<Package, String> {
+    assemble(scratch, dx12, exe, assets, argv, selected, active)
+        .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
+}
+
+/// Only pass a reviewed include_str! catalog, never text from the selected
+/// installation. The caller owns root selection and the scratch reservation.
+pub(crate) fn pack_catalog(
+    scratch: &Path,
+    root: &Path,
+    book: &str,
+    argv: &[String],
+    active: impl Fn() -> bool,
+) -> Result<Package, String> {
+    catalog::assemble(scratch, root, book, argv, active)
+        .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
+}
+
+fn assemble(
+    scratch: &Path,
+    dx12: bool,
+    exe: &Path,
+    assets: &[PathBuf],
+    argv: &[String],
+    selected: impl Fn(&Path, &Metadata) -> bool,
+    active: impl Fn() -> bool,
+) -> io::Result<Package> {
+    checkpoint(&active)?;
+    let names = inventory(assets, argv)?;
+    let leaf = exe.file_name().ok_or_else(|| io::Error::other(BAD_PE))?;
+    require(
+        exe.as_os_str().as_bytes().ends_with(leaf.as_bytes()),
+        BAD_PE,
+    )?;
+    let parent = exe.parent().ok_or_else(|| io::Error::other(BAD_PE))?;
+    pack_files(
+        scratch,
+        parent,
+        Layout::Selected { leaf, dx12 },
+        names,
+        argv,
+        selected,
+        active,
+    )
+}
+
+fn pack_files(
+    scratch: &Path,
+    parent: &Path,
+    layout: Layout<'_>,
+    names: BTreeSet<&str>,
+    argv: &[String],
+    selected: impl Fn(&Path, &Metadata) -> bool,
+    active: impl Fn() -> bool,
+) -> io::Result<Package> {
+    require(
+        !scratch.as_os_str().is_empty(),
+        "A private staging directory is required.",
+    )?;
+    let cwd = File::open(".")?;
+    let dir = directory(&cwd, scratch)?;
+    local(&dir)?;
+    let private = dir.metadata()?;
+    require(
+        private.is_dir()
+            && private.uid() == unsafe { libc::geteuid() }
+            && private.mode() & 0o7777 == 0o700,
+        "A private staging directory is required.",
+    )?;
+
+    let root = directory(&cwd, parent)?;
+    local(&root)?;
+    let bad_pin = match &layout {
+        Layout::Selected { .. } => BAD_SDL,
+        Layout::Catalog(_) => "The installation does not match the bundled catalog.",
+    };
+    let mut items = Vec::with_capacity(names.len());
+    let mut total = 0;
+    let mut entry = None;
+    for name in names {
+        checkpoint(&active)?;
+        let (file, meta) = source(&root, &layout, name)?;
+        // Check the descriptor we opened, not just the path inspected in the picker.
+        require(selected(Path::new(name), &meta), CHANGED)?;
+        require(
+            meta.len() <= MAX_BYTES - total,
+            "Windows application exceeds 512 MiB.",
+        )?;
+        if let Some((size, _)) = layout.pin(name)? {
+            require(meta.len() == size, bad_pin)?;
+        }
+        if name == layout.entry() {
+            check_pe(&layout, &file, 0, meta.len())?;
+            entry = Some((total, meta.len()));
+        }
+        total += meta.len();
+        items.push(Item {
+            name,
+            meta,
+            sha256: "0".repeat(64),
+        });
+    }
+
+    // Fixed-width digests make the final header size known before reading any body.
+    let (entry_start, entry_len) = entry.ok_or_else(|| io::Error::other(BAD_PE))?;
+    let n = manifest(&layout, argv, &items)?.len();
+    let body = HEADER + n as u64;
+    let bytes = body + total;
+    checkpoint(&active)?;
+    let (mut input, mut writer) = anonymous_package(dir)?;
+    writer.seek(SeekFrom::Start(body))?;
+    let mut buffer = vec![0; 128 << 10];
+    for item in &mut items {
+        checkpoint(&active)?;
+        let (mut file, meta) = source(&root, &layout, item.name)?;
+        require(unchanged(&item.meta, &meta), CHANGED)?;
+        item.sha256 = transfer(
+            &mut file,
+            &mut writer,
+            meta.len(),
+            &mut buffer,
+            !layout.binary(item.name),
+            &active,
+        )?;
+        if let Some((_, expected)) = layout.pin(item.name)? {
+            require(item.sha256 == expected, bad_pin)?;
+        }
+        require(unchanged(&meta, &file.metadata()?), CHANGED)?;
+    }
+    checkpoint(&active)?;
+    let raw = manifest(&layout, argv, &items)?;
+    require(raw.len() == n, CHANGED)?;
+    writer.rewind()?;
+    writer.write_all(b"CWA1")?;
+    writer.write_all(&(n as u32).to_le_bytes())?;
+    writer.write_all(format!("{:x}", Sha256::digest(&raw)).as_bytes())?;
+    writer.write_all(&raw)?;
+
+    checkpoint(&active)?;
+    writer.sync_all()?;
+    checkpoint(&active)?;
+    let sealed = writer.metadata()?;
+    drop(writer);
+    require(
+        sealed.nlink() == 0
+            && sealed.mode() & 0o7777 == 0o400
+            && sealed.len() == bytes
+            && unchanged(&sealed, &input.metadata()?),
+        CHANGED,
+    )?;
+    // Check the actual image too, independent of source timestamp granularity.
+    check_pe(&layout, &input, body + entry_start, entry_len)?;
+    let sha256 = transfer(&mut input, io::sink(), bytes, &mut buffer, false, &active)?;
+    input.rewind()?;
+
+    // Include files copied early in the batch and detect replacement of their root.
+    let current = directory(&cwd, parent)?;
+    let old = root.metadata()?;
+    let now = current.metadata()?;
+    require(old.dev() == now.dev() && old.ino() == now.ino(), CHANGED)?;
+    for item in items {
+        checkpoint(&active)?;
+        let (_, meta) = source(&current, &layout, item.name)?;
+        require(unchanged(&item.meta, &meta), CHANGED)?;
+    }
+    require(unchanged(&sealed, &input.metadata()?), CHANGED)?;
+    Ok(Package {
+        input,
+        sha256,
+        bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    #[test]
+    fn windows_payload_subfolders_are_bounded_frozen_and_explicit() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let tmp = tempfile::tempdir_in(scratch).unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let exe = root.join("demo.exe");
+        let choose = |dir: &str, cap| assets::select(&exe, vec![], &[dir.into()], cap, || true);
+        fs::create_dir_all(root.join("assets/maps")).unwrap();
+        fs::create_dir_all(root.join("assets/.backup")).unwrap();
+        for path in ["note.txt", "assets/.DS_Store", "assets/.backup/tool.exe",
+                     "assets/maps/a.pak", "assets/z.dat"] {
+            fs::write(root.join(path), b"one").unwrap();
+        }
+        for bad in ["", ".", "..", "/assets", "assets/.", "assets/../assets",
+                    "assets/.backup", "assets//maps", "note.txt"] {
+            assert!(choose(bad, 8).is_err(), "{bad}");
+        }
+        assert!(choose("assets", 1).is_err());
+        for name in ["assets/z.dat", "Assets/another.dat", "ASSETS/MAPS"] {
+            assert!(assets::select(&exe, vec![name.into()], &["assets".into()], 8, || true).is_err());
+        }
+        let selected = choose("assets", 2).unwrap();
+        assert_eq!(selected.files, [PathBuf::from("assets/maps/a.pak"), PathBuf::from("assets/z.dat")]);
+        let name = &selected.files[0];
+        fs::write(root.join("assets/maps/extra.pak"), b"two").unwrap();
+        assert_eq!(selected.files.len(), 2);
+        assert!(selected.matches(name, &fs::metadata(root.join(name)).unwrap()));
+        fs::rename(root.join("assets/maps/extra.pak"), root.join(name)).unwrap();
+        assert!(!selected.matches(name, &fs::metadata(root.join(name)).unwrap()));
+        symlink(&root, root.join("assets/maps/loop")).unwrap();
+        assert!(choose("assets", 8).is_err());
+        assert!(choose("assets/maps/loop", 8).is_err());
+        fs::remove_file(root.join("assets/maps/loop")).unwrap();
+        fs::write(root.join("assets/SDL2.dll"), b"bad").unwrap();
+        assert!(choose("assets", 8).is_err());
+        fs::remove_file(root.join("assets/SDL2.dll")).unwrap();
+        fs::write(root.join("assets/dxgi.dll"), b"bad").unwrap();
+        assert!(choose("assets", 8).is_err());
+    }
+
+    #[test]
+    fn windows_names_and_literal_arguments() {
+        let names = |paths: &[&str]| {
+            inventory(&paths.iter().map(PathBuf::from).collect::<Vec<_>>(), &[]).is_ok()
+        };
+        assert!(names(&["Data/one (2)+.pak", "Data/other", "_a/b"]));
+        for bad in [
+            "",
+            "/x",
+            "a\\b",
+            "a//b",
+            "a/./b",
+            "../data",
+            "a/",
+            "x./a",
+            "NUL.txt",
+            "COM0 .data",
+            "Game.exe",
+            "game.exe/a",
+            "DxGi.dll/a",
+            "a.dll.data",
+            "dir.bat/a",
+            "a.exe.b/asset",
+            "bad.MSIX",
+            "bin/SDL2.DLL",
+            "x.cmd",
+            "y.exe",
+            "x.sys",
+            "x.so.1",
+            "wine",
+            "bin/DXVK.CONF",
+            "GAME.EXE.Local/other",
+        ] {
+            assert!(!names(&[bad]), "{bad}");
+        }
+        for bad in [["A", "A"], ["A", "a"], ["D", "D/a"], ["D/a", "d/b"]] {
+            assert!(!names(&bad));
+        }
+        assert!(inventory(&[], &vec!["x".repeat(511); 16]).is_ok());
+        assert!(inventory(&[], &vec!["x".repeat(512); 16]).is_err());
+        for bad in ["", "\n", "a\0b", "\x7f"] {
+            assert!(inventory(&[], &[bad.to_owned()]).is_err());
+        }
+    }
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cwa1_early_cleanup_only_unlinks_the_original_empty_file() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let tmp = tempfile::tempdir_in(scratch).unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let name = c".cwa1-test";
+        let path = tmp.path().join(OsStr::from_bytes(name.to_bytes()));
+        for replace in [false, true] {
+            let writer =
+                open_at(&dir, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).unwrap();
+            let pending = PendingName {
+                dir: &dir,
+                name,
+                writer: &writer,
+                linked: true,
+            };
+            if replace {
+                fs::rename(&path, tmp.path().join("moved")).unwrap();
+                File::create_new(&path).unwrap();
+            }
+            drop(pending);
+            assert_eq!(path.try_exists().unwrap(), replace);
+            assert_eq!(writer.metadata().unwrap().nlink(), u64::from(replace));
+        }
+    }
+
+    #[test]
+    fn cwa1_cancel_stops_copy_and_rehash_at_chunk_boundaries() {
+        use std::cell::Cell;
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let package = || anonymous_package(File::open(dir.path()).unwrap()).unwrap();
+        let (mut source, writer) = package();
+        writer.set_len(512 << 10).unwrap();
+        drop(writer);
+        let (mut input, mut output) = package();
+        let mut buffer = vec![0; 128 << 10];
+        let seen = Cell::new(false);
+        let first_only = || !seen.replace(true);
+        let copy = transfer(
+            &mut source,
+            &mut output,
+            512 << 10,
+            &mut buffer,
+            true,
+            &first_only,
+        );
+        assert_eq!(copy.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(output.metadata().unwrap().len(), 128 << 10);
+        output.set_len(512 << 10).unwrap();
+        drop(output);
+        seen.set(false);
+        let hash = transfer(
+            &mut input,
+            io::sink(),
+            512 << 10,
+            &mut buffer,
+            false,
+            &first_only,
+        );
+        assert_eq!(hash.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(input.stream_position().unwrap(), 128 << 10);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cwa1_wire_read_only_and_cleanup() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!(
+                "cwa1-test-{:016x}",
+                RandomState::new().hash_one(())
+            ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let fixture = Fixture(root);
+        let dir = &fixture.0;
+        let scratch = dir.join("scratch");
+        fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        let exe = dir.join("Selected.exe");
+        // Same minimal image as native/guest/proton/test_payload.py.
+        let mut pe = [0u8; 512];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60] = 64;
+        pe[64..71].copy_from_slice(b"PE\0\0d\x86\x01");
+        pe[84..90].copy_from_slice(b"\xf0\0\x02\0\x0b\x02");
+        pe[156] = 2;
+        fs::write(&exe, pe).unwrap();
+        fs::write(dir.join("A.dat"), b"abc").unwrap();
+        fs::write(dir.join("z.dat"), b"end").unwrap();
+        let assets = [PathBuf::from("z.dat"), PathBuf::from("A.dat")];
+        let args = ["two words".into(), r"a\b".into(), "\"$;".into()];
+
+        for rejected in [ENTRY, "z.dat"] {
+            let result = pack(
+                &scratch,
+                false,
+                &exe,
+                &assets,
+                &args,
+                |name, _| name != Path::new(rejected),
+                || true,
+            );
+            assert!(result.err().unwrap().contains(CHANGED));
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        }
+        let pack = |scratch: &Path, dx12, exe: &Path, assets: &[PathBuf], argv: &[String]| {
+            pack(scratch, dx12, exe, assets, argv, |_, _| true, || true)
+        };
+        // Independent CWA1 hashes using payload.py pack() for the two backend strings.
+        for (dx12, n, hash) in [
+            (
+                false,
+                406,
+                "f3e29d4d6a7f33a45273d71d5f7239a382542c9df7fbacd0b2832d8ee0c1e4c8",
+            ),
+            (
+                true,
+                413,
+                "d7b586ae455a5c05845c5eca2dde40d8363cc40c56b00596b5f799ac8f78f8f6",
+            ),
+        ] {
+            let mut package = pack(&scratch, dx12, &exe, &assets, &args).unwrap();
+            let meta = package.input.metadata().unwrap();
+            assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o400, 0));
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+            let flags = unsafe { libc::fcntl(package.input.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+            assert_eq!(package.input.stream_position().unwrap(), 0);
+            let mut wire = Vec::new();
+            package.input.read_to_end(&mut wire).unwrap();
+            assert_eq!(package.sha256, hash);
+            assert_eq!(package.bytes, wire.len() as u64);
+            assert_eq!(format!("{:x}", Sha256::digest(&wire)), hash);
+            assert_eq!(&wire[..4], b"CWA1");
+            assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), n);
+            let body = HEADER as usize + n as usize;
+            assert_eq!(&wire[body..body + 3], b"abc");
+            assert_eq!(&wire[body + 3..body + 515], &pe);
+            assert_eq!(&wire[body + 515..], b"end");
+        }
+        assert!(inventory(&["data/SDL3.dll".into()], &[]).is_err());
+        assert!(inventory(&["sdl2.DLL".into(), "SDL2.dll".into()], &[]).is_err());
+        for name in ["sdl2.DLL", "SDL3.dll"] {
+            let pin = sdl_pin(name).unwrap();
+            assert_eq!(pin.sha256.len(), 64);
+            let path = dir.join(name);
+            let file = File::create(path).unwrap();
+            for len in [0, pin.bytes] {
+                file.set_len(len).unwrap();
+                let wrong = pack(&scratch, false, &exe, &[name.into()], &[]);
+                assert!(wrong.err().unwrap().contains(BAD_SDL));
+                assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+            }
+        }
+        fs::write(dir.join("z.dat"), pe).unwrap();
+        assert!(pack(&scratch, false, &exe, &assets, &args).is_err());
+        symlink(dir, dir.join("alias")).unwrap();
+        assert!(pack(&scratch, false, &exe, &["alias/A.dat".into()], &[]).is_err());
+        pe[69] = 0xaa;
+        fs::write(&exe, pe).unwrap();
+        assert!(pack(&scratch, false, &exe, &[], &[]).is_err());
+        fs::remove_dir(scratch).unwrap(); // empty after both success and partial-write failure
+    }
+}

@@ -1,5 +1,10 @@
 //! Platform-free surface and transport state. Handles are scoped to a negotiated session.
+//! Disable default features for `core` + `alloc`; blocking channels require
+//! `std`, but frame pacing also works with caller-supplied monotonic durations.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod clipboard;
 pub mod cursor;
@@ -23,7 +28,7 @@ pub enum Error {
     Capacity,
     Unsupported,
 }
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
 
 pub const MAX_DAMAGE: usize = 64;
 pub const MAX_LAYERS: usize = 1024;

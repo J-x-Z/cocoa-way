@@ -5,6 +5,79 @@ fn args(text: &str) -> io::Result<Options> {
     parse(text.split_whitespace().map(OsString::from))
 }
 
+#[cfg(feature = "app-slot")]
+#[test]
+fn private_display_is_a_separate_lab_route() {
+    let launcher = "/bin/bash /host/Games/fex/pe/window.sh --prepared";
+    let base = "app --window-state --paired-motion";
+    let good = format!("{base} --private-display {launcher}");
+    assert!(args(&good).unwrap().private_display);
+    assert!(!args(&format!("{base} {launcher}")).unwrap().private_display);
+    assert!(args(&format!("{base} --private-display /arbitrary")).is_err());
+    assert!(args(&format!("app --private-display {launcher}")).is_err());
+    let input = format!("2 0 {good}");
+    assert!(
+        slot_options(
+            &input
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        )
+        .is_err()
+    );
+}
+
+#[cfg(feature = "app-slot")]
+#[test]
+fn slot_routes_and_game_handshake() {
+    use cocoa_way_core::{raster::slot::Capacity, transport::TOPLEVELS};
+    let parse =
+        |s: &str| slot_options(&s.split_whitespace().map(OsString::from).collect::<Vec<_>>());
+    let (game, id, off, cap) =
+        parse("42 0 app --window-state --paired-motion /game --paced").unwrap();
+    assert_eq!((id, off, cap), (42, 0, Capacity::Small));
+    assert!(game.manual_start && game.pointer && !game.panel_clock);
+    assert_eq!(game.args, ["--paced"]);
+    assert_eq!(game.device, Device::GameSlot);
+    assert_eq!(game.device.greeting(), b"CWT1_GSLT1\n");
+    assert_eq!(Device::parse(game.device.greeting()), Ok(game.device));
+    assert_eq!(
+        game.device.required(),
+        Device::PanelWindow { paired: true }.required()
+    );
+    let negotiate_game = |mode: Device| {
+        let lanes = LIVE | TOPLEVELS | mode.required();
+        let hello = Hello {
+            session: 42,
+            lanes,
+            required: lanes,
+            max_chunk: 256 << 10,
+        };
+        let mut wire = Cursor::new(hello.encode().unwrap().to_vec());
+        negotiate(&mut wire, true, game.device)
+    };
+    let link = negotiate_game(game.device).unwrap();
+    assert!(link.relative_pair() && link.window_state() && link.output_mode());
+    assert!(negotiate_game(Device::PanelSlot).is_err());
+    for (arg, cap) in [("", Capacity::Small), ("--hd", Capacity::Hd)] {
+        let (cube, _, _, size) = parse(&format!("1 4096 {arg} app --paced /cube")).unwrap();
+        assert_eq!(size, cap);
+        assert_eq!(cube.device.greeting(), b"CWT1_SLOT1\n");
+    }
+    for invalid in [
+        "0 0 app --window-state --paired-motion /game",
+        "1 4096 app --window-state --paired-motion /game",
+        "1 0 --hd app --window-state --paired-motion /game",
+        "1 0 app --window-state --paired-motion --paced /game",
+        "1 0 app --window-state /game",
+        "1 0 app --paired-motion /game",
+        "1 0 app --paced /cube",
+        "1 0 app --window-state --paired-motion relative",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
 #[test]
 fn viewport_requires_a_retained_tree_and_matching_output() {
     let prefix = "run-virtio --cursor-images --subsurfaces";
@@ -38,6 +111,66 @@ fn panel_check_never_runs_a_program_or_accepts_arguments() {
     assert!(panel_program(std::path::Path::new("relative/app")).is_err());
     assert!(check_panel(&["/bin/true".into(), "--flag".into()]).is_err());
     assert!(check_panel(&["/".into()]).is_err());
+}
+
+#[test]
+fn panel_layout_is_a_single_guest_option_before_the_program() {
+    assert_eq!(check_layout(&[]).unwrap(), Layout::Us);
+    for layout in Layout::ALL {
+        let name = layout.name();
+        let options = args(&format!(
+            "app --paced --layout {name} --paired-motion /app --layout xy"
+        ))
+        .unwrap();
+        assert_eq!(options.keymap, Some(Keymap::Panel(layout)));
+        assert!(
+            options.manual_start && options.panel_clock && options.device == Device::PanelMotion
+        );
+        assert!(!options.device.text() && !options.device.png());
+        assert_eq!(options.args, ["--layout", "xy"]);
+        let mut check = vec!["--layout".into(), name.into()];
+        assert_eq!(check_layout(&check).unwrap(), layout);
+        check.push(std::env::current_exe().unwrap().into_os_string());
+        assert_eq!(check_layout(&check).unwrap(), layout);
+        check.push("--flag".into());
+        assert!(check_layout(&check).is_err());
+    }
+    for bad in [
+        "app --layout",
+        "app --layout de",
+        "app --layout de relative",
+        "app --layout de --layout fr /app",
+        "app --layout /file /app",
+        "app --layout us,fr /app",
+        "run-virtio --layout gb -- /app",
+        "run-fds --layout gb -- /app",
+    ] {
+        assert!(args(bad).is_err(), "{bad}");
+    }
+    assert!(check_layout(&["--layout".into(), "us,fr".into()]).is_err());
+    assert!(check_layout(&["--layout".into(), "de".into(), "/".into()]).is_err());
+}
+
+#[cfg(all(target_os = "linux", feature = "panel-keymap"))]
+#[test]
+fn panel_layouts_are_sealed_or_explicitly_unavailable() {
+    use rustix::fs::{SealFlags, fcntl_get_seals};
+    for layout in Layout::ALL {
+        let map = Keymap::Panel(layout).open();
+        let bytes = layout.bytes();
+        if bytes.is_empty() {
+            assert_ne!(layout, Layout::Us);
+            assert_eq!(map.unwrap_err().kind(), ErrorKind::Unsupported);
+            continue;
+        }
+        let mut file = map.unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, bytes);
+        assert!(std::ffi::CStr::from_bytes_with_nul(&contents).is_ok());
+        let seals = SealFlags::SEAL | SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE;
+        assert!(fcntl_get_seals(&file).unwrap().contains(seals));
+    }
 }
 
 #[test]
@@ -99,14 +232,14 @@ fn app_is_a_guest_only_panel_preset() {
     assert!(opts.pointer && opts.subsurfaces && opts.device == Device::Panel);
     assert!(!opts.device.text() && !opts.device.png() && !opts.stats);
     assert!(opts.rows == Rows::Rect);
-    assert_eq!(opts.keymap, Some(Keymap::PanelUs));
+    assert_eq!(opts.keymap, Some(Keymap::Panel(Layout::Us)));
     assert_eq!(opts.program, PathBuf::from("/usr/bin/foot"));
     assert_eq!(opts.args, ["--clipboard-text", "--manual-start"]);
     for bad in ["app", "app foot", "app --pointer /app", "app -- /bin/true"] {
         assert!(args(bad).is_err(), "{bad}");
     }
     #[cfg(not(all(target_os = "linux", feature = "panel-keymap")))]
-    assert!(Keymap::PanelUs.open().is_err());
+    assert!(Keymap::Panel(Layout::Us).open().is_err());
 }
 
 #[test]

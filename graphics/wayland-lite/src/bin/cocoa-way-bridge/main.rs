@@ -26,11 +26,11 @@ use std::{
 const START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const USAGE: &str = "cocoa-way-bridge --capabilities | (run-fds | run-virtio [--manual-start]) [--pointer | --cursor-images [--clipboard-text [--clipboard-png]] [--popups] [--subsurfaces]] [--row-diff | --row-reuse | --rect-diff | --regions | --fused] [--capture-stats] [--keymap FILE] [--output W H SCALE MILLIHZ [--viewport-scale N]] -- /absolute/program [args...]\n\
 Run unprivileged on Linux. One Wayland connection via WAYLAND_SOCKET.\n\
-Panel kit: cocoa-way-bridge app [--paced] [--paired-motion] [--window-state] /absolute/program [args...]. Requests approval on the Mac, uses a US keyboard and no host clipboard.\n\
+Panel kit: cocoa-way-bridge app [--layout us|gb|de|fr] [--paced] [--paired-motion] [--window-state] /absolute/program [args...]. Requests approval on the Mac, defaults to US and has no host clipboard.\n\
 --window-state: Reflect Mac fullscreen and zoom into the app with a matching viewer.\n\
 --paired-motion: Offer separate unaccelerated motion on a matching viewer, only under a user-approved pointer lock.\n\
 --paced: Align frame callbacks to the negotiated refresh rate for continuous animation. Leave off for interactive apps.\n\
-Panel kit: cocoa-way-bridge check [/absolute/program]. Check local access without opening the ports or starting an app.\n\
+Panel kit: cocoa-way-bridge check [--layout us|gb|de|fr] [/absolute/program]. Check local access without opening the ports or starting an app.\n\
 run-fds: Inherited descriptors 3/4/5: control, input, graphics. --pointer adds feedback on fd 6.\n\
 run-virtio: Discover org.cocoaway.surface.{control,input,graphics}.v1; --pointer also requires org.cocoaway.surface.cursor.v1. Use --cursor-images instead for a matched viewer with bitmap feedback. --popups opts into parent-clipped xdg-shell v1 menus. --subsurfaces flattens SHM children to the clipped root (no --fused). --viewport-scale N enables viewporter and fractional scale in 120ths with --subsurfaces; round up N/120 for the output scale.\n\
 --manual-start (run-virtio only): Wait up to 5 minutes for host approval before greeting. Host cancellation exits 2. The program and arguments remain local.\n\
@@ -53,10 +53,50 @@ enum Rows {
     Fused,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Us,
+    Gb,
+    De,
+    Fr,
+}
+
+impl Layout {
+    const ALL: [Self; 4] = [Self::Us, Self::Gb, Self::De, Self::Fr];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Us => "us",
+            Self::Gb => "gb",
+            Self::De => "de",
+            Self::Fr => "fr",
+        }
+    }
+
+    fn parse(value: &std::ffi::OsStr) -> io::Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|layout| value == layout.name())
+            .ok_or_else(|| invalid("expected --layout us, gb, de or fr"))
+    }
+
+    fn bytes(self) -> &'static [u8] {
+        #[cfg(all(target_os = "linux", feature = "panel-keymap"))]
+        match self {
+            Self::Us => include_bytes!(concat!(env!("OUT_DIR"), "/panel-us.xkb")),
+            Self::Gb => include_bytes!(concat!(env!("OUT_DIR"), "/panel-gb.xkb")),
+            Self::De => include_bytes!(concat!(env!("OUT_DIR"), "/panel-de.xkb")),
+            Self::Fr => include_bytes!(concat!(env!("OUT_DIR"), "/panel-fr.xkb")),
+        }
+        #[cfg(not(all(target_os = "linux", feature = "panel-keymap")))]
+        &[]
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Keymap {
     File(PathBuf),
-    PanelUs,
+    Panel(Layout),
 }
 
 impl Keymap {
@@ -64,15 +104,25 @@ impl Keymap {
         match self {
             Self::File(path) => File::open(path),
             #[cfg(all(target_os = "linux", feature = "panel-keymap"))]
-            Self::PanelUs => {
+            Self::Panel(layout) => {
                 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
                 use std::io::Seek;
+                let bytes = layout.bytes();
+                if bytes.is_empty() {
+                    return Err(io::Error::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "layout {} unavailable in this kit; see --capabilities",
+                            layout.name()
+                        ),
+                    ));
+                }
                 let fd = memfd_create(
-                    c"cocoa-way-us",
+                    c"cocoa-way-keymap",
                     MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
                 )?;
                 let mut file = File::from(fd);
-                file.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/panel-us.xkb")))?;
+                file.write_all(bytes)?;
                 file.rewind()?;
                 fcntl_add_seals(
                     &file,
@@ -81,7 +131,7 @@ impl Keymap {
                 Ok(file)
             }
             #[cfg(not(all(target_os = "linux", feature = "panel-keymap")))]
-            Self::PanelUs => Err(invalid(
+            Self::Panel(_) => Err(invalid(
                 "app needs the Linux panel kit bridge; alternatively use run-virtio --manual-start --cursor-images --keymap FILE",
             )),
         }
@@ -94,6 +144,8 @@ struct Options {
     panel_clock: bool,
     #[cfg(feature = "app-slot")]
     slot: std::cell::Cell<Option<cocoa_way_core::raster::slot::Slot>>,
+    #[cfg(feature = "app-slot")]
+    private_display: bool,
     pointer: bool,
     subsurfaces: bool,
     device: Device,
@@ -121,11 +173,21 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
             let mut panel_clock = false;
             let mut paired = false;
             let mut window_state = false;
+            let mut layout = None;
+            #[cfg(feature = "app-slot")]
+            let mut private_display = false;
             loop {
                 match args.peek().and_then(|s| s.to_str()) {
+                    #[cfg(feature = "app-slot")]
+                    Some("--private-display") if !private_display => private_display = true,
                     Some("--paced") if !panel_clock => panel_clock = true,
                     Some("--paired-motion") if !paired => paired = true,
                     Some("--window-state") if !window_state => window_state = true,
+                    Some("--layout") if layout.is_none() => {
+                        args.next();
+                        layout = Some(Layout::parse(&args.next().ok_or_else(|| invalid(USAGE))?)?);
+                        continue;
+                    }
                     _ => break,
                 }
                 args.next();
@@ -134,12 +196,30 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
             if !program.is_absolute() {
                 return Err(invalid("app requires an absolute Linux executable path"));
             }
+            #[cfg(feature = "app-slot")]
+            if private_display
+                && (!cfg!(any(target_os = "linux", test))
+                    || !window_state
+                    || !paired
+                    || panel_clock
+                    || layout.is_some()
+                    || program != std::path::Path::new("/bin/bash")
+                    || args
+                        .peek()
+                        .is_none_or(|s| s != "/host/Games/fex/pe/window.sh"))
+            {
+                return Err(invalid(
+                    "private display is restricted to the offline Wine lab",
+                ));
+            }
             return Ok(Options {
                 source: Source::Virtio,
                 manual_start: true,
                 panel_clock,
                 #[cfg(feature = "app-slot")]
                 slot: Default::default(),
+                #[cfg(feature = "app-slot")]
+                private_display,
                 pointer: true,
                 subsurfaces: true,
                 device: match (window_state, paired) {
@@ -153,7 +233,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
                     && std::env::var_os("CW_SLOT_PROFILE").is_some_and(|s| s == "1"),
                 program,
                 args: args.collect(),
-                keymap: Some(Keymap::PanelUs),
+                keymap: Some(Keymap::Panel(layout.unwrap_or(Layout::Us))),
                 output: None,
                 viewport_scale: None,
             });
@@ -264,6 +344,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
         panel_clock: false,
         #[cfg(feature = "app-slot")]
         slot: Default::default(),
+        #[cfg(feature = "app-slot")]
+        private_display: false,
         pointer,
         subsurfaces,
         device: match (popups, text) {
@@ -378,25 +460,35 @@ fn panel_program(program: &std::path::Path) -> io::Result<()> {
         .map_err(|e| stage("cannot execute Linux application")(e.into()))
 }
 
-fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
+fn check_layout(args: &[OsString]) -> io::Result<Layout> {
+    let (layout, args) = match args {
+        [flag, value, rest @ ..] if flag == "--layout" => (Layout::parse(value)?, rest),
+        _ => (Layout::Us, args),
+    };
     match args {
         [] => (),
         [program] => panel_program(program.as_ref())?,
         _ => return Err(invalid(USAGE)),
     }
+    Ok(layout)
+}
+
+fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
+    let layout = check_layout(args)?;
     unprivileged()?;
-    Keymap::PanelUs.open()?;
+    Keymap::Panel(layout).open()?;
     #[cfg(target_os = "linux")]
     virtio::check_panel()?;
     println!(
-        "Local US keymap and four VirtIO port permissions OK. No VM connection or app started."
+        "Local {} keymap and four VirtIO port permissions OK. No VM connection or app started.",
+        layout.name().to_ascii_uppercase()
     );
     Ok(ExitCode::SUCCESS)
 }
 
 fn run(mut options: Options) -> io::Result<ExitCode> {
     unprivileged()?;
-    if options.keymap == Some(Keymap::PanelUs) {
+    if matches!(options.keymap, Some(Keymap::Panel(_))) {
         panel_program(&options.program)?;
     }
     let keymap = || {
@@ -462,12 +554,23 @@ fn run(mut options: Options) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(all(feature = "app-slot", target_os = "linux"))]
-fn run_slot(args: &[OsString]) -> io::Result<ExitCode> {
+#[cfg(all(feature = "app-slot", any(target_os = "linux", test)))]
+fn slot_options(
+    args: &[OsString],
+) -> io::Result<(Options, u32, u64, cocoa_way_core::raster::slot::Capacity)> {
     let [resource, offset, rest @ ..] = args else {
         return Err(invalid(USAGE));
     };
     use cocoa_way_core::raster::slot::Capacity;
+    let resource = resource
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(|| invalid("invalid staging resource"))?;
+    let offset = offset
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| invalid("invalid staging offset"))?;
     let mut args = rest.iter().cloned().peekable();
     let capacity = if args.next_if(|s| s == "--hd").is_some() {
         Capacity::Hd
@@ -475,23 +578,29 @@ fn run_slot(args: &[OsString]) -> io::Result<ExitCode> {
         Capacity::Small
     };
     let mut options = parse(args)?;
-    if !options.panel_clock || options.device != Device::Panel {
-        return Err(invalid("expected the paced panel kit"));
+    if options.private_display {
+        return Err(invalid(
+            "PRIME staging and Wine registration cannot be combined",
+        ));
     }
+    options.device = match (offset, capacity, options.panel_clock, options.device) {
+        (0, Capacity::Small, false, Device::PanelWindow { paired: true }) => Device::GameSlot,
+        (0, ..) => return Err(invalid("PRIME requires app --window-state --paired-motion")),
+        (_, _, true, Device::Panel) => Device::PanelSlot,
+        _ => return Err(invalid("expected the paced panel kit")),
+    };
+    Ok((options, resource, offset, capacity))
+}
+
+#[cfg(all(feature = "app-slot", target_os = "linux"))]
+fn run_slot(args: &[OsString]) -> io::Result<ExitCode> {
+    let (options, resource, offset, capacity) = slot_options(args)?;
     unprivileged()?;
-    let slot = app_slot::guest(
-        resource
-            .to_str()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| invalid("invalid staging resource"))?,
-        offset
-            .to_str()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| invalid("invalid staging offset"))?,
-        capacity,
-    )?;
+    // Keep the exporting DRM file alive across the entire app session,
+    // even if the transfer worker drops its PRIME mapping earlier.
+    let _render = (offset == 0).then(app_slot::render_node).transpose()?;
+    let slot = app_slot::guest(resource, offset, capacity)?;
     options.slot.set(Some(slot));
-    options.device = Device::PanelSlot;
     run(options)
 }
 
@@ -504,10 +613,16 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--capabilities") => {
+                let layouts: Vec<_> = Layout::ALL
+                    .into_iter()
+                    .filter(|layout| !layout.bytes().is_empty())
+                    .map(Layout::name)
+                    .collect();
                 println!(
-                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
+                    r#"{{"version":1,"transport":"CWT1","surface":"SurfaceCommitV1","run_fds":{0},"run_virtio":{0},"panel_app":{1},"panel_check":{1},"panel_layouts":{2:?},"panel_output":"OUT1","panel_pacing":"opt-in","panel_window_state":"opt-in","manual_start":"run-virtio-opt-in","wayland_socket":true,"clients":1,"shm":["xrgb8888","argb8888"],"row_diff":"opt-in","row_reuse":"opt-in","rect_diff":"opt-in","regions":"opt-in","fused":"opt-in","capture_stats":"regions-or-fused","toplevel":true,"window_actions":"negotiated","popup":"opt-in-clipped-v1","subsurface":"opt-in-root-clipped-shm-v1","output":"fixed-optional","wp_viewporter":1,"wp_fractional_scale_manager_v1":1,"viewport":"panel-output-or-opt-in","pointer":true,"pointer_feedback":"optional-fd6","cursor_shape":1,"cursor_images":"run-virtio-opt-in","relative_pointer":1,"paired_motion":"negotiated-locked-only","pointer_lock":"host-approval","keyboard":"requires-keymap","selection":"guest-local-with-keymap","host_clipboard":"manual-utf8-opt-in","clipboard_limit":65536,"clipboard_png":"manual-opt-in","clipboard_png_limit":4194304,"network_listener":false,"gpu_import":false}}"#,
                     cfg!(target_os = "linux"),
-                    cfg!(all(target_os = "linux", feature = "panel-keymap"))
+                    cfg!(all(target_os = "linux", feature = "panel-keymap")),
+                    layouts
                 );
                 return ExitCode::SUCCESS;
             }

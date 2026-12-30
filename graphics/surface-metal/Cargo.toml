@@ -13,7 +13,10 @@ path = "src/bin/cocoa-way-viewer/main.rs"
 required-features = ["viewer"]
 
 [features]
+panel-lab = ["viewer"]
 app-slot = ["cocoa-way-core/app-slot"]
+late-latch = ["cocoa-way-core/frame-lease", "present"]
+display-credit = ["late-latch"]
 viewer = [
     "present", "dep:objc2-app-kit", "dep:winit", "dep:raw-window-handle", "dep:libc",
     "dep:png", "objc2-foundation/NSData", "objc2-foundation/NSNotification",
@@ -26,6 +29,7 @@ present = [
 ]
 
 [dependencies]
+cocoa-way-kernels = { path = "../../native/graphics" }
 png = { version = "=0.18.1", optional = true }
 libc = { version = "0.2", optional = true }
 winit = { version = "=0.30.13", optional = true, default-features = false, features = ["rwh_06"] }

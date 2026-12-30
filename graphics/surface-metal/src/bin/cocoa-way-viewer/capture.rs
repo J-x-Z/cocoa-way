@@ -22,13 +22,93 @@ pub const TITLE: &str = "Cocoa-Way | Linux";
 const REQUEST: &str = "Cocoa-Way | Linux | F8 to capture pointer";
 const CAPTURED: &str = "Cocoa-Way | Linux | Esc to release pointer";
 
-pub fn title(requested: bool, captured: bool) -> &'static str {
-    if captured {
-        CAPTURED
-    } else if requested {
-        REQUEST
-    } else {
-        TITLE
+// Match the native session menus. Read the preference once, not on cursor updates.
+pub(super) fn session_chinese() -> bool {
+    use objc2::{rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSString;
+
+    // SAFETY: NSLocale.preferredLanguages is an array of NSStrings. The viewer
+    // does not enable Foundation's NSLocale bindings.
+    unsafe {
+        let languages: Retained<AnyObject> =
+            objc2::msg_send_id![objc2::class!(NSLocale), preferredLanguages];
+        let first: Option<Retained<NSString>> = objc2::msg_send_id![&*languages, firstObject];
+        first.is_some_and(|s| s.to_string().starts_with("zh"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Failed,
+    TimedOut,
+    Escape,
+    FocusLost,
+    Released,
+}
+
+pub(super) fn title(
+    session_zh: Option<bool>,
+    requested: bool,
+    grab: Option<&Capture>,
+    last: &mut Option<Outcome>,
+) -> &'static str {
+    let Some(zh) = session_zh else {
+        return if grab.is_some() {
+            CAPTURED
+        } else if requested {
+            REQUEST
+        } else {
+            TITLE
+        };
+    };
+    session_title(zh, requested, grab.map(|g| g.status), last)
+}
+
+fn session_title(
+    zh: bool,
+    requested: bool,
+    status: Option<Status>,
+    last: &mut Option<Outcome>,
+) -> &'static str {
+    let text = |en, cn| if zh { cn } else { en };
+    if last.is_some() && (status.is_some() || (requested && *last != Some(Outcome::Failed))) {
+        *last = None;
+    }
+    match (status, *last) {
+        (Some(Status::Waiting(_)), _) => text(
+            "Cocoa-Way | Linux | Waiting for pointer lock · Esc to release",
+            "Cocoa-Way | Linux | 等待锁定指针 · Esc 释放",
+        ),
+        (Some(Status::Active), _) => text(
+            "Cocoa-Way | Linux | Pointer locked · Esc to release",
+            "Cocoa-Way | Linux | 指针已锁定 · Esc 释放",
+        ),
+        (_, Some(Outcome::Failed)) if requested => text(
+            "Cocoa-Way | Linux | Pointer capture failed · F8 to retry",
+            "Cocoa-Way | Linux | 指针锁定失败 · F8 重试",
+        ),
+        (_, Some(Outcome::Failed)) => text(
+            "Cocoa-Way | Linux | Pointer capture failed",
+            "Cocoa-Way | Linux | 指针锁定失败",
+        ),
+        (_, Some(Outcome::TimedOut)) => text(
+            "Cocoa-Way | Linux | Pointer lock timed out · Pointer released",
+            "Cocoa-Way | Linux | 指针锁定超时 · 已释放",
+        ),
+        (_, Some(Outcome::Escape)) => text(
+            "Cocoa-Way | Linux | Pointer released by Esc",
+            "Cocoa-Way | Linux | 已按 Esc 释放指针",
+        ),
+        (_, Some(Outcome::FocusLost)) => text(
+            "Cocoa-Way | Linux | Pointer released on focus loss",
+            "Cocoa-Way | Linux | 窗口失焦 · 指针已释放",
+        ),
+        (_, Some(Outcome::Released)) => text(
+            "Cocoa-Way | Linux | Pointer released",
+            "Cocoa-Way | Linux | 指针已释放",
+        ),
+        (_, None) if requested => text(REQUEST, "Cocoa-Way | Linux | 按 F8 锁定指针"),
+        (_, None) => TITLE,
     }
 }
 
@@ -89,7 +169,20 @@ impl Drop for Capture {
 }
 
 impl Viewer {
+    fn capture_outcome(&mut self, key: Key, outcome: Outcome) {
+        if self.session_zh.is_some()
+            && let Some(window) = self.windows.get_mut(&key)
+        {
+            window.capture_outcome = Some(outcome);
+        }
+        self.refresh_pointer();
+    }
+
     pub fn release_pointer(&mut self, notify: bool) -> io::Result<()> {
+        self.release_with(notify, Outcome::Released)
+    }
+
+    pub(super) fn release_with(&mut self, notify: bool, outcome: Outcome) -> io::Result<()> {
         let Some(mut grab) = self.grab.take() else {
             return Ok(());
         };
@@ -101,8 +194,9 @@ impl Viewer {
                 self.input.set_lock(grab.key, false)?;
             }
         }
+        let key = grab.key;
         drop(grab);
-        self.refresh_pointer();
+        self.capture_outcome(key, outcome);
         Ok(())
     }
 
@@ -115,21 +209,28 @@ impl Viewer {
             grab.status = s;
             return Ok(());
         }
-        let expired = grab.deadline().is_some_and(|t| t <= now);
-        self.release_pointer(expired)
+        match grab.status {
+            Status::Waiting(end) if now >= end => self.release_with(true, Outcome::TimedOut),
+            Status::Waiting(_) => self.release_with(false, Outcome::Failed),
+            Status::Active => self.release_pointer(false),
+        }
     }
 
     /// True when the local command or a frozen absolute position was consumed.
     pub fn intercept(&mut self, key: Key, event: &WindowEvent) -> io::Result<bool> {
         let owner = self.grab.as_ref().map(|g| g.key);
-        if matches!(event, WindowEvent::Focused(true)) && owner.is_some_and(|k| k != key) {
-            self.release_pointer(false)?;
+        if matches!(event, WindowEvent::Focused(true)) {
+            if let Some(window) = self.windows.get_mut(&key) {
+                window.capture_outcome = None;
+            }
+            if owner.is_some_and(|k| k != key) {
+                self.release_with(false, Outcome::FocusLost)?;
+            }
         }
         if owner == Some(key) {
             match event {
-                WindowEvent::Focused(false) | WindowEvent::Destroyed => {
-                    self.release_pointer(false)?
-                }
+                WindowEvent::Focused(false) => self.release_with(false, Outcome::FocusLost)?,
+                WindowEvent::Destroyed => self.release_pointer(false)?,
                 WindowEvent::CloseRequested
                 | WindowEvent::Occluded(true)
                 | WindowEvent::Resized(_)
@@ -156,7 +257,12 @@ impl Viewer {
                 PhysicalKey::Code(KeyCode::Escape | KeyCode::F8)
             )
         {
-            self.release_pointer(true)?;
+            let outcome = if press.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                Outcome::Escape
+            } else {
+                Outcome::Released
+            };
+            self.release_with(true, outcome)?;
             return Ok(true);
         }
         if owner.is_some()
@@ -172,6 +278,7 @@ impl Viewer {
         }
         if let Err(err) = window.set_cursor_grab(CursorGrabMode::Locked) {
             eprintln!("pointer capture unavailable: {err}");
+            self.capture_outcome(key, Outcome::Failed);
             return Ok(true);
         }
         let grab = Capture {
@@ -188,6 +295,9 @@ impl Viewer {
         if self.input.set_lock(key, true)? {
             self.grab = Some(grab);
             self.refresh_pointer();
+        } else {
+            drop(grab);
+            self.capture_outcome(key, Outcome::Failed);
         }
         Ok(true)
     }
@@ -197,7 +307,7 @@ impl Viewer {
             return Ok(());
         };
         if self.seat.owner != Some(grab.key) || !grab.window.has_focus() {
-            return self.release_pointer(true);
+            return self.release_with(true, Outcome::FocusLost);
         }
         if grab.status != Status::Active {
             return Ok(());
@@ -352,6 +462,34 @@ mod tests {
         assert!(n.matches(8, 13., d, d));
         assert!(!n.matches(8, 13., d, d));
         assert!(!n.matches(8, 11., d, d));
+    }
+
+    #[test]
+    fn session_titles_distinguish_native_grab_from_confirmed_lock() {
+        let mut last = Some(Outcome::Failed);
+        assert_eq!(title(None, true, None, &mut last), REQUEST);
+        assert_eq!(title(None, false, None, &mut last), TITLE);
+        assert!(!session_title(false, false, None, &mut last).contains("F8"));
+        assert!(session_title(false, true, None, &mut last).contains("F8 to retry"));
+        let waiting = Status::Waiting(Instant::now() + Duration::from_secs(1));
+        assert!(session_title(false, true, Some(waiting), &mut last).contains("Waiting"));
+        assert_eq!(last, None);
+        assert!(session_title(true, false, Some(Status::Active), &mut last).contains("已锁定"));
+    }
+
+    #[test]
+    fn fresh_capture_request_replaces_release_notice() {
+        for (outcome, reason) in [
+            (Outcome::TimedOut, "超时"),
+            (Outcome::Escape, "Esc"),
+            (Outcome::FocusLost, "失焦"),
+        ] {
+            let mut last = Some(outcome);
+            let title = session_title(true, false, None, &mut last);
+            assert!(title.contains(reason) && title.contains("释放"));
+            assert_eq!(session_title(false, true, None, &mut last), REQUEST);
+            assert_eq!(session_title(false, false, None, &mut last), TITLE);
+        }
     }
 
     #[test]

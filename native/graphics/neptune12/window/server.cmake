@@ -1,0 +1,73 @@
+# Only the private window profile links this executable. Never search for a
+# system renderer or pull the donor's original main/worker/client back in.
+function(cw_neptune_add_server)
+    set(arch "${CMAKE_OSX_ARCHITECTURES}")
+    if(NOT arch)
+        set(arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" OR
+       NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64" OR NOT arch STREQUAL "arm64")
+        message(FATAL_ERROR "The private Neptune server requires an arm64 Mac and a single arm64 target")
+    endif()
+    if(CW_NEPTUNE_BORROW_RT)
+        message(FATAL_ERROR "The private Neptune server requires CW_NEPTUNE_BORROW_RT=OFF (stock vkd3d)")
+    endif()
+    set(CW_NEPTUNE_MVK_DIR "" CACHE PATH "Local directory with the private renderer's libMoltenVK.dylib")
+    foreach(root IN ITEMS CW_VIRGL_BUILD_DIR CW_VKD3D_LIBRARY_DIR CW_NEPTUNE_MVK_DIR)
+        if(NOT IS_ABSOLUTE "${${root}}" OR NOT IS_DIRECTORY "${${root}}" OR
+           "${${root}}" MATCHES "[;$\r\n]")
+            message(FATAL_ERROR "${root} must name one existing local directory")
+        endif()
+    endforeach()
+
+    set(server "${CW_VIRGL_BUILD_DIR}/server/virgl_render_server.p")
+    set(objects
+        "${server}/render_server.c.o"
+        "${server}/render_common.c.o"
+        "${server}/render_state.c.o"
+        "${server}/meson-generated_.._.._src_gallium_u_format_table.c.o")
+    set(virgl
+        "${CW_VIRGL_BUILD_DIR}/src/libvirglrenderer.1.dylib"
+        "${CW_VIRGL_BUILD_DIR}/src/libvirgl.a"
+        "${CW_VIRGL_BUILD_DIR}/src/gallium/libgallium.a"
+        "${CW_VIRGL_BUILD_DIR}/src/mesa/libmesa.a"
+        "${CW_VIRGL_BUILD_DIR}/subprojects/directx-native/libdirectx-native.a")
+    set(vkd3d
+        "${CW_VKD3D_LIBRARY_DIR}/libvkd3d.a"
+        "${CW_VKD3D_LIBRARY_DIR}/libvkd3d-shader.a"
+        "${CW_VKD3D_LIBRARY_DIR}/libvkd3d-common.a")
+    # loader.c resolves this at device creation, not at link time. Never
+    # rely on the user's DYLD environment or search a Homebrew prefix.
+    set(mvk "${CW_NEPTUNE_MVK_DIR}/libMoltenVK.dylib")
+    foreach(input IN LISTS objects virgl vkd3d mvk)
+        if(NOT EXISTS "${input}" OR IS_DIRECTORY "${input}")
+            message(FATAL_ERROR "Missing private Neptune server link input: ${input}")
+        endif()
+    endforeach()
+
+    set_source_files_properties(${objects} PROPERTIES EXTERNAL_OBJECT TRUE)
+    # A cold-boot controller can use the same broker as the native app.
+    # Do not link the renderer or its driver dependencies into the owner.
+    add_library(cocoa_way_neptune_sponsor MODULE EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/broker.c")
+    target_compile_features(cocoa_way_neptune_sponsor PRIVATE c_std_11)
+    target_compile_options(cocoa_way_neptune_sponsor PRIVATE -Wall -Wextra -Werror)
+    set_target_properties(cocoa_way_neptune_sponsor PROPERTIES PREFIX "" SUFFIX ".bundle"
+                          OUTPUT_NAME cocoa-way-neptune-sponsor)
+    add_executable(cocoa_way_neptune_server EXCLUDE_FROM_ALL ${objects})
+    set_target_properties(cocoa_way_neptune_server PROPERTIES
+        OUTPUT_NAME cocoa-way-neptune-server LINKER_LANGUAGE C
+        BUILD_RPATH "${CW_NEPTUNE_MVK_DIR};${CW_VIRGL_BUILD_DIR}/src"
+        INSTALL_RPATH "@executable_path/../Frameworks")
+    target_link_libraries(cocoa_way_neptune_server PRIVATE
+        cocoa_way_neptune_owner cocoa_way_neptune_entry
+        cocoa_way_neptune_virgl cocoa_way_neptune_child
+        ${virgl} m "-framework OpenGL" ${vkd3d})
+    # The Venus archives contain LTO objects targeting macOS 27. Keep that
+    # minimum local to this link, not the other native graphics consumers.
+    if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 27.0)
+        target_link_options(cocoa_way_neptune_server PRIVATE -mmacosx-version-min=27.0)
+    endif()
+    target_link_options(cocoa_way_neptune_server PRIVATE "LINKER:-dead_strip_dylibs")
+endfunction()
+
+cw_neptune_add_server()

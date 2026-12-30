@@ -1,0 +1,54 @@
+// Owned local state under the caller's serialization. No host handles.
+#![no_std]
+
+struct Ledger {
+    generation:u64, submitted:u64, gpu:u64, source:u64,
+    returned:u64, positive:u64, first:u64, second:u64
+}
+
+// Host-issued stream limit. No reserved source or display ticket until encode.
+#[no_mangle]
+pub fn cw_frame_gate_v1(l:*Ledger, limit:u64, fetching:u32, ready:u32)->u32 {
+    if (l as u64)==0 || l.generation==0 || l.submitted==0 || fetching!=0 ||
+       l.gpu!=l.submitted || l.source!=l.submitted || (l.first!=0 && l.second!=0) {return 0;}
+    if ready==0 && l.submitted<limit {return 2;}
+    1
+}
+
+#[no_mangle]
+pub fn cw_frame_apply_v1(l:*Ledger, event:u32, generation:u64, serial:u64)->u32 {
+    if (l as u64)==0 || generation==0 || generation!=l.generation ||
+       serial==0 || serial==0xffffffffffffffff {return 0;}
+    let prev:u64=serial-1;
+    if event==1 {
+        // Reader release requires BOTH the image owner and the GPU.
+        if l.submitted!=prev || l.gpu!=prev || l.source!=prev {return 0;}
+        if l.first==0 {l.first=serial;}
+        else if l.second==0 {l.second=serial;}
+        else {return 0;}
+        l.submitted=serial;
+        return 1;
+    }
+    if event==3 {
+        if l.submitted!=serial || l.gpu!=prev {return 0;}
+        l.gpu=serial;
+        return 1;
+    }
+    if event==4 {
+        if l.submitted!=serial || l.source!=prev {return 0;}
+        l.source=serial;
+        return 1;
+    }
+
+    // Displays retire independently: even a later serial can return first.
+    if l.first!=serial && l.second!=serial {return 0;}
+    if event==2 {
+        if l.submitted!=serial || l.gpu!=prev || l.source!=prev {return 0;}
+        l.submitted=prev;
+    } else if event==5 || event==6 {
+        l.returned+=1;
+        if event==6 {l.positive+=1;}
+    } else {return 0;}
+    if l.first==serial {l.first=0;} else {l.second=0;}
+    1
+}

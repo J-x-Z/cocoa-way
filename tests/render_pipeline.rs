@@ -142,12 +142,18 @@ fn cached_empty_damage_keeps_validation_preflight_and_shared_finish_wired() {
     let preflight = render.find(".preflight_pixels(").unwrap();
     let route = render.find("prepared.draw_or_snapshot(").unwrap();
     let cached = render.find("renderer.draw_prepared_cached(").unwrap();
-    let snapshot = render.find("crate::render::with_buffer_pixels(").unwrap();
+    let snapshot = render.find("renderer.draw_prepared_shm(").unwrap();
     let finish = render.find("rendered += finish_buffer_upload(").unwrap();
     assert!(metadata < preflight && preflight < route && route < cached);
     assert!(cached < snapshot && snapshot < finish);
 
     let renderer = include_str!("../src/metal_renderer.rs");
+    let (_, read) = renderer
+        .split_once("pub(crate) fn draw_prepared_shm(")
+        .unwrap();
+    let (read, _) = read.split_once("fn draw_prepared_pixels(").unwrap();
+    assert!(read.contains("PixelUpload::Shared(alpha)"));
+    assert!(read.contains("crate::render::with_buffer_pixels("));
     let (_, cached) = renderer
         .split_once("pub(crate) fn draw_prepared_cached(")
         .unwrap();
@@ -159,5 +165,6 @@ fn cached_empty_damage_keeps_validation_preflight_and_shared_finish_wired() {
     assert!(cached.contains("entry.buffer_id = buffer_id"));
     assert!(cached.contains("geometry, entry.alpha"));
     assert!(!cached.contains("replaceRegion_"));
-    assert!(renderer.contains("same_size && same_format,"));
+    assert!(renderer.contains("same_size && same_format && !entry.needs_full"));
+    assert!(render.contains("renderer.invalidate_damage(&surface_id)"));
 }

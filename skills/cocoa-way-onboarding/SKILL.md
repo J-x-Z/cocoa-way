@@ -7,6 +7,113 @@ description: Guide virtual machine, Apple Container, application and SSH/local W
 
 Keep setup local, reviewable, and reversible.
 
+For a matching offline application runtime on an external APFS drive, the
+owner may select the runtime root in Virtual Machines or run
+`cocoa-wayctl app-library use DIRECTORY`. This is not a game directory.
+No files are copied; reconnect that drive before use. To use the runtime
+beside the app again choose Reset or `cocoa-wayctl app-library reset`.
+Reload and check `cocoa_way_app_preview` again. MCP cannot change this.
+
+For Heaven 4.0 Basic, use `cocoa_way_app_preview` without arguments. Only
+when `catalog.heaven-4.0.pinned_entry` is true, offer the owner the local
+Virtual Machines catalog button or `cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY`.
+This separate experimental WoW64 path accepts only the matching original
+Windows folder containing `bin` and `data`. It does not check the game until
+local launch, download anything, score it or support arbitrary 32-bit EXEs.
+Never ask for game files, a local path or credentials through MCP.
+
+For a trusted standalone Windows x64 executable, call `cocoa_way_app_preview`
+with no arguments. Only offer installed DX11 or DX12 entries. The owner
+selects the EXE in Virtual Machines, reviews up to 2,047 data files and
+enters one literal ASCII argument per line. The local CLI form is
+`cocoa-wayctl app-run [--session] dx11|dx12 EXE` with `--asset RELATIVE_FILE`
+or `--asset-dir SUBFOLDER` under the EXE's directory, then `--` before
+arguments. Only explicitly selected subfolders include visible files
+recursively. The same limits apply in the CLI. Never select a whole installation.
+No files, paths or arguments go to MCP. No Mac folder is mounted.
+Both modes run FEX and Proton in a temporary offline Linux VM, not Windows.
+Up to 512 MiB including the EXE; no persistent saves. If required, the owner
+can select the adjacent official x64 SDL2.dll or SDL3.dll individually
+(e.g. `--asset SDL3.dll`). Match version, size and SHA-256 in
+`official_x64_sdl`; no other DLLs or nested libraries. Never replace
+the application's files or download dependencies automatically.
+Preview is silent and limited to 78 seconds. Offer a long session only
+if its own pinned entry is present: audio output only; quit the app, click
+Stop, or use Ctrl-C. In Virtual Machines, Stop can also cancel file preparation
+for either mode. Wait for cleanup before retrying. In a long session, press F8
+when prompted in the game window title, then check the title for confirmation,
+failure or timeout. Esc or changing focus releases the pointer.
+Check GPU and timed frame counts separately.
+For a session with `controller.pinned_entry`, the user may select Gamepad >
+Connect Gamepad in the focused game window. One extended controller, off by
+default. Losing focus disconnects it. MCP never enables or checks hardware.
+With `session.view.pinned_entry`, use View > Enter Full Screen in the game
+window. To keep its resolution on the next window resize, choose View >
+Keep Game Resolution When Resizing. The setting is per window. MCP cannot
+change it, and the guest cannot move the Mac to another Space.
+When present in app-run results, `rx_to_presented` describes the host viewer
+only (nanoseconds). Check sample count and truncation. It cannot measure
+end-to-end input latency, and missing timing is not zero.
+
+For games call `cocoa_way_game_preview` with no arguments. Show only the
+available local commands. This is discovery, not a boot or a rendering test.
+The optional `librequake.x64` entry runs a Windows x64 Direct3D 11 build
+with Proton and FEX in a temporary Linux guest, not Windows. Its play and
+QA commands require separate local kits. Check `librequake.x64.kit`:
+Discovery checks `FTEPayload3`, `FTEPayload2`, `FTEVenus`, then `FTEJournal`.
+These require a matching pair. With `kit_local_inputs`, keep both profiles
+and their inputs together on the installation volume. Do not copy the
+launchers alone. `virtio_decoder` describes a matched entry, not a verified
+boot or a performance claim.
+`ReadyJournal` supports a single profile. If a pair is incomplete or mixed, repair the kit
+rather than switching profiles. In play, click inside the game,
+move the mouse, then press F8 when the game requests capture. Esc releases
+the mouse. WASD moves, left click fires, right click jumps. Press and
+release F10 to quit. Hold Fn with F8 or F10 on a media keyboard.
+QA verifies a virtual seat, movement and turning; it cannot confirm human
+input. A successful run can still report Wine diagnostics or missing
+display timestamps. If all timestamps are missing, acknowledged
+inputs still cannot verify a displayed frame after a turn. Do not
+substitute the native build for a missing kit.
+For x64 CLI receipts, RX means the host received a frame. The P50/P95/P99
+values end at Core Animation presentation, not physical display or input.
+Report optional `summary.cadence.observed` for the entire joined series,
+separately from `scripted_play` (movement to unlock). Convert millifps to
+FPS by dividing by 1000. 1% low uses the mean time of the slowest 1% of
+intervals, rounded up in count, with at least 100 intervals. If unavailable,
+do not estimate FPS from uploads or submissions.
+Offer `librequake.audio_qa.command` only when present. It needs its own
+scripted kit and the original read-only base. The CLI starts a temporary
+guest to measure muted audio transport across focus changes. It neither
+plays nor records sound; the timing is not speaker or input latency.
+The independent `librequake.x64.audio_qa.command` checks streamed game PCM
+under Proton, not native focus changes. Offer it only when present, never
+as a Play fallback. `audio_qa.packet_to_discard_p*_ns` starts after a full
+host packet arrives; it excludes game, transport and speaker latency.
+Neither diagnostic can be started by MCP.
+The separate `windows_sopwith` developer entry uses a prepared temporary
+Windows clone. The window route needs manual start and shutdown even in QA.
+The optional `owner_qa` route is for a developer at a foreground terminal:
+inspect a fresh guest-only frame before every fixed QA step. No arbitrary
+command, installer selection, host input or MCP launch is supported.
+Do not infer general DirectX or Steam support from this preview.
+
+Check the nested `direct.pinned_entry` separately. Direct presentation uses
+an app-specific Windows graphics path. Both modes require local approval
+in the guest console. In play, click the picture to start or regain focus;
+the green button toggles full screen. Black bars do not start the game.
+QA scripts input after approval. Shut down the temporary guest in its console.
+MCP cannot start or approve a run. Do not count scripted input as manual play.
+
+The optional `sopwith_proton.qa` command tests the Windows x64 executable
+on Linux with FEX, Proton 11 and VKD3D-Proton. This is not interactive play.
+Report its 301 game frames separately from window timing coverage and check
+diagnostics even when the game passes. No Steam account is required.
+Read `sopwith_proton.experiment` first. R26 checks the static D3D12-to-Vulkan
+topology used by this workload, not general DX12 support. R24 remains a
+baseline only when the R26 kit is absent. If an installed kit fails validation,
+repair it rather than switching runners. MCP only reports availability.
+
 1. Call `cocoa_way_onboarding` with the user's goal. For a VM use `virtual-machine`, then `cocoa_way_machine_plan` for media and provider limits instead of the container flow below. Check `cocoa_way_machines` for cached availability; null means unprobed. With control enabled, `cocoa_way_open_panel` accepts `{"page":"machines"}`; only the user controls power and disks.
 2. For Apple Container, confirm that Apple's separate `container` runtime is installed. If it is missing, direct the user to `https://github.com/apple/container/releases/latest`; if it is stopped, direct the user to Container > Apple Container > Start System.
 3. Call `cocoa_way_image_sources`, then `cocoa_way_application_template` with the chosen image and command.

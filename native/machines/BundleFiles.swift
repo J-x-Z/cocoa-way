@@ -17,6 +17,14 @@ final class BundleFile {
     private let name: String
     private var parentFD: Int32 { directory?.handle.fileDescriptor ?? AT_FDCWD }
 
+    init(selectedMedia handle: FileHandle, path: String) throws {
+        directory = nil
+        name = path
+        url = URL(fileURLWithPath: path)
+        self.handle = handle
+        try check()
+    }
+
     init(_ path: String, in directory: BundleFile? = nil, flags: Int32 = O_RDONLY) throws {
         self.directory = directory
         name = path

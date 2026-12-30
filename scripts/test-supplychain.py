@@ -3,7 +3,9 @@
 
 import copy
 from datetime import date
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -270,6 +272,92 @@ class BundleTests(unittest.TestCase):
         helpers = re.search(r"^for helper in (.+); do$", script, re.MULTILINE)
         self.assertIsNotNone(helpers)
         self.assertEqual(set(helpers.group(1).split()), set(bundle.EXECUTABLES[1:]))
+
+    def test_only_pinned_interactive_kit_and_matching_read_only_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            hashes = {}
+            for name in (*bundle.SURFACE_FILES, bundle.BRIDGE):
+                data = name.encode()
+                if name == bundle.MEDIA:
+                    data = bytes(16 * 2048) + b"\x01CD001\x01" + bytes(33) + b"COCOA_WAY".ljust(32)
+                (root / name).write_bytes(data)
+                (root / name).chmod(0o400 if name == bundle.MEDIA else 0o700)
+                hashes[name] = hashlib.sha256(data).hexdigest()
+            manifest = dict(version=1, protocol="CWT1", host="macos-arm64", guest="linux-aarch64",
+                            worker_option="--surface-viewer", guest_mode="run-virtio", gtk_fixture=False,
+                            app=dict(requires_approval=True, clipboard=False), sha256=hashes,
+                            manual_start=dict(option="--manual-start", offer="viewer_offer",
+                                              start="viewer-start", skip="viewer-skip"),
+                            bridge_media=dict(option="--bridge-media", label="COCOA_WAY",
+                                              read_only=True, contents=[bundle.BRIDGE]))
+
+            def pin(**updates):
+                data = json.dumps({**manifest, **updates}).encode()
+                (root / "kit.json").write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            with mock.patch.object(bundle.subprocess, "check_output") as tar:
+                tar.return_value = bundle.BRIDGE.encode()
+                pins = bundle.load_surface_kit(root, pin())
+                self.assertEqual(set(pins), {bundle.VM_HELPER, bundle.VIEWER, bundle.MEDIA})
+                with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
+                    bundle.load_surface_kit(root, "0" * 64)
+                for invalid in [dict(gtk_fixture=True), dict(app_slot="CWT1_SLOT1"),
+                                dict(manual_start={}), dict(sha256={}), dict(host="linux-aarch64")]:
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        bundle.load_surface_kit(root, pin(**invalid))
+                tar.side_effect = [bundle.BRIDGE.encode(), b"other bridge"]
+                with self.assertRaisesRegex(ValueError, "matching Linux bridge"):
+                    bundle.load_surface_kit(root, pin())
+            (root / bundle.MEDIA).chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                bundle.verify_surface_files(root, pins)
+            (root / bundle.MEDIA).chmod(0o400)
+            (root / bundle.VIEWER).write_bytes(b"re-signed")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                bundle.verify_surface_files(root, pins)
+            (root / bundle.VIEWER).unlink()
+            with self.assertRaises(FileNotFoundError):
+                bundle.verify_surface_files(root, pins)
+            (root / bundle.VIEWER).symlink_to(root / bundle.VM_HELPER)
+            with self.assertRaisesRegex(ValueError, "regular kit file"):
+                bundle.verify_surface_files(root, pins)
+
+    def test_surface_worker_must_recognize_both_siblings(self):
+        valid = dict(state="ready", arch="arm64", surface_viewer=True, bridge_media=True,
+                     min_cpus=1, max_cpus=4, min_memory_mib=512, max_memory_mib=4096)
+        with mock.patch.object(bundle.subprocess, "check_output") as probe:
+            probe.return_value = json.dumps(valid)
+            bundle.check_surface_probe(bundle.VM_HELPER)
+            self.assertEqual(probe.call_args.args[0], [bundle.VM_HELPER, "--probe"])
+            for invalid in [dict(state="failed"), dict(arch="x86_64"), dict(surface_viewer=1),
+                            dict(bridge_media=False), dict(max_cpus=0), dict(max_memory_mib=1)]:
+                probe.return_value = json.dumps({**valid, **invalid})
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    bundle.check_surface_probe(bundle.VM_HELPER)
+
+    def test_failed_surface_check_does_not_publish_or_fall_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app = root / "Application With Spaces.app"
+            argv = ["bundle", str(app), "--surface-kit", str(root), "--surface-kit-sha256", "a" * 64]
+            with (mock.patch.object(sys, "argv", argv),
+                  mock.patch.object(bundle.platform, "system", return_value="Darwin"),
+                  mock.patch.object(bundle.platform, "machine", return_value="arm64"),
+                  mock.patch.object(bundle.platform, "mac_ver", return_value=("14.0", "", "")),
+                  mock.patch.object(bundle, "load_surface_kit", return_value={}),
+                  mock.patch.object(bundle, "create_bundle", side_effect=lambda path, *_: path.mkdir()) as create,
+                  mock.patch.object(bundle, "check_bundle", side_effect=ValueError("unmatched")) as check):
+                with self.assertRaisesRegex(ValueError, "unmatched"):
+                    bundle.main()
+                self.assertEqual(list(root.iterdir()), [])
+                create.assert_called_once()
+                check.side_effect = None
+                bundle.main()
+                self.assertTrue(app.is_dir())
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    bundle.main()
 
     def test_bare_loader_and_executable_rpaths_are_valid(self):
         binary = Path("/Example.app/Contents/Frameworks/libxkbcommon.dylib")

@@ -11,6 +11,7 @@ mod worker;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ use serde::Deserialize;
 use crate::config_file::invalid;
 use crate::container_sessions::ProfileId;
 use crate::event_loop_signal::Sender;
+use crate::game_preview::{FteKit, ProtonKit};
+use crate::game_session::{Game, GameSession, GameStats, Played, libre::LibreStats};
 use crate::messages::CompositorMessage;
 pub(crate) use guest_catalog::GuestCatalog;
 use library::Library;
@@ -46,8 +49,82 @@ pub(crate) enum State {
 pub(crate) enum Boot {
     Disk,
     Installer,
+    InstallerOnce,
+    DataIso,
     GuestTools,
+    WindowsDiagnostics,
     Viewer,
+}
+
+impl Boot {
+    fn check_provider(self, entry: &Entry) -> io::Result<()> {
+        match self {
+            Boot::InstallerOnce if entry.spec.provider == Provider::MacOS =>
+                Err(invalid("One-time installers require a Linux or Windows virtual machine.")),
+            Boot::DataIso if !matches!(entry.spec.provider, Provider::Linux | Provider::WindowsHvf | Provider::WindowsTcg) =>
+                Err(invalid("Data ISO attachment requires a Linux or Windows disk boot.")),
+            Boot::GuestTools if entry.spec.provider != Provider::Linux =>
+                Err(invalid("Guest Tools require a Linux disk boot.")),
+            Boot::WindowsDiagnostics if entry.spec.provider != Provider::WindowsHvf
+                || entry.spec.arch != "arm64" || entry.spec.translation != Translation::Native =>
+                Err(invalid("Windows diagnostics require an ARM64 disk boot.")),
+            Boot::Viewer => viewer::check_boot(entry),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One opted-in session only. Never expose device paths or trust an agent
+/// report as evidence of host acceleration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WindowsGraphics {
+    Waiting,
+    Unavailable,
+    Unsupported,
+    Untested,
+    NoCandidate,
+    Failed,
+    #[serde(rename = "11_0")]
+    Level110,
+    #[serde(rename = "11_1")]
+    Level111,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WindowsD3D12 {
+    MissingRuntime,
+    NoCandidate,
+    Untested,
+    Failed,
+    Created,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowsReport {
+    pub d3d11: WindowsGraphics,
+    pub d3d12: Option<WindowsD3D12>,
+}
+
+impl WindowsReport {
+    const WAITING: Self = Self { d3d11: WindowsGraphics::Waiting, d3d12: None };
+
+    fn summary(self) -> serde_json::Value {
+        let mut result = serde_json::json!({"source": "guest", "d3d11": self.d3d11});
+        if let Some(test) = self.d3d12 {
+            result["d3d12"] = serde_json::json!(test);
+        }
+        result
+    }
+
+    fn update(current: &mut Option<Self>, state: State, next: Option<Self>) {
+        if matches!(state, State::Stopped | State::Stopping | State::Failed) {
+            *current = None;
+        } else if *current == Some(Self::WAITING) && next.is_some() {
+            *current = next;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +137,12 @@ pub(crate) struct Row {
     pub allocated: Option<u64>,
     pub can_install: bool,
     pub installer: bool,
+    pub data_iso_attached: bool,
     pub install_percent: Option<u8>,
     pub console: bool,
     pub shutdown_requested: bool,
     pub guest_catalog: Option<Arc<GuestCatalog>>,
+    pub windows_graphics: Option<WindowsReport>,
     viewer: Option<Arc<viewer::Snapshot>>,
     viewer_counters: Option<viewer::Counters>,
     generation: Option<u64>,
@@ -77,6 +156,12 @@ impl Row {
     pub fn active(&self) -> bool {
         self.generation.is_some()
     }
+    fn can_choose_installer(&self) -> bool {
+        // Failed is an idle recovery state only after the child has been reaped.
+        !self.active() && !self.busy && self.allocated.is_some()
+            && matches!(self.state, State::Stopped | State::Failed)
+            && self.entry.spec.provider != Provider::MacOS
+    }
     pub fn catalog_source(&self) -> Option<(ProfileId, u64)> {
         self.guest_catalog.as_ref()?;
         Some((self.entry.spec.id, self.generation?))
@@ -86,17 +171,164 @@ impl Row {
     }
     pub fn shortcut(&self, supported: bool) -> Option<Request> {
         if self.active() {
-            return (!self.entry.spec.provider.windows()
-                && matches!(self.state, State::Running | State::Paused))
-            .then(|| self.command(Op::Show));
+            return (!self.entry.spec.provider.windows() && matches!(self.state, State::Running | State::Paused))
+                .then(|| self.command(Op::Show));
         }
         (supported && !self.busy && self.allocated.is_some())
             .then(|| Request::Start(self.entry.clone(), Boot::Disk))
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview<T = GameStats> {
+    Ready,
+    Active,
+    Finished(T),
+}
+
+impl<T: serde::Serialize> Preview<T> {
+    fn summary(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Ready => json!({"state":"ready"}),
+            Self::Active => json!({"state":"active"}),
+            Self::Finished(stats) => {
+                let mut result = json!(stats);
+                result["state"] = json!("finished");
+                result
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalModes {
+    pub preview: bool,
+    pub session: bool,
+}
+
+impl LocalModes {
+    pub fn supports(self, continuous: bool) -> bool {
+        if continuous {
+            self.session
+        } else {
+            self.preview
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalMode {
+    pub dx12: bool,
+    pub continuous: bool,
+}
+
+impl LocalMode {
+    fn installed(self) -> bool {
+        if self.continuous {
+            crate::game_preview::local_session_runner(self.dx12).is_some()
+        } else {
+            crate::game_preview::local_app_runner(self.dx12).is_some()
+        }
+    }
+}
+
+// Heaven uses the DX11 session transport, never the user's x64 result slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalTarget {
+    X64(LocalMode),
+    Heaven,
+}
+
+impl LocalTarget {
+    fn mode(self) -> LocalMode {
+        match self {
+            Self::X64(mode) => mode,
+            Self::Heaven => LocalMode { dx12: false, continuous: true },
+        }
+    }
+}
+
+// Arc identity is private to a single launch. Old buttons and reader messages
+// retain their own allocation, even when the next launch has the same mode.
+#[derive(Debug, Default)]
+pub(crate) struct PreviewToken(AtomicU8);
+
+impl PreviewToken {
+    const COMMITTED: u8 = 0;
+    const PREPARING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    fn preparing() -> Arc<Self> {
+        Arc::new(Self(AtomicU8::new(Self::PREPARING)))
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    // The owner is busy packaging, so enqueuing Stop alone would be too
+    // late. Once committed, only the owner can stop and reap the child.
+    fn cancel_preparation(&self) -> bool {
+        matches!(
+            self.0.compare_exchange(
+                Self::PREPARING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(_) | Err(Self::CANCELLED)
+        )
+    }
+
+    fn commit(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PREPARING,
+                Self::COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+fn take_finished<T>(
+    slot: &mut Option<(Arc<PreviewToken>, T)>,
+    token: &Arc<PreviewToken>,
+) -> Option<T> {
+    slot.take_if(|(current, _)| Arc::ptr_eq(current, token))
+        .map(|(_, session)| session)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalPhase {
+    Preparing(Arc<PreviewToken>),
+    Running(Arc<PreviewToken>),
+    Stopping,
+    Stopped,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct View {
+    pub preview_kits: Vec<crate::game_preview::Kit>,
+    pub preview: Option<Preview>,
+    // Cached by the owner. Never put the library path or raw errors in a view.
+    pub app_library_selected: bool,
+    pub app_library_error: Option<io::ErrorKind>,
+    // Each API has two independent kits and one last result, never the selection.
+    pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
+    pub local_modes: [LocalModes; 2],
+    pub heaven: Option<Preview<crate::game_session::local_app::Stats>>,
+    pub local_run: Option<(LocalTarget, LocalPhase)>,
+    pub libre: Option<Preview<LibreStats>>,
+    pub fte: Option<(FteKit, Preview<LibreStats>)>,
+    pub fte_sustain: Option<Preview<LibreStats>>,
+    pub scene12: Option<Preview<LibreStats>>,
+    pub windows_game: Option<Preview<crate::game_session::windows::WindowsStats>>,
+    pub windows_ready: Option<Preview<crate::game_session::windows::WindowsStats>>,
+    pub windows_direct: Option<Preview<crate::game_session::scanout::Stats>>,
+    pub proton_qa: Option<(ProtonKit, Preview<crate::game_session::proton::Stats>)>,
     pub rows: Vec<Row>,
     pub folder: Option<PathBuf>,
     pub limits: Option<Limits>,
@@ -105,25 +337,237 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub(crate) fn needs_quit_confirmation(&self) -> bool {
+        self.working || self.preview_busy() || self.rows.iter().any(Row::active)
+    }
+
+    pub(crate) fn preview_busy(&self) -> bool {
+        matches!(self.local_run, Some((_, LocalPhase::Preparing(_))))
+            || self.preview == Some(Preview::Active) || self.libre == Some(Preview::Active)
+            || self.local_apps.contains(&Some(Preview::Active))
+            || self.heaven == Some(Preview::Active)
+            || matches!(self.fte, Some((_, Preview::Active)))
+            || self.fte_sustain == Some(Preview::Active)
+            || self.scene12 == Some(Preview::Active)
+            || self.windows_game == Some(Preview::Active)
+            || self.windows_ready == Some(Preview::Active)
+            || self.windows_direct == Some(Preview::Active)
+            || matches!(self.proton_qa, Some((_, Preview::Active)))
+    }
+
+    pub(crate) fn can_pick_app(&self, mode: LocalMode) -> bool {
+        self.local_modes[usize::from(mode.dx12)].supports(mode.continuous)
+            && !self.working
+            && !self.preview_busy()
+    }
+
+    pub(crate) fn can_pick_heaven(&self) -> bool {
+        self.heaven.is_some() && !self.working && !self.preview_busy()
+    }
+
+    pub(crate) fn can_change_app_library(&self) -> bool {
+        !self.working && !self.preview_busy()
+            && matches!(self.local_run, None | Some((_, LocalPhase::Stopped)))
+    }
+
+    fn update_app_library(&mut self, selected: bool, replaced: bool) {
+        // A different library can offer exactly the same APIs. Its card must
+        // not inherit the previous library's receipts or stopped state.
+        if replaced || selected != self.app_library_selected {
+            self.local_apps = [None, None];
+            self.local_modes = Default::default();
+            self.heaven = None;
+            self.local_run = None;
+        }
+        self.app_library_selected = selected;
+        self.app_library_error = None;
+    }
+
+    fn set_heaven(&mut self, available: bool) {
+        self.heaven = available.then(|| self.heaven.unwrap_or(Preview::Ready));
+        if !available && matches!(self.local_run, Some((LocalTarget::Heaven, LocalPhase::Stopped))) {
+            self.local_run = None;
+        }
+    }
+
+    fn set_local_modes(&mut self, dx12: bool, modes: LocalModes) {
+        let index = usize::from(dx12);
+        self.local_modes[index] = modes;
+        self.local_apps[index] = match self.local_apps[index] {
+            _ if !modes.preview && !modes.session => None,
+            Some(Preview::Finished(stats)) if modes.supports(stats.continuous) => {
+                Some(Preview::Finished(stats))
+            }
+            _ => Some(Preview::Ready),
+        };
+        if let Some((LocalTarget::X64(mode), LocalPhase::Stopped)) = self.local_run
+            && mode.dx12 == dx12
+            && !modes.supports(mode.continuous)
+        {
+            self.local_run = None;
+        }
+    }
+
+    fn begin_local(&mut self, target: LocalTarget, token: Arc<PreviewToken>) {
+        self.local_run = Some((target, LocalPhase::Running(token)));
+        match target {
+            LocalTarget::X64(mode) => self.begin_preview(Game::LocalApp(mode.dx12)),
+            LocalTarget::Heaven => self.heaven = Some(Preview::Active),
+        }
+    }
+
+    fn begin_preview(&mut self, game: Game) {
+        // The three Windows choices share one card. Do not imply the last
+        // run finished or reclaimed its disk if this attempt fails.
+        if matches!(game, Game::WindowsSopwith | Game::WindowsReady | Game::WindowsScanout) {
+            self.windows_game = self.windows_game.map(|_| Preview::Ready);
+            self.windows_ready = self.windows_ready.map(|_| Preview::Ready);
+            self.windows_direct = self.windows_direct.map(|_| Preview::Ready);
+        }
+        match game {
+            Game::LocalApp(dx12) => {
+                for state in self.local_apps.iter_mut().flatten() {
+                    *state = Preview::Ready;
+                }
+                self.local_apps[usize::from(dx12)] = Some(Preview::Active);
+            }
+            Game::Sopwith(_) => self.preview = Some(Preview::Active),
+            Game::LibreQuake | Game::LibreAudioQa => self.libre = Some(Preview::Active),
+            Game::Fte(FteKit::Sustain92) => self.fte_sustain = Some(Preview::Active),
+            Game::Fte(kit) => self.fte = Some((kit, Preview::Active)),
+            Game::Scene12 => self.scene12 = Some(Preview::Active),
+            Game::WindowsSopwith => self.windows_game = Some(Preview::Active),
+            Game::WindowsReady => self.windows_ready = Some(Preview::Active),
+            Game::WindowsScanout => self.windows_direct = Some(Preview::Active),
+            Game::ProtonQa(kit) => self.proton_qa = Some((kit, Preview::Active)),
+        }
+    }
+
+    fn stop_local(&mut self, token: &Arc<PreviewToken>, cancel: impl FnOnce() -> io::Result<()>) {
+        let Some((mode, LocalPhase::Running(current))) = &self.local_run else {
+            return;
+        };
+        if !Arc::ptr_eq(current, token) {
+            return;
+        }
+        if cancel().is_err() {
+            self.error = Some(LOCAL_APP_STOP_FAILED.into());
+            return;
+        }
+        if self.error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
+            self.error = None;
+        }
+        self.local_run = Some((*mode, LocalPhase::Stopping));
+    }
+
+    fn finish_preview(&mut self, result: io::Result<Played>) {
+        if let Some((target, LocalPhase::Running(_) | LocalPhase::Stopping)) = self.local_run {
+            let mode = target.mode();
+            let slot = match target {
+                LocalTarget::X64(_) => &mut self.local_apps[usize::from(mode.dx12)],
+                LocalTarget::Heaven => &mut self.heaven,
+            };
+            if self.error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
+                self.error = None;
+            }
+            if let Some((_, LocalPhase::Stopping)) = self.local_run.take() {
+                // finish() still checked the receipt and reaped the child. A
+                // racing success must not turn an operator stop into a pass.
+                *slot = Some(Preview::Ready);
+                self.local_run = Some((target, LocalPhase::Stopped));
+                if let Err(error) = result
+                    && error.kind() != io::ErrorKind::Interrupted
+                {
+                    self.error = Some(app_failure(&error).into());
+                }
+                return;
+            }
+            *slot = Some(match result {
+                Ok(Played::LocalApp(stats))
+                    if *slot == Some(Preview::Active)
+                        && mode.dx12 == stats.dx12
+                        && mode.continuous == stats.continuous =>
+                {
+                    Preview::Finished(stats)
+                }
+                other => {
+                    let message = match other {
+                        Err(error) => app_failure(&error),
+                        Ok(_) => LOCAL_APP_FAILED,
+                    };
+                    self.error = Some(message.into());
+                    Preview::Ready
+                }
+            });
+            return;
+        }
+        match result {
+            Ok(Played::LocalApp(_)) => self.error = Some(LOCAL_APP_FAILED.into()),
+            Ok(Played::Sopwith(data)) => self.preview = Some(Preview::Finished(data.summary)),
+            Ok(Played::LibreQuake(data)) => self.libre = Some(Preview::Finished(data.summary)),
+            Ok(Played::Fte(data)) if data.kit == FteKit::Sustain92 => {
+                self.fte_sustain = Some(Preview::Finished(data.summary));
+            }
+            Ok(Played::Fte(data)) => self.fte = Some((data.kit, Preview::Finished(data.summary))),
+            Ok(Played::Scene12(data)) => self.scene12 = Some(Preview::Finished(data.summary)),
+            Ok(Played::WindowsSopwith(data)) => self.windows_game = Some(Preview::Finished(data.summary)),
+            Ok(Played::WindowsReady(data)) => self.windows_ready = Some(Preview::Finished(data.summary)),
+            Ok(Played::WindowsScanout(data)) => self.windows_direct = Some(Preview::Finished(data.summary)),
+            Ok(Played::ProtonQa(data)) => {
+                self.proton_qa = Some((data.summary.experiment, Preview::Finished(data.summary)));
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                if self.windows_game == Some(Preview::Active) {
+                    self.windows_game = Some(Preview::Ready);
+                }
+                if self.windows_ready == Some(Preview::Active) {
+                    self.windows_ready = Some(Preview::Ready);
+                }
+                if self.windows_direct == Some(Preview::Active) {
+                    self.windows_direct = Some(Preview::Ready);
+                }
+                if let Some((kit, Preview::Active)) = self.proton_qa {
+                    self.proton_qa = Some((kit, Preview::Ready));
+                }
+                if self.libre == Some(Preview::Active) {
+                    self.libre = Some(Preview::Ready);
+                }
+                if self.scene12 == Some(Preview::Active) {
+                    self.scene12 = Some(Preview::Ready);
+                }
+                if let Some((kit, Preview::Active)) = self.fte {
+                    self.fte = Some((kit, Preview::Ready));
+                }
+                if self.fte_sustain == Some(Preview::Active) {
+                    self.fte_sustain = Some(Preview::Ready);
+                }
+                if self.preview == Some(Preview::Active) {
+                    self.preview = Some(Preview::Ready);
+                }
+            }
+        }
+    }
+
     pub(crate) fn viewer_available(&self) -> bool {
-        self.limits
-            .as_ref()
-            .is_some_and(|limits| limits.surface_viewer && limits.arch == "arm64")
+        self.limits.as_ref().is_some_and(|limits| limits.surface_viewer && limits.arch == "arm64")
     }
 
     pub fn guest_catalog(&self, source: (ProfileId, u64)) -> Option<&GuestCatalog> {
-        self.rows
-            .iter()
+        self.rows.iter()
             .find(|row| row.catalog_source() == Some(source))?
-            .guest_catalog
-            .as_deref()
+            .guest_catalog.as_deref()
     }
 
     pub fn supports(&self, entry: &Entry) -> bool {
-        self.limits.as_ref().is_some_and(|limits| {
+        self.limits.as_ref().is_some_and(|limits|
             limits.supports(entry.spec.provider, entry.spec.translation)
-                && (entry.spec.provider == Provider::WindowsTcg || entry.spec.arch == limits.arch)
-        })
+            && (entry.spec.provider == Provider::WindowsTcg || entry.spec.arch == limits.arch))
+    }
+
+    pub fn installer_once_available(&self, row: &Row) -> bool {
+        !self.working && row.can_choose_installer() && self.supports(&row.entry)
+            && self.limits.as_ref().is_some_and(|limits| limits.installer_once)
     }
 
     // Never serialize Entry, paths, guest identity data or untrusted helper
@@ -132,7 +576,7 @@ impl View {
         use serde_json::json;
         let mut summary = json!({
             "cached": true,
-            "working": self.working,
+            "working": self.working || matches!(self.local_run, Some((_, LocalPhase::Preparing(_)))),
             "registered": self.rows.len(),
             "active_here": self.rows.iter().filter(|r|r.active()).count(),
             "host_arch": architecture(),
@@ -140,6 +584,65 @@ impl View {
             "attention_required": self.error.is_some() || self.rows.iter().any(Row::attention_required),
         });
         if inventory {
+            for (index, modes) in self.local_modes.iter().enumerate() {
+                for (continuous, kind) in [(false, "preview"), (true, "session")] {
+                    if !modes.supports(continuous) {
+                        continue;
+                    }
+                    let mode = LocalMode {
+                        dx12: index == 1,
+                        continuous,
+                    };
+                    let mut state = json!({"state":"ready"});
+                    if let Some((LocalTarget::X64(current), phase)) = &self.local_run
+                        && *current == mode
+                    {
+                        state["state"] = json!(match phase {
+                            LocalPhase::Preparing(token) if token.cancelled() => "stopping",
+                            LocalPhase::Preparing(_) => "preparing",
+                            LocalPhase::Running(_) => "active",
+                            LocalPhase::Stopping => "stopping",
+                            LocalPhase::Stopped => "stopped",
+                        });
+                    } else if let Some(Preview::Finished(stats)) = self.local_apps[index]
+                        && stats.dx12 == mode.dx12
+                        && stats.continuous == continuous
+                    {
+                        state = Preview::Finished(stats).summary();
+                    }
+                    summary[format!("local_dx{}_{kind}", 11 + index)] = state;
+                }
+            }
+            if let Some(preview) = self.preview {
+                summary["sopwith_preview"] = preview.summary();
+            }
+            if let Some(libre) = self.libre {
+                summary["librequake_preview"] = libre.summary();
+            }
+            if let Some((kit, fte)) = self.fte {
+                let mut state = fte.summary();
+                state["kit"] = json!(kit);
+                summary["librequake_x64_preview"] = state;
+            }
+            if let Some(test) = self.fte_sustain {
+                summary["librequake_x64_sustain"] = test.summary();
+            }
+            if let Some(scene) = self.scene12 {
+                summary["scene12_preview"] = scene.summary();
+            }
+            if let Some(windows) = self.windows_game {
+                summary["windows_sopwith_preview"] = windows.summary();
+            }
+            if let Some(windows) = self.windows_ready {
+                summary["windows_sopwith_ready"] = windows.summary();
+            }
+            if let Some(direct) = self.windows_direct {
+                summary["windows_sopwith_direct"] = direct.summary();
+            }
+            if let Some((kit, test)) = self.proton_qa {
+                summary["sopwith_proton"] = test.summary();
+                summary["sopwith_proton"]["experiment"] = serde_json::json!(kit);
+            }
             summary["machines"] = self
                 .rows
                 .iter()
@@ -157,11 +660,17 @@ impl View {
                     "provider_available":self.limits.as_ref().map(|_| self.supports(&r.entry)),
                     "memory_mib":spec.memory_mib,"disk_gib":spec.disk_gib,
                     "allocated_bytes":r.allocated,"installer_attached":r.installer,
+                    "saved_installer_present":r.can_install,
+                    "installer_once_available":self.installer_once_available(r),
+                    "data_iso_attached":r.data_iso_attached,
                     "install_percent":r.install_percent,
                     "console_visible":r.console,"shutdown_requested":r.shutdown_requested,
                     "attention_required":r.attention_required()});
                     if let Some(catalog) = &r.guest_catalog {
                         machine["guest_catalog"] = catalog.summary();
+                    }
+                    if let Some(status) = r.windows_graphics {
+                        machine["windows_graphics"] = status.summary();
                     }
                     if let Some(phase) = r.viewer_phase() {
                         machine["viewer_phase"] = json!(phase);
@@ -207,6 +716,8 @@ impl Op {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Request {
+    Play(Game),
+    LocalApp(LocalSelection, Arc<PreviewToken>),
     Inspect,
     Refresh,
     Create(Draft),
@@ -214,11 +725,22 @@ pub(crate) enum Request {
     Forget(Entry),
     Trash(Entry),
     Start(Entry, Boot),
+    StartMedia(Entry, worker::SelectedMedia),
     Control(ProfileId, u64, Op),
     Viewer(ProfileId, u64, Arc<viewer::Snapshot>, ViewerAction),
 }
 
+// A directory exists only in the local picker and its one-shot worker message.
+pub(crate) enum AppLibrary {
+    Choose(PathBuf),
+    RestoreDefault,
+    Reload,
+}
+
 enum Message {
+    AppLibrary(AppLibrary),
+    PreviewFinished(Arc<PreviewToken>, io::Result<Vec<u8>>),
+    StopLocal(Arc<PreviewToken>),
     Action(Request),
     Report(ProfileId, u64, Option<io::Result<worker::Event>>),
     Exit(mpsc::Sender<()>),
@@ -231,7 +753,9 @@ struct Session {
     state: State,
     console: bool,
     installer: bool,
+    data_iso_attached: bool,
     guest_catalog: Option<Arc<GuestCatalog>>,
+    windows_graphics: Option<WindowsReport>,
     viewer: Option<viewer::Viewer>,
     install_percent: Option<u8>,
     shutdown_requested: bool,
@@ -240,6 +764,7 @@ struct Session {
 }
 
 struct Owner {
+    preview: Option<(Arc<PreviewToken>, GameSession)>,
     index: PathBuf,
     helper: Helper,
     sender: mpsc::SyncSender<Message>,
@@ -249,7 +774,47 @@ struct Owner {
 }
 
 impl Owner {
+    fn scan_local_apps(&mut self, replaced: bool) {
+        self.view.update_app_library(crate::game_preview::library::selected(), replaced);
+        self.view.set_heaven(crate::game_preview::wow64_runner().is_some());
+        for dx12 in [false, true] {
+            self.view.set_local_modes(
+                dx12,
+                LocalModes {
+                    preview: crate::game_preview::local_app_runner(dx12).is_some(),
+                    session: crate::game_preview::local_session_runner(dx12).is_some(),
+                },
+            );
+        }
+    }
+
     fn scan(&mut self) -> io::Result<()> {
+        if self.preview.is_none() {
+            self.scan_local_apps(false);
+            self.view.preview_kits = crate::game_preview::available();
+            self.view.preview = (!self.view.preview_kits.is_empty())
+                .then(|| self.view.preview.unwrap_or(Preview::Ready));
+            let libre = crate::game_preview::LibreKits::available();
+            self.view.libre = libre.play.then(|| self.view.libre.unwrap_or(Preview::Ready));
+            self.view.fte = libre.fte_play.map(|kit| match self.view.fte {
+                Some(previous) if previous.0 == kit => previous,
+                _ => (kit, Preview::Ready),
+            });
+            self.view.fte_sustain = libre.x64_sustain_qa
+                .then(|| self.view.fte_sustain.unwrap_or(Preview::Ready));
+            self.view.scene12 = crate::game_preview::scene12_runner()
+                .map(|_| self.view.scene12.unwrap_or(Preview::Ready));
+            self.view.windows_game = crate::game_preview::windows::entry()
+                .map(|_| self.view.windows_game.unwrap_or(Preview::Ready));
+            self.view.windows_ready = crate::game_preview::windows::ready()
+                .map(|_| self.view.windows_ready.unwrap_or(Preview::Ready));
+            self.view.windows_direct = crate::game_preview::windows::scanout()
+                .map(|_| self.view.windows_direct.unwrap_or(Preview::Ready));
+            self.view.proton_qa = ProtonKit::available().map(|kit| match self.view.proton_qa {
+                Some(previous) if previous.0 == kit => previous,
+                _ => (kit, Preview::Ready),
+            });
+        }
         let mut previous = HashMap::new();
         let catalog = Library::load(&self.index)?;
         for row in self
@@ -281,11 +846,13 @@ impl Owner {
                     },
                     generation: None,
                     guest_catalog: None,
+                    windows_graphics: None,
                     viewer: None,
                     viewer_counters: None,
                     shutdown_requested: false,
                     console: false,
                     installer: false,
+                    data_iso_attached: false,
                     install_percent: None,
                     busy: active.is_none() && info.is_some_and(|i| i.busy),
                     owned: info.is_some_and(|i| i.owned),
@@ -316,7 +883,9 @@ impl Owner {
                 row.shutdown_requested =
                     session.shutdown_requested && session.state == State::Running;
                 row.installer = session.installer;
+                row.data_iso_attached = session.data_iso_attached;
                 row.guest_catalog = session.guest_catalog.clone();
+                row.windows_graphics = session.windows_graphics;
                 let viewer = session.viewer.as_ref().filter(|_| viewer_available);
                 row.viewer = viewer.and_then(viewer::Viewer::snapshot);
                 row.viewer_counters = viewer.and_then(viewer::Viewer::counters);
@@ -340,17 +909,36 @@ impl Owner {
         Ok(())
     }
 
-    fn boot(&mut self, entry: Entry, boot: Boot) -> io::Result<()> {
+    fn boot(&mut self, entry: Entry, boot: Boot, media: Option<worker::SelectedMedia>) -> io::Result<()> {
         self.idle(&entry)?;
-        if boot == Boot::GuestTools && entry.spec.provider != Provider::Linux {
-            return Err(invalid("Guest Tools require a Linux disk boot."));
+        boot.check_provider(&entry)?;
+        if boot == Boot::InstallerOnce && !self.view.rows.iter().any(|row| {
+            row.entry == entry && row.can_choose_installer()
+        }) {
+            return Err(invalid("The machine state changed. Reload and try again."));
         }
-        let limits = self.limits()?;
-        if boot == Boot::Viewer {
-            viewer::check_boot(&entry)?;
-            if !limits.surface_viewer {
-                return Err(invalid("Window reception is unavailable on this Mac."));
+        let limits = if matches!(boot, Boot::DataIso | Boot::InstallerOnce) {
+            // The helper can be replaced while the chooser is open. Probe before
+            // handing off the file; the versioned verb also closes the stale-CLI gap.
+            let current = self.helper.probe()?;
+            if boot == Boot::InstallerOnce && !current.installer_once {
+                if let Some(cached) = self.view.limits.as_mut() {
+                    cached.installer_once = false;
+                }
+                return Err(invalid("This VM helper does not support one-time installers."));
             }
+            if boot == Boot::DataIso && !current.data_iso {
+                if let Some(cached) = self.view.limits.as_mut() {
+                    cached.data_iso = false;
+                }
+                return Err(invalid("This VM helper does not support data ISO attachment."));
+            }
+            current
+        } else {
+            self.limits()?
+        };
+        if boot == Boot::Viewer && !limits.surface_viewer {
+            return Err(invalid("Window reception is unavailable on this Mac."));
         }
         entry.spec.check_host(&limits)?;
         Library::load(&self.index)?.current(&entry)?;
@@ -360,7 +948,7 @@ impl Owner {
         self.serial += 1;
         let generation = self.serial;
         let tx = self.sender.clone();
-        let child = self.helper.start(&entry, boot, &limits, move |event| {
+        let child = self.helper.start(&entry, boot, &limits, media, move |event| {
             tx.send(Message::Report(id, generation, event)).is_ok()
         })?;
         self.sessions.insert(
@@ -372,7 +960,9 @@ impl Owner {
                 state: State::Starting,
                 console: false,
                 installer,
+                data_iso_attached: false,
                 guest_catalog: GuestCatalog::initial(boot),
+                windows_graphics: (boot == Boot::WindowsDiagnostics).then_some(WindowsReport::WAITING),
                 viewer: viewer::Viewer::initial(boot),
                 install_percent: None,
                 shutdown_requested: false,
@@ -390,8 +980,65 @@ impl Owner {
             .ok_or_else(|| invalid("The machine state changed. Reload and try again."))
     }
 
+    fn play(
+        &mut self,
+        game: Game,
+        selection: Option<(&LocalSelection, &Arc<PreviewToken>)>,
+    ) -> io::Result<()> {
+        if self.preview.is_some() {
+            return Err(invalid("The game preview is already running."));
+        }
+        let (token, (session, output)) = match (game, selection) {
+            (Game::LocalApp(dx12), Some((app, token))) if dx12 == app.target().mode().dx12 => {
+                if !app.available(&self.view) {
+                    return Err(invalid(LOCAL_APP_UNAVAILABLE));
+                }
+                let prepared = app.prepare(token);
+                if crate::lifecycle_producers::GLOBAL.closing() || !token.commit() {
+                    self.view.local_run = Some((app.target(), LocalPhase::Stopped));
+                    return Ok(());
+                }
+                let started = prepared?
+                    .start()
+                    .map_err(|error| invalid(app.start_failure(&error)))?;
+                (token.clone(), started)
+            }
+            (Game::LocalApp(_), None) | (_, Some(_)) => return Err(invalid(LOCAL_APP_SELECTION)),
+            (_, None) => {
+                let scripted = matches!(game, Game::ProtonQa(_) | Game::Fte(FteKit::Sustain92));
+                (
+                    Arc::<PreviewToken>::default(),
+                    GameSession::start(game, scripted)?,
+                )
+            }
+        };
+        let sender = self.sender.clone();
+        let reader_token = token.clone();
+        std::thread::Builder::new()
+            .name("cw-game".into())
+            .spawn(move || {
+                let result = GameSession::collect(output);
+                let _ = sender.send(Message::PreviewFinished(reader_token, result));
+            })
+            .map_err(|error| match game {
+                Game::LocalApp(_) => invalid("Could not start the app preview monitor."),
+                _ => error,
+            })?;
+        if let Some((app, _)) = selection {
+            self.view.begin_local(app.target(), token.clone());
+        } else {
+            self.view.begin_preview(game);
+        }
+        self.preview = Some((token, session));
+        Ok(())
+    }
+
     fn action(&mut self, request: Request) -> io::Result<()> {
         match request {
+            Request::Play(game) => self.play(game, None)?,
+            Request::LocalApp(app, token) => {
+                self.play(Game::LocalApp(app.target().mode().dx12), Some((&app, &token)))?
+            }
             Request::Refresh | Request::Inspect => {
                 let previously_available = self.view.viewer_available();
                 self.view.limits = None;
@@ -416,7 +1063,7 @@ impl Owner {
                 let entry = library::create(&self.index, draft, &limits, |path, id| {
                     self.helper.prepare(path, id, provider, translation)
                 })?;
-                self.boot(entry, Boot::Installer)?;
+                self.boot(entry, Boot::Installer, None)?;
             }
             Request::Register(path, previous) => {
                 if let Some(e) = &previous {
@@ -434,7 +1081,8 @@ impl Owner {
                 self.idle(&entry)?;
                 Library::edit(&self.index, |catalog| catalog.remove(&entry)?.trash(trash))?;
             }
-            Request::Start(entry, boot) => self.boot(entry, boot)?,
+            Request::Start(entry, boot) => self.boot(entry, boot, None)?,
+            Request::StartMedia(entry, media) => self.boot(entry, media.boot(), Some(media))?,
             Request::Control(id, generation, op) => {
                 let session = self.session(id, generation)?;
                 session.child.send(op.wire(session.state)?)?;
@@ -445,9 +1093,7 @@ impl Owner {
                     return Err(invalid("Window reception is unavailable on this Mac."));
                 }
                 let session = self.session(id, generation)?;
-                let viewer = session
-                    .viewer
-                    .as_mut()
+                let viewer = session.viewer.as_mut()
                     .filter(|_| session.state == State::Running && !session.shutdown_requested)
                     .ok_or_else(|| invalid("Window reception is not active."))?;
                 viewer.send(&snapshot, action, |command| session.child.send(command))?;
@@ -471,13 +1117,14 @@ impl Owner {
         match event {
             Some(Ok(mut event)) => {
                 s.state = event.state;
-                s.install_percent = event
-                    .install_percent
-                    .filter(|p| *p <= 100 && event.state == State::Installing);
+                s.installer |= event.installer_once;
+                s.data_iso_attached = event.data_iso_attached;
+                s.install_percent = event.install_percent.filter(|p| *p <= 100 && event.state == State::Installing);
                 s.console = event.console;
                 s.shutdown_requested = event.shutdown_requested;
                 s.message = event.issue(s.message.take());
                 GuestCatalog::update(&mut s.guest_catalog, event.state, event.guest_catalog);
+                WindowsReport::update(&mut s.windows_graphics, event.state, event.windows_graphics);
                 if let Some(viewer) = &mut s.viewer {
                     viewer.update(event.viewer);
                 }
@@ -493,7 +1140,9 @@ impl Owner {
             Some(Err(error)) => {
                 s.child.close();
                 s.state = State::Failed;
+                s.data_iso_attached = false;
                 s.guest_catalog = None;
+                s.windows_graphics = None;
                 s.viewer = None;
                 s.message = Some(error.to_string());
                 s.deadline = Some(Instant::now() + Duration::from_secs(15));
@@ -520,7 +1169,9 @@ impl Owner {
                     row.console = false;
                     row.shutdown_requested = false;
                     row.installer = false;
+                    row.data_iso_attached = false;
                     row.guest_catalog = None;
+                    row.windows_graphics = None;
                     row.viewer = None;
                     row.viewer_counters = None;
                     row.install_percent = None;
@@ -563,14 +1214,43 @@ impl Owner {
                 },
             };
             match message {
+                Some(Message::AppLibrary(command)) => {
+                    if self.preview.is_some() || !self.view.can_change_app_library()
+                        || crate::lifecycle_producers::GLOBAL.closing()
+                    {
+                        continue;
+                    }
+                    // This is independent of the VM helper, its errors and the VM index.
+                    self.view.working = true;
+                    self.view.app_library_error = None;
+                    publish(self.view.clone());
+                    let result = match &command {
+                        AppLibrary::Choose(path) => crate::game_session::library::select(Some(path)),
+                        AppLibrary::RestoreDefault => crate::game_session::library::select(None),
+                        AppLibrary::Reload => Ok(()),
+                    };
+                    self.scan_local_apps(result.is_ok() && !matches!(command, AppLibrary::Reload));
+                    self.view.app_library_error = result.err().map(|error| error.kind());
+                    self.view.working = false;
+                }
                 Some(Message::Action(request)) => {
-                    let refresh = !matches!(request, Request::Control(..) | Request::Viewer(..));
+                    let refresh = !matches!(request, Request::Control(..) | Request::Viewer(..)
+                        | Request::Play(_) | Request::LocalApp(..));
                     let previous = if matches!(request, Request::Inspect) {
                         self.view.error.clone()
                     } else {
                         None
                     };
-                    if refresh {
+                    if let Request::LocalApp(app, token) = &request
+                        && app.available(&self.view)
+                    {
+                        // Validation and packaging can take time. Disable the other
+                        // previews without committing the selection to a snapshot.
+                        let mut preparing = self.view.clone();
+                        preparing.error = None;
+                        preparing.local_run = Some((app.target(), LocalPhase::Preparing(token.clone())));
+                        publish(preparing);
+                    } else if refresh {
                         self.view.working = true;
                         self.view.error = None;
                         publish(self.view.clone());
@@ -585,7 +1265,23 @@ impl Owner {
                 Some(Message::Report(id, generation, report)) => {
                     self.report(id, generation, report)
                 }
+                Some(Message::StopLocal(token)) => {
+                    let Some((current, session)) = &mut self.preview else {
+                        continue;
+                    };
+                    if !Arc::ptr_eq(current, &token) {
+                        continue;
+                    }
+                    self.view.stop_local(&token, || session.cancel_local());
+                }
+                Some(Message::PreviewFinished(token, output)) => {
+                    let Some(session) = take_finished(&mut self.preview, &token) else {
+                        continue;
+                    };
+                    self.view.finish_preview(session.finish(output));
+                }
                 Some(Message::Exit(done)) => {
+                    drop(self.preview.take());
                     for s in self.sessions.values_mut() {
                         s.child.close();
                     }
@@ -622,6 +1318,7 @@ impl Controller {
         }));
         let shared = view.clone();
         let actor = Owner {
+            preview: None,
             index,
             helper: Helper(helper),
             sender: sender.clone(),
@@ -680,13 +1377,562 @@ pub(crate) fn snapshot() -> View {
     }
 }
 
+pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local x64 .exe and regular data files. No links or changes after selection.";
+pub(crate) const LOCAL_APP_DATA: &str = "Choose data files or nonempty data subfolders under the .exe folder. Up to 2,047 distinct files, ASCII names only. No links, programs or runtime overrides.";
+pub(crate) const LOCAL_APP_SIZE: &str = "The app and selected data must total 512 MiB or less.";
+pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
+pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
+    "The selected DirectX runtime is no longer available. Refresh the Machines page.";
+pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the x64 .exe and data files (ASCII paths, no runtime overrides, 512 MiB total).";
+pub(crate) const LOCAL_APP_FAILED: &str = "The app ended without a verified result.";
+pub(crate) const LOCAL_APP_STOP_FAILED: &str =
+    "Could not request a stop. Try again or close the app window.";
+pub(crate) const HEAVEN_SELECTION: &str =
+    "Choose the original local Windows Heaven 4.0 folder containing bin and data. No links or changes after selection.";
+pub(crate) const HEAVEN_START: &str =
+    "Could not start Heaven 4.0. Check the original installation and the matching WoW64 runtime.";
+
+// The launcher also returns arbitrary I/O errors. Only publish fixed UI text
+// for an exact known diagnostic, never a substring or the original error.
+fn app_start_failure(error: &io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return "The game preview is already running.";
+    }
+    match error.to_string().as_str() {
+        "Missing or invalid local Proton preview runtime." => LOCAL_APP_UNAVAILABLE,
+        "The app preview needs its local external APFS volume." => {
+            "Reconnect the external APFS volume used for app previews."
+        }
+        "Insufficient free space for a temporary app preview." => {
+            "Not enough free space on the app preview volume."
+        }
+        "The local preview runtime or selection changed."
+        | "Cannot prepare the Windows application: A selected game file changed while packaging." => {
+            "The runtime or selected files changed. Refresh and select the files again."
+        }
+        "Cannot prepare the Windows application: Windows application exceeds 512 MiB." => {
+            "The app and selected data must total 512 MiB or less."
+        }
+        "Cannot prepare the Windows application: Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE." => {
+            "Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE."
+        }
+        "Cannot prepare the Windows application: Invalid or conflicting Windows asset path."
+        | "Cannot prepare the Windows application: Select data files only, not executables or runtime overrides." => {
+            "Check data file names and remove executables or runtime overrides from the selection."
+        }
+        _ => LOCAL_APP_START,
+    }
+}
+
+fn app_failure(error: &io::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "The game preview is already running." => "The game preview is already running.",
+        "The app or offline runtime failed validation before launch." => {
+            "The app or offline runtime failed its launch checks."
+        }
+        "The app preview stopped without a receipt." => "The preview stopped without a result.",
+        "The guest did not confirm the session service policy. Check the runtime or try Preview." => {
+            "The guest did not confirm the session service policy. Check the runtime or try Preview."
+        }
+        "The local session timed out during startup or shutdown." => {
+            "The local session timed out during startup or shutdown."
+        }
+        "The session exceeded a runtime limit or lost its host connection." => {
+            "The session exceeded a runtime limit or lost its host connection."
+        }
+        "The app did not finish. Check the DirectX version and selected data files." => {
+            "The app did not finish. Check the DirectX version and selected data files."
+        }
+        "The guest or runtime did not confirm cleanup. Check the local preview status." => {
+            "Preview cleanup was not confirmed. Check the preview status before retrying."
+        }
+        "The app ran, but guest shutdown was not confirmed." => {
+            "The app ran, but the guest did not confirm shutdown."
+        }
+        "The renderer did not confirm all GPU resources were released." => {
+            "The renderer did not confirm GPU resource cleanup."
+        }
+        "The viewer or application did not complete its shutdown checks." => {
+            "The preview window or app did not confirm a clean exit."
+        }
+        crate::game_session::local_app::VOLUME_BUSY => crate::game_session::local_app::VOLUME_BUSY,
+        crate::game_session::local_app::PROBE_TIMED_OUT => crate::game_session::local_app::PROBE_TIMED_OUT,
+        crate::game_session::local_app::PROBE_STOPPED => crate::game_session::local_app::PROBE_STOPPED,
+        "The local Vulkan provider did not pass preflight." => {
+            "The local Vulkan runtime failed its startup checks."
+        }
+        "The app did not complete on the selected Direct3D runtime. Check the API, files and time limit." => {
+            "The app did not finish. Check the DirectX version, data files and preview time limit."
+        }
+        "The selected Direct3D modules were not confirmed in the application process." => {
+            "Could not verify the selected DirectX runtime in the app."
+        }
+        "The application did not confirm a Vulkan swapchain on the selected device." => {
+            "Could not verify the app's Vulkan swapchain on the selected GPU."
+        }
+        "The Vulkan driver or GPU completion check failed." => {
+            "Could not verify the Vulkan driver or GPU completion."
+        }
+        _ => LOCAL_APP_FAILED,
+    }
+}
+
+// CWA1 allows 2,048 entries including game.exe. assets::select also enforces it.
+pub(crate) const LOCAL_APP_MAX_DATA: usize = crate::game_session::windows_payload::MAX_DATA_FILES;
+
+struct PickedFile {
+    path: PathBuf,
+    file: std::fs::File,
+    original: std::fs::Metadata,
+}
+
+impl PickedFile {
+    fn directory(path: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !path.is_absolute() || path.file_name().is_none() {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(0x2000_0000 | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path).ok()?;
+        let original = file.metadata().ok()?;
+        let picked = Self { path, file, original };
+        picked.held_unchanged().then_some(picked)
+    }
+
+    fn open(path: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        if !path.is_absolute() {
+            return None;
+        }
+        let original = path.symlink_metadata().ok()?;
+        if !original.is_file() || original.nlink() != 1 {
+            return None;
+        }
+        // Darwin O_NOFOLLOW_ANY, as for the single-use installation media.
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(0x2000_0000 | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path).ok()?;
+        let picked = Self { path, file, original };
+        Self::matches(&picked.original, &picked.file.metadata().ok()?).then_some(picked)
+    }
+
+    fn matches(old: &std::fs::Metadata, m: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        m.dev() == old.dev() && m.ino() == old.ino() && m.mode() == old.mode()
+            && m.uid() == old.uid() && m.gid() == old.gid()
+            && m.nlink() == old.nlink() && (old.is_dir() || m.nlink() == 1)
+            && m.len() == old.len()
+            && m.created().ok() == old.created().ok()
+            && m.mtime() == old.mtime() && m.mtime_nsec() == old.mtime_nsec()
+            && m.ctime() == old.ctime() && m.ctime_nsec() == old.ctime_nsec()
+    }
+
+    fn held_unchanged(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // fstatfs initializes the structure only on success.
+        if unsafe { libc::fstatfs(self.file.as_raw_fd(), volume.as_mut_ptr()) } != 0
+            || unsafe { volume.assume_init() }.f_flags & libc::MNT_LOCAL as u32 == 0
+        {
+            return false;
+        }
+        self.file
+            .metadata()
+            .is_ok_and(|m| Self::matches(&self.original, &m))
+    }
+}
+
+// Hold only three directory identities across confirmation. The catalog
+// packer, not this picker or a manifest in the folder, decides which files fit.
+pub(crate) struct SelectedHeaven {
+    root: PickedFile,
+    bin: PickedFile,
+    data: PickedFile,
+}
+
+impl SelectedHeaven {
+    fn open(path: PathBuf) -> Option<Self> {
+        let root = PickedFile::directory(path)?;
+        let bin = PickedFile::directory(root.path.join("bin"))?;
+        let data = PickedFile::directory(root.path.join("data"))?;
+        Some(Self { root, bin, data })
+    }
+
+    fn unchanged(&self) -> bool {
+        [&self.root, &self.bin, &self.data].into_iter().all(|dir| {
+            dir.held_unchanged() && PickedFile::directory(dir.path.clone())
+                .is_some_and(|now| PickedFile::matches(&dir.original, &now.original))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum LocalSelection {
+    X64(LocalMode, Arc<SelectedApp>),
+    Heaven(Arc<SelectedHeaven>),
+}
+
+impl std::fmt::Debug for LocalSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::X64(_, app) => std::fmt::Debug::fmt(app, f),
+            Self::Heaven(_) => f.write_str("SelectedHeaven"),
+        }
+    }
+}
+
+impl LocalSelection {
+    fn target(&self) -> LocalTarget {
+        match self {
+            Self::X64(mode, _) => LocalTarget::X64(*mode),
+            Self::Heaven(_) => LocalTarget::Heaven,
+        }
+    }
+
+    fn available(&self, view: &View) -> bool {
+        match self {
+            Self::X64(mode, _) => view.can_pick_app(*mode),
+            Self::Heaven(_) => view.can_pick_heaven(),
+        }
+    }
+
+    fn start_failure(&self, error: &io::Error) -> &'static str {
+        match app_start_failure(error) {
+            LOCAL_APP_START if matches!(self, Self::Heaven(_)) => HEAVEN_START,
+            message => message,
+        }
+    }
+
+    fn prepare(&self, token: &PreviewToken) -> io::Result<crate::game_session::local_app::PreparedLocal> {
+        let install = match self {
+            Self::X64(mode, app) => return app.prepare(*mode, token),
+            Self::Heaven(install) => install,
+        };
+        let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
+        let runner = crate::game_preview::wow64_runner()
+            .ok_or_else(|| invalid(LOCAL_APP_UNAVAILABLE))?;
+        if !active() || !install.unchanged() {
+            return Err(invalid(HEAVEN_SELECTION));
+        }
+        let prepared = GameSession::prepare_catalog("heaven-4.0", &install.root.path, active)
+            .map_err(|error| invalid(self.start_failure(&error)))?;
+        if !active() || !install.unchanged() {
+            return Err(invalid(HEAVEN_SELECTION));
+        }
+        if crate::game_preview::wow64_runner().as_ref() != Some(&runner) {
+            return Err(invalid(LOCAL_APP_UNAVAILABLE));
+        }
+        Ok(prepared)
+    }
+}
+
+// Only the native picker creates this request. Never put paths or arguments in
+// a View, action tag, diagnostic or persistent setup.
+#[derive(Clone)]
+pub(crate) struct SelectedApp {
+    exe: Arc<PickedFile>,
+    // Keep the EXE open, not thousands of data descriptors. Check these stamps
+    // both on reopen before launch and against the packer's own descriptors.
+    assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
+    argv: Vec<String>,
+}
+
+impl std::fmt::Debug for SelectedApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SelectedApp")
+    }
+}
+
+impl SelectedApp {
+    fn open(path: PathBuf) -> Option<Self> {
+        if !path.extension()?.eq_ignore_ascii_case("exe") {
+            return None;
+        }
+        Some(Self {
+            exe: Arc::new(PickedFile::open(path)?),
+            assets: Default::default(),
+            argv: Vec::new(),
+        })
+    }
+
+    pub(crate) fn exe(&self) -> &Path {
+        &self.exe.path
+    }
+
+    pub(crate) fn assets(&self) -> impl ExactSizeIterator<Item = &PathBuf> {
+        self.assets.keys()
+    }
+
+    pub(crate) fn clear_assets(&mut self) {
+        self.assets = Default::default();
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.assets
+            .values()
+            .fold(self.exe.original.len(), |total, m| {
+                total.saturating_add(m.len())
+            })
+    }
+
+    pub(crate) fn add_assets_while(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folders: Vec<PathBuf>,
+        active: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        use crate::game_session::windows_payload::{MAX_BYTES, allowed_asset_mode, assets};
+        use std::os::unix::fs::MetadataExt;
+        let root = self.exe.path.parent().ok_or(LOCAL_APP_SELECTION)?;
+        let remaining = LOCAL_APP_MAX_DATA.saturating_sub(self.assets.len());
+        if !active() || !(1..=remaining).contains(&paths.len().saturating_add(folders.len())) {
+            return Err(LOCAL_APP_DATA);
+        }
+        let relative = |path: PathBuf| {
+            let name = path.strip_prefix(root).map_err(|_| LOCAL_APP_DATA)?;
+            if root.join(name).as_os_str() != path.as_os_str() {
+                return Err(LOCAL_APP_DATA);
+            }
+            Ok(name.to_owned())
+        };
+        let mut files = self.assets.keys().cloned().collect::<Vec<_>>();
+        for path in paths {
+            files.push(relative(path)?);
+        }
+        let dirs = folders.into_iter().map(relative).collect::<Result<Vec<_>, _>>()?;
+        let selected = assets::select(self.exe(), files, &dirs, LOCAL_APP_MAX_DATA, &active)
+            .map_err(|_| LOCAL_APP_DATA)?;
+        // Commit only a complete batch. Never refresh an earlier selection's stamp.
+        let mut batch = std::collections::BTreeMap::new();
+        let mut total = self.total_bytes();
+        for name in &selected.files {
+            if !active() {
+                return Err(LOCAL_APP_SELECTION);
+            }
+            let picked = PickedFile::open(root.join(name)).ok_or(LOCAL_APP_DATA)?;
+            if !allowed_asset_mode(name, picked.original.mode()) || !selected.matches(name, &picked.original)
+                || !picked.held_unchanged()
+            {
+                return Err(LOCAL_APP_DATA);
+            }
+            if let Some(old) = self.assets.get(name) {
+                if !PickedFile::matches(old, &picked.original) {
+                    return Err(LOCAL_APP_SELECTION);
+                }
+                continue;
+            }
+            total = total.saturating_add(picked.original.len());
+            if total > MAX_BYTES {
+                return Err(LOCAL_APP_SIZE);
+            }
+            batch.insert(name.clone(), picked.original);
+        }
+        Arc::make_mut(&mut self.assets).append(&mut batch);
+        Ok(())
+    }
+
+    pub(crate) fn set_arguments(&mut self, text: &str) -> Result<(), &'static str> {
+        let mut argv = Vec::new();
+        let mut bytes = 0;
+        // A final newline terminates the last argument. No trimming, quoting,
+        // expansion or whitespace splitting; reject ambiguous empty records.
+        for line in text.lines() {
+            bytes += line.len() + 1;
+            if argv.len() == 64 || bytes > 8192 || !(1..=512).contains(&line.len())
+                || !line.bytes().all(|b| (32..=126).contains(&b))
+            {
+                return Err(LOCAL_APP_ARGS);
+            }
+            argv.push(line.to_owned());
+        }
+        self.argv = argv;
+        Ok(())
+    }
+
+    // CWA1 names the selected executable game.exe regardless of its Mac name.
+    fn matches_source(&self, name: &Path, meta: &std::fs::Metadata) -> bool {
+        if name == Path::new("game.exe") {
+            PickedFile::matches(&self.exe.original, meta) && self.exe.held_unchanged()
+        } else {
+            self.assets
+                .get(name)
+                .is_some_and(|old| PickedFile::matches(old, meta))
+        }
+    }
+
+    fn prepare(
+        &self,
+        mode: LocalMode,
+        token: &PreviewToken,
+    ) -> io::Result<crate::game_session::local_app::PreparedLocal> {
+        let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
+        if !active() || !mode.installed() {
+            return Err(invalid(LOCAL_APP_UNAVAILABLE));
+        }
+        if !self.unchanged_while(active) || !active() {
+            return Err(invalid(LOCAL_APP_SELECTION));
+        }
+        let assets: Vec<_> = self.assets.keys().cloned().collect();
+        GameSession::prepare_local_mode(
+            mode.dx12,
+            mode.continuous,
+            &self.exe.path,
+            &assets,
+            &self.argv,
+            |name, meta| self.matches_source(name, meta),
+            active,
+        )
+        .map_err(|error| invalid(app_start_failure(&error)))
+    }
+
+    fn unchanged_while(&self, active: impl Fn() -> bool) -> bool {
+        let Some(root) = self.exe.path.parent() else {
+            return false;
+        };
+        self.exe
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| self.matches_source(Path::new("game.exe"), &m))
+            && self.assets.iter().all(|(name, old)| {
+                active()
+                    && PickedFile::open(root.join(name)).is_some_and(|file| {
+                        PickedFile::matches(old, &file.original) && file.held_unchanged()
+                    })
+            })
+    }
+}
+
+pub(crate) fn choose_heaven(
+    path: PathBuf,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<(), String> {
+    let available = || !crate::lifecycle_producers::GLOBAL.closing() && snapshot().can_pick_heaven();
+    if objc2_foundation::MainThreadMarker::new().is_none() || !available() {
+        return Ok(());
+    }
+    let install = SelectedHeaven::open(path).ok_or(HEAVEN_SELECTION)?;
+    if !confirm(&install.root.path) || !available() {
+        return Ok(());
+    }
+    request(Request::LocalApp(
+        LocalSelection::Heaven(Arc::new(install)),
+        PreviewToken::preparing(),
+    ))
+}
+
+pub(crate) fn choose_local_app(
+    dx12: bool,
+    choose: impl FnOnce() -> Option<PathBuf>,
+    confirm: impl FnOnce(&mut SelectedApp) -> Option<bool>,
+) -> Result<(), String> {
+    if objc2_foundation::MainThreadMarker::new().is_none() || crate::lifecycle_producers::GLOBAL.closing() {
+        return Ok(());
+    }
+    let Some(path) = choose() else { return Ok(()) };
+    let mut app = SelectedApp::open(path).ok_or(LOCAL_APP_SELECTION)?;
+    if app.total_bytes() > crate::game_session::windows_payload::MAX_BYTES {
+        return Err(LOCAL_APP_SIZE.into());
+    }
+    let Some(continuous) = confirm(&mut app) else {
+        return Ok(());
+    };
+    let mode = LocalMode { dx12, continuous };
+    if crate::lifecycle_producers::GLOBAL.closing() || !snapshot().can_pick_app(mode) {
+        return Ok(());
+    }
+    request(Request::LocalApp(
+        LocalSelection::X64(mode, Arc::new(app)),
+        PreviewToken::preparing(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
+    let mut view = View::default();
+    let dx12 = LocalMode {
+        dx12: true,
+        continuous: false,
+    };
+    let dx11 = LocalMode {
+        dx12: false,
+        ..dx12
+    };
+    assert!(!view.can_pick_app(dx11) && !view.can_pick_app(dx12));
+    view.set_local_modes(
+        true,
+        LocalModes {
+            preview: true,
+            session: false,
+        },
+    );
+    assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
+    view.local_run = Some((LocalTarget::X64(dx12), LocalPhase::Preparing(PreviewToken::preparing())));
+    assert!(!view.can_pick_app(dx12) && view.preview_busy());
+    assert_eq!(
+        view.summary(true)["local_dx12_preview"]["state"],
+        "preparing"
+    );
+    assert_eq!(view.summary(true)["working"], true);
+    view.local_run = None;
+    view.scene12 = Some(Preview::Active);
+    assert!(!view.can_pick_app(dx12));
+    view.scene12 = Some(Preview::Ready);
+    view.begin_local(LocalTarget::X64(dx12), Arc::default());
+    assert!(view.preview_busy());
+    assert_eq!(view.summary(true)["local_dx12_preview"]["state"], "active");
+    assert!(view.summary(true).get("local_dx11_preview").is_none());
+    assert!(view.summary(false).get("local_dx12_preview").is_none());
+    view.finish_preview(Err(io::Error::other("/private/selection.exe")));
+    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
+}
+
+pub(crate) fn start_with_data_iso(entry: Entry, path: &Path) -> Result<(), String> {
+    let iso = worker::SelectedMedia::open(path, None).map_err(|e| e.to_string())?;
+    request(Request::StartMedia(entry, iso))
+}
+
+pub(crate) fn start_with_installer_once(entry: Entry, path: &Path, confirm: impl FnOnce() -> bool) -> Result<(), String> {
+    // Pin both choices before displaying the destructive-action confirmation.
+    // A cancelled dialog drops the file without creating a queued request.
+    let media = worker::SelectedMedia::open(path, Some(&entry)).map_err(|e| e.to_string())?;
+    if !confirm() {
+        return Ok(());
+    }
+    request(Request::StartMedia(entry, media))
+}
+
 pub(crate) fn request(request: Request) -> Result<(), String> {
+    enqueue(Message::Action(request))
+}
+
+pub(crate) fn app_library(command: AppLibrary) -> Result<(), String> {
+    if objc2_foundation::MainThreadMarker::new().is_none()
+        || crate::lifecycle_producers::GLOBAL.closing()
+        || !snapshot().can_change_app_library()
+    {
+        return Ok(());
+    }
+    enqueue(Message::AppLibrary(command))
+}
+
+pub(crate) fn stop_local(token: Arc<PreviewToken>) -> Result<(), String> {
+    if token.cancel_preparation() {
+        return Ok(());
+    }
+    enqueue(Message::StopLocal(token))
+}
+
+fn enqueue(message: Message) -> Result<(), String> {
     let Some(Ok(service)) = SERVICE.get() else {
         return Err("Virtual machine manager is unavailable.".into());
     };
     service
         .sender
-        .try_send(Message::Action(request))
+        .try_send(message)
         .map_err(|_| "Virtual machine manager is busy. Try again.".into())
 }
 

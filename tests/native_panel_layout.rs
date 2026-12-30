@@ -104,15 +104,9 @@ fn main() {
             i18n::Language::SimplifiedChinese
         };
         let detail_text = match index {
-            8 | 9 => {
-                "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot"
-            }
-            10 | 11 => {
-                "Open Console. In Linux, use the kit bridge with an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot"
-            }
-            12 | 13 => {
-                "Allow this Linux app to open windows and receive input while focused? Only accept a request you started."
-            }
+            8 | 9 => "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
+            10 | 11 => "Open Console. In Linux, use the kit bridge with an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
+            12 | 13 => "Allow this Linux app to open windows and receive input while focused? Only accept a request you started.",
             _ => detail_text,
         };
         let detail = page.label(&i18n::tr_for(language, detail_text), TextStyle::Body, mtm);
@@ -160,22 +154,13 @@ fn main() {
             } else {
                 &["Allow Once", "Skip Request"]
             };
-            let buttons: Vec<_> = titles
-                .iter()
-                .map(|text| unsafe {
-                    let button = NSButton::buttonWithTitle_target_action(
-                        &NSString::from_str(&i18n::tr_for(language, text)),
-                        None,
-                        None,
-                        mtm,
-                    );
-                    button.setContentCompressionResistancePriority_forOrientation(
-                        1000.0,
-                        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
-                    );
-                    button
-                })
-                .collect();
+            let buttons: Vec<_> = titles.iter().map(|text| unsafe {
+                let button = NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(&i18n::tr_for(language, text)), None, None, mtm);
+                button.setContentCompressionResistancePriority_forOrientation(
+                    1000.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
+                button
+            }).collect();
             let actions = ResponsiveActions::new(&buttons, mtm);
             ui::arranged(&actions.stack, &ui::view(mtm), false);
             ui::arranged(&body, &actions.stack, true);
@@ -196,14 +181,9 @@ fn main() {
             for (bar, buttons) in &viewer_buttons {
                 let mut last: Option<NSRect> = None;
                 for button in buttons {
-                    let b: NSRect =
-                        msg_send![&**button, convertRect: button.bounds(), toView: &**bar];
-                    assert!(
-                        b.origin.x >= -1.0
-                            && b.origin.x + b.size.width <= bar.bounds().size.width + 1.0,
-                        "VM action overflow at {width}: {b:?}, bar={:?}",
-                        bar.bounds()
-                    );
+                    let b: NSRect = msg_send![&**button, convertRect: button.bounds(), toView: &**bar];
+                    assert!(b.origin.x >= -1.0 && b.origin.x + b.size.width <= bar.bounds().size.width + 1.0,
+                            "VM action overflow at {width}: {b:?}, bar={:?}", bar.bounds());
                     if let Some(a) = last {
                         assert!(
                             b.origin.x >= a.origin.x + a.size.width

@@ -58,6 +58,14 @@ func (o *dxObject) release() {
 }
 
 func probeGraphics() graphicsStatus {
+	return probeWindowsGraphics(false)
+}
+
+func probeGraphicsD3D12() graphicsStatus {
+	return probeWindowsGraphics(true)
+}
+
+func probeWindowsGraphics(withD3D12 bool) graphicsStatus {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	r := graphicsStatus{Execution: graphicsExecution(), Enumeration: "unavailable", Adapters: []graphicsAdapter{}}
@@ -69,6 +77,15 @@ func probeGraphics() graphicsStatus {
 	if create != nil {
 		r.D3D11 = true
 		defer create.Dll.Release()
+	}
+	var create12 *syscall.Proc
+	if withD3D12 {
+		create12 = graphicsProc("d3d12.dll", "D3D12CreateDevice")
+		available := create12 != nil
+		r.D3D12 = &available
+		if available {
+			defer create12.Dll.Release()
+		}
 	}
 	factoryProc := graphicsProc("dxgi.dll", "CreateDXGIFactory1")
 	if factoryProc == nil {
@@ -95,7 +112,22 @@ func probeGraphics() graphicsStatus {
 			return graphicsAdapter{}, uint32(hr)
 		}
 		defer adapter.release()
-		return adapter.inspect(create, r.Execution == "native"), 0
+		native := r.Execution == "native"
+		a := adapter.inspect(create, native)
+		if withD3D12 {
+			a.checkD3D12(native, create12 != nil, func() (uint32, bool) {
+				// IID_ID3D12Device, explicit adapter and a real output, not a support-only query.
+				iid := syscall.GUID{Data1: 0x189819f1, Data2: 0x1db6, Data3: 0x4b57, Data4: [8]byte{0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}}
+				var device *dxObject
+				hr, _, _ := create12.Call(uintptr(unsafe.Pointer(adapter)), level11_0,
+					uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&device)))
+				if int32(hr) >= 0 && device != nil {
+					device.release()
+				}
+				return uint32(hr), device != nil
+			})
+		}
+		return a, 0
 	})
 	return r
 }

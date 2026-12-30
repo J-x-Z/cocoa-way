@@ -14,20 +14,22 @@ enum WindowsQEMU {
                     "tpm": false, "secure_boot": false, "network": false,
                     "limitations": limitations]
         } catch {
-            return ["available": false, "reason": error.localizedDescription]
+            // File-open errors can contain an absolute Cellar path.
+            let reason = (error as? QEMUProfile.Unavailable ?? .installation).rawValue
+            return ["available": false, "reason": reason]
         }
     }
 
     static func execute(bundle: String, id: String, arch: String, prepare: Bool, installer: Bool,
-                        guestPort: QEMUGuestPort? = nil) -> Never {
+                        diagnostics: Bool = false, selection: SelectedMedia.Grant? = nil) -> Never {
         let parent = getppid()
         do {
-            if guestPort != nil && (arch != "arm64" || prepare || installer) {
+            if diagnostics && (arch != "arm64" || prepare || installer || selection != nil) {
                 throw WorkerError("Windows Guest Tools require an ARM64 disk boot.")
             }
             let profile = try QEMUProfile(arch: arch)
             let machine = try QEMUMachine(bundle: bundle, id: id, profile: profile,
-                                          prepare: prepare, installer: installer)
+                                          prepare: prepare, installer: installer, selection: selection)
             if prepare {
                 ProtocolIO.report("prepared", preparedInodes: machine.preparedInodes)
             } else {
@@ -35,11 +37,10 @@ enum WindowsQEMU {
                     throw WorkerError("Parent disconnected before QEMU startup.")
                 }
                 ProtocolIO.report("starting", limitations)
-                try QEMUSession.run(machine, parent: parent, guestPort: guestPort)
+                try QEMUSession.run(machine, parent: parent, diagnostics: diagnostics)
                 ProtocolIO.report("stopped")
             }
         } catch {
-            guestPort?.close()
             ProtocolIO.report("failed", String(error.localizedDescription.prefix(512)))
         }
         dispatchMain()
@@ -47,6 +48,17 @@ enum WindowsQEMU {
 }
 
 struct QEMUProfile {
+    enum Unavailable: String, LocalizedError {
+        case architecture = "Expected arm64 or x86_64 for Windows."
+        case hypervisor = "Windows ARM64 needs Hypervisor.framework on Apple silicon."
+        case native = "Windows ARM64 requires a native Apple silicon helper."
+        case installation = "A local Homebrew QEMU installation with EDK2 is required."
+        case permissions = "Check QEMU and EDK2 file ownership and permissions."
+        case firmware = "Missing QEMU executable or invalid EDK2 firmware."
+
+        var errorDescription: String? { rawValue }
+    }
+
     let arm: Bool
     var provider: String { arm ? "windows-hvf" : "windows-tcg" }
     var arch: String { arm ? "arm64" : "x86_64" }
@@ -58,7 +70,7 @@ struct QEMUProfile {
 
     init(arch: String) throws {
         guard arch == "arm64" || arch == "x86_64" else {
-            throw WorkerError("Expected arm64 or x86_64 for Windows.")
+            throw Unavailable.architecture
         }
         arm = arch == "arm64"
         #if arch(arm64)
@@ -66,17 +78,17 @@ struct QEMUProfile {
         var hv: Int32 = 0
         var size = MemoryLayout.size(ofValue: hv)
         if arm && (sysctlbyname("kern.hv_support", &hv, &size, nil, 0) != 0 || hv != 1) {
-            throw WorkerError("Windows ARM64 needs Hypervisor.framework on Apple silicon.")
+            throw Unavailable.hypervisor
         }
         #else
         let prefix = "/usr/local"
-        guard !arm else { throw WorkerError("Windows ARM64 requires a native Apple silicon helper.") }
+        guard !arm else { throw Unavailable.native }
         #endif
 
         // Resolve Homebrew's opt link once. Never mix versions or consult PATH.
         let root = URL(fileURLWithPath: prefix + "/opt/qemu", isDirectory: true).resolvingSymlinksInPath()
         guard root.deletingLastPathComponent().path == prefix + "/Cellar/qemu" else {
-            throw WorkerError("A local Homebrew QEMU installation with EDK2 is required.")
+            throw Unavailable.installation
         }
         binary = try BundleFile(root.path + "/bin/qemu-system-" + (arm ? "aarch64" : "x86_64"))
         resources = root.path + "/share/qemu"
@@ -87,13 +99,13 @@ struct QEMUProfile {
             guard fstat(file.handle.fileDescriptor, &info) == 0,
                   info.st_uid == 0 || info.st_uid == geteuid(),
                   info.st_mode & (S_IWGRP | S_IWOTH) == 0, info.st_size > 0 else {
-                throw WorkerError("Check QEMU and EDK2 file ownership and permissions.")
+            throw Unavailable.permissions
             }
         }
         let flashSize = 512...Int64(64 * 1024 * 1024)
         guard access(executable, X_OK) == 0, try flashSize.contains(code.check()),
               try flashSize.contains(template.check()) else {
-            throw WorkerError("Missing QEMU executable or invalid EDK2 firmware.")
+            throw Unavailable.firmware
         }
     }
 }
@@ -152,10 +164,13 @@ struct QEMUMachine {
     let uuid: UUID
     let attachments: [[BundleFile]]
     let rawInstaller: WindowsMedia.RawInstaller?
+    let selectedMedia: SelectedMedia?
     let preparedInodes: [UInt64]
     private let held: [BundleFile]
 
-    init(bundle: String, id: String, profile: QEMUProfile, prepare: Bool, installer: Bool) throws {
+    init(bundle: String, id: String, profile: QEMUProfile, prepare: Bool, installer: Bool,
+         selection: SelectedMedia.Grant? = nil) throws {
+        guard selection == nil || (!prepare && !installer) else { throw WorkerError("Invalid one-time media boot mode.") }
         guard id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw WorkerError("Expected a 32-character lowercase hexadecimal machine ID.")
         }
@@ -175,11 +190,16 @@ struct QEMUMachine {
             guard try expected == "\(directory.inode()):\(disk.inode())" else {
                 throw WorkerError("Virtual machine files changed during setup.")
             }
+        } else if selection?.mode == .installerOnce {
+            throw WorkerError("Virtual machine files changed during setup.")
         }
         guard try disk.check() == spec.diskSize else {
             throw WorkerError("Disk.raw size does not match disk_gib.")
         }
         var media = [[BundleFile]]()
+        selectedMedia = try selection.map {
+            try SelectedMedia(grant: $0, excluding: disk, installer: spec.installer, arch: profile.arch, windows: true)
+        }
         if installer || (prepare && spec.installer != nil) {
             guard let path = spec.installer else { throw WorkerError("No Windows installer is configured.") }
             let file = try BundleFile(path)
@@ -188,7 +208,8 @@ struct QEMUMachine {
             try rawInstaller?.check(excluding: disk)
             media = [[file]]
         } else {
-            rawInstaller = nil
+            rawInstaller = selectedMedia?.rawInstaller
+            if let selectedMedia { media = [[selectedMedia.file]] }
         }
         let create = O_RDWR | O_EXCL | O_CREAT
         let identity = try BundleFile("MachineID.bin", in: directory, flags: prepare ? create : O_RDONLY)
@@ -228,6 +249,7 @@ struct QEMUMachine {
         held = [directory, metadata, identity]
         for file in held + attachments.flatMap({ $0 }) { try file.check() }
         try rawInstaller?.check()
+        try selectedMedia?.check()
         guard try identity.check() == 16, try disk.check() == spec.diskSize,
               try efi.check() == profile.template.check() else {
             throw WorkerError("Unexpected Windows machine ID, disk or EFI variable store size.")

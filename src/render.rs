@@ -4,7 +4,10 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
 use smithay::wayland::shm::{BufferData, with_buffer_contents};
 
-use crate::metal_renderer::TextureAlpha;
+use crate::metal_renderer::{
+    BufferDamage, TextureAlpha,
+    upload::{self, DamagePlan},
+};
 
 // Bound client-controlled copies and retain at most one smaller allocation per thread.
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
@@ -45,19 +48,41 @@ impl Drop for PixelScratch {
     }
 }
 
-/// Read a host-owned snapshot of a Wayland SHM buffer.
-///
-/// Only the raw copy runs under Smithay's mapping/SIGBUS guard. The callback runs
-/// after that guard succeeds, with no reference into client-mutable memory.
-/// Invalid, unsupported, over-budget or unallocatable snapshots return `None`.
-pub fn with_buffer_pixels<T>(
+/// The source is either a complete image (possibly pitched), or the exact
+/// concatenation of the planned rectangles, each with tightly packed rows.
+pub(crate) struct PixelSnapshot<'a> {
+    pub data: BufferData,
+    pub plan: DamagePlan,
+    pub full_stride: Option<usize>,
+    pub pixels: &'a [u8],
+    pub alpha: TextureAlpha,
+}
+
+impl PixelSnapshot<'_> {
+    pub(crate) fn regions(&self) -> impl Iterator<Item = (BufferDamage, &[u8], usize)> {
+        let mut offset = 0;
+        self.plan.regions().iter().map(move |&region| {
+            let row = region.width as usize * 4;
+            let pitch = self.full_stride.unwrap_or(row);
+            let end = offset + (region.height as usize - 1) * pitch + row;
+            let bytes = &self.pixels[offset..end];
+            offset = end;
+            (region, bytes, pitch)
+        })
+    }
+}
+
+/// Only raw copies run under Smithay's mapping/SIGBUS guard. No client memory
+/// escapes, and a failed second rectangle cannot partially update a texture.
+pub(crate) fn with_buffer_pixels<T>(
     buffer: &WlBuffer,
-    read: impl FnOnce(i32, i32, usize, &[u8], TextureAlpha) -> T,
+    plan: DamagePlan,
+    read: impl FnOnce(PixelSnapshot<'_>) -> T,
 ) -> Option<T> {
     let mut scratch = PixelScratch::take();
     let (data, layout) = match with_buffer_contents(buffer, |ptr, len, data| {
-        // SAFETY: Smithay keeps this raw mapping valid and guards SIGBUS for this copy.
-        let layout = unsafe { snapshot_pool_pixels(ptr, len, data, &mut scratch.pixels) }?;
+        // SAFETY: Smithay keeps the mapping available and guards SIGBUS for this copy.
+        let layout = unsafe { snapshot_regions(ptr, len, data, &plan, &mut scratch.pixels) }?;
         Some((data, layout))
     }) {
         Ok(result) => result?,
@@ -67,13 +92,81 @@ pub fn with_buffer_pixels<T>(
         }
     };
     let (stride, alpha) = prepare_snapshot_pixels(&mut scratch.pixels, layout, data.format)?;
-    Some(read(
-        data.width,
-        data.height,
-        stride,
-        &scratch.pixels,
+    Some(read(PixelSnapshot {
+        data,
+        plan,
+        full_stride: plan.is_full(data.width, data.height).then_some(stride),
+        pixels: &scratch.pixels,
         alpha,
-    ))
+    }))
+}
+
+/// Capture BGRA into disjoint, idle host storage. Keep it unpublished until
+/// success: a mapping fault can leave a partially written destination.
+pub(crate) fn capture_linear(
+    buffer: &WlBuffer,
+    expected: (i32, i32, Format),
+    dst: &mut [u8],
+    pitch: usize,
+) -> Option<TextureAlpha> {
+    let layout = with_buffer_contents(buffer, |ptr, len, data| {
+        // SAFETY: Smithay guards the mapping; only raw copies touch client memory.
+        unsafe { snapshot_linear(ptr, len, data, expected, dst, pitch) }
+    })
+    .ok()??;
+    prepare_linear_pixels(dst, layout, expected.2)
+}
+
+fn prepare_linear_pixels(
+    dst: &mut [u8],
+    layout: PixelLayout,
+    format: Format,
+) -> Option<TextureAlpha> {
+    if !matches!(format, Format::Argb8888 | Format::Xrgb8888) {
+        let pixels = &mut dst[..layout.byte_len];
+        if layout.stride == layout.row_bytes {
+            swizzle_pixels(format, pixels)?;
+        } else {
+            for row in pixels.chunks_mut(layout.stride) {
+                swizzle_pixels(format, &mut row[..layout.row_bytes])?;
+            }
+        }
+    }
+    shm_format_alpha(format)
+}
+
+/// # Safety
+/// The mapped pool must be disjoint from `dst` and guarded as in snapshot_pool_pixels.
+unsafe fn snapshot_linear(
+    ptr: *const u8,
+    pool_len: usize,
+    data: BufferData,
+    expected: (i32, i32, Format),
+    dst: &mut [u8],
+    pitch: usize,
+) -> Option<PixelLayout> {
+    if (data.width, data.height, data.format) != expected {
+        return None;
+    }
+    let src = validate_pool_metadata(ptr, pool_len, data)?;
+    let out = PixelLayout::new(dst.len(), 0, data.width as usize, src.height, pitch)?;
+    // SAFETY: Both layouts cover the last active pixel, excluding trailing padding.
+    unsafe {
+        let from = ptr.add(src.offset);
+        let to = dst.as_mut_ptr();
+        if src.stride == src.row_bytes && pitch == src.row_bytes {
+            std::ptr::copy_nonoverlapping(from, to, src.byte_len);
+        } else {
+            for y in 0..src.height {
+                std::ptr::copy_nonoverlapping(
+                    from.add(y * src.stride),
+                    to.add(y * pitch),
+                    src.row_bytes,
+                );
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Validate the entire advertised buffer range without reading client memory.
@@ -201,6 +294,59 @@ unsafe fn snapshot_pool_pixels(
     Some(layout)
 }
 
+/// # Safety
+/// As for snapshot_pool_pixels. Validate the *whole* advertised source even if
+/// only a small part of its first row is damaged. Padding never enters a patch.
+unsafe fn snapshot_regions(
+    ptr: *const u8,
+    pool_len: usize,
+    data: BufferData,
+    plan: &DamagePlan,
+    pixels: &mut Vec<u8>,
+) -> Option<PixelLayout> {
+    if plan.is_full(data.width, data.height) {
+        return unsafe { snapshot_pool_pixels(ptr, pool_len, data, pixels) };
+    }
+    let src = validate_pool_metadata(ptr, pool_len, data)?;
+    let bytes = plan.packed_len(data.width, data.height)?;
+    if bytes == 0 || bytes > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    pixels.clear();
+    pixels.try_reserve_exact(bytes).ok()?;
+    let mut written = 0;
+    // SAFETY: packed_len checked every extent and the summed length. src was
+    // checked through the last live pixel (not just to the last row's start).
+    unsafe {
+        for r in plan.regions() {
+            let start = src.offset + (r.y as usize) * src.stride + (r.x as usize) * 4;
+            let row = r.width as usize * 4;
+            let height = r.height as usize;
+            let from = ptr.add(start);
+            let to = pixels.as_mut_ptr().add(written);
+            if src.stride == row {
+                std::ptr::copy_nonoverlapping(from, to, height * row);
+            } else {
+                for y in 0..height {
+                    std::ptr::copy_nonoverlapping(from.add(y * src.stride), to.add(y * row), row);
+                }
+            }
+            written += height * row;
+        }
+        pixels.set_len(written);
+    }
+    #[cfg(test)]
+    SNAPSHOT_COPIES.with(|copies| copies.set(copies.get() + 1));
+    // The converter only needs one span for packed rows, regardless of their shape.
+    Some(PixelLayout {
+        offset: 0,
+        row_bytes: bytes,
+        height: 1,
+        stride: bytes,
+        byte_len: bytes,
+    })
+}
+
 fn validate_pool_metadata(
     ptr: *const u8,
     pool_len: usize,
@@ -229,18 +375,26 @@ fn prepare_snapshot_pixels(
     }
 
     let packed_len = layout.row_bytes.checked_mul(layout.height)?;
-    for y in 0..layout.height {
-        // Compact towards the front; no destination row can overwrite a later source row.
-        let src = y * layout.stride;
-        let dst = y * layout.row_bytes;
-        pixels.copy_within(src..src + layout.row_bytes, dst);
-        for pixel in pixels[dst..dst + layout.row_bytes].chunks_exact_mut(4) {
+    if layout.stride != layout.row_bytes {
+        // Compact towards the front. No destination row overlaps a later source row.
+        for y in 1..layout.height {
+            let src = y * layout.stride;
+            pixels.copy_within(src..src + layout.row_bytes, y * layout.row_bytes);
+        }
+    }
+    pixels.truncate(packed_len);
+    swizzle_pixels(format, pixels)?;
+    Some((layout.row_bytes, alpha))
+}
+
+fn swizzle_pixels(format: Format, pixels: &mut [u8]) -> Option<()> {
+    if !upload::swizzle(format, pixels) {
+        for pixel in pixels.chunks_exact_mut(4) {
             let bgra = pixel_to_bgra(format, pixel)?;
             pixel.copy_from_slice(&bgra);
         }
     }
-    pixels.truncate(packed_len);
-    Some((layout.row_bytes, alpha))
+    Some(())
 }
 
 fn shm_format_alpha(format: Format) -> Option<TextureAlpha> {
@@ -436,6 +590,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn linear_capture_skips_padding_and_preserves_alpha() {
+        let raw = [1, 2, 3, 4, 5, 6, 7, 8];
+        for format in [Format::Xrgb8888, Format::Abgr8888] {
+            let tight = BufferData {
+                height: 2,
+                ..buffer_data(format)
+            };
+            let bgra = snapshot_fixture(tight, &raw).unwrap();
+            for (stride, pitch) in [(4, 4), (7, 4), (4, 8), (7, 8)] {
+                let data = BufferData {
+                    offset: 1,
+                    stride: stride as i32,
+                    ..tight
+                };
+                let mut pool = vec![0xEE; 1 + stride + 4];
+                pool[1..5].copy_from_slice(&raw[..4]);
+                pool[1 + stride..].copy_from_slice(&raw[4..]);
+                let shape = (1, 2, format);
+                let mut dst = [0xCC; 16];
+                let mut expected = dst;
+                expected[..4].copy_from_slice(&bgra[..4]);
+                expected[pitch..pitch + 4].copy_from_slice(&bgra[4..]);
+                // SAFETY: The pool and destination are disjoint host storage.
+                let layout = unsafe {
+                    snapshot_linear(pool.as_ptr(), pool.len(), data, shape, &mut dst, pitch)
+                }
+                .unwrap();
+                let alpha = prepare_linear_pixels(&mut dst, layout, format).unwrap();
+                assert_eq!(Some(alpha), shm_format_alpha(format));
+                assert_eq!(dst, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn linear_capture_checks_both_extents_and_expected_layout_before_copy() {
+        let data = BufferData {
+            height: 2,
+            ..buffer_data(Format::Argb8888)
+        };
+        let pool = [1; 8];
+        let expected = (1, 2, data.format);
+        for (len, size, pitch, layout) in [
+            (7, 12, 8, expected),
+            (8, 11, 8, expected),
+            (8, 12, 3, expected),
+            (8, 12, usize::MAX, expected),
+            (8, 12, 8, (2, 2, data.format)),
+            (8, 12, 8, (1, 1, data.format)),
+            (8, 12, 8, (1, 2, Format::Xrgb8888)),
+        ] {
+            let mut dst = [0xCC; 12];
+            // SAFETY: Each advertised source range is within the test pool.
+            let result = unsafe {
+                snapshot_linear(pool.as_ptr(), len, data, layout, &mut dst[..size], pitch)
+            };
+            assert!(result.is_none());
+            assert_eq!(dst, [0xCC; 12]);
+        }
+    }
+
+    #[test]
     fn owned_snapshot_preserves_offset_padded_rows_and_survives_source_changes() {
         let source = [
             1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16,
@@ -539,6 +755,106 @@ pub(crate) mod tests {
             Some((4, TextureAlpha::Opaque))
         );
         assert_eq!(pixels, [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn sparse_snapshot_preserves_pixels_across_stride_offset_and_channel_order() {
+        let width = 320;
+        let height = 200;
+        let rects = [
+            BufferDamage {
+                x: -1,
+                y: 1,
+                width: 4,
+                height: 2,
+            },
+            BufferDamage {
+                x: 318,
+                y: 199,
+                width: 7,
+                height: 12,
+            },
+        ];
+        let plan = DamagePlan::build(&rects, width, height);
+        if cocoa_way_kernels::engine() != "rust" {
+            assert_eq!(plan.packed_len(width, height), Some(32));
+        }
+        let mut data = BufferData {
+            offset: 5,
+            width,
+            height,
+            stride: width * 4 + 7,
+            ..buffer_data(Format::Argb8888)
+        };
+        let len = (data.offset + (data.height - 1) * data.stride + data.width * 4) as usize;
+        let pool: Vec<u8> = (0..len).map(|n| n.wrapping_mul(157) as u8).collect();
+        let mut out = Vec::new();
+        for format in [
+            Format::Argb8888,
+            Format::Xrgb8888,
+            Format::Abgr8888,
+            Format::Xbgr8888,
+            Format::Rgba8888,
+            Format::Rgbx8888,
+            Format::Bgra8888,
+            Format::Bgrx8888,
+        ] {
+            data.format = format;
+            let layout =
+                unsafe { snapshot_regions(pool.as_ptr(), pool.len(), data, &plan, &mut out) }
+                    .unwrap();
+            let (_, alpha) = prepare_snapshot_pixels(&mut out, layout, format).unwrap();
+            let snapshot = PixelSnapshot {
+                data,
+                plan,
+                full_stride: None,
+                pixels: &out,
+                alpha,
+            };
+            for (r, bytes, pitch) in snapshot.regions() {
+                assert_eq!(pitch, r.width as usize * 4);
+                for row in 0..r.height {
+                    let at = (data.offset + (r.y + row) * data.stride + r.x * 4) as usize;
+                    let mut expected = pool[at..at + pitch].to_vec();
+                    if !matches!(format, Format::Argb8888 | Format::Xrgb8888) {
+                        for p in expected.chunks_exact_mut(4) {
+                            let value = pixel_to_bgra(format, p).unwrap();
+                            p.copy_from_slice(&value);
+                        }
+                    }
+                    assert_eq!(&bytes[row as usize * pitch..][..pitch], expected);
+                }
+            }
+        }
+        let first = DamagePlan::build(&rects[..1], width, height);
+        // Even the first small patch cannot be read from a truncated buffer.
+        assert!(
+            unsafe { snapshot_regions(pool.as_ptr(), len - 1, data, &first, &mut out) }.is_none()
+        );
+    }
+
+    #[test]
+    fn packed_color_vector_body_and_tail_match_scalar() {
+        let mut data = buffer_data(Format::Abgr8888);
+        data.width = 259;
+        data.stride = data.width * 4;
+        let source: Vec<u8> = (0..data.stride).map(|i| (i * 97 + i / 4) as u8).collect();
+        for format in [
+            Format::Abgr8888,
+            Format::Xbgr8888,
+            Format::Rgba8888,
+            Format::Rgbx8888,
+            Format::Bgra8888,
+            Format::Bgrx8888,
+        ] {
+            data.format = format;
+            let result = snapshot_fixture(data, &source).unwrap();
+            let expected: Vec<_> = source
+                .chunks_exact(4)
+                .flat_map(|pixel| pixel_to_bgra(format, pixel).unwrap())
+                .collect();
+            assert_eq!(result, expected, "{format:?}");
+        }
     }
 
     #[test]

@@ -1,22 +1,25 @@
+#[cfg(target_os = "macos")]
+mod audiotoolbox;
+pub(crate) mod pcm;
+
+#[cfg(target_os = "macos")]
+use audiotoolbox::AudioOutput;
+use pcm::{BUFFER_BYTES, PcmBlock, PcmReader, STABLE_BYTES};
+
 use crate::container_sessions::{APPLE_PUBLISH_READY_TIMEOUT, ProfileId};
 use serde_json::json;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const SAMPLE_RATE: f64 = 48_000.0;
-const CHANNELS: u32 = 2;
-const BITS_PER_CHANNEL: u32 = 16;
-const FRAMES_PER_BUFFER: usize = 480;
-const BUFFER_COUNT: usize = 8;
-const BYTES_PER_FRAME: usize = CHANNELS as usize * (BITS_PER_CHANNEL as usize / 8);
-const BUFFER_BYTES: usize = FRAMES_PER_BUFFER * BYTES_PER_FRAME;
+const RECONNECT_MS: [u64; 6] = [100, 200, 400, 800, 1_600, 3_200];
 
 #[derive(Clone)]
 struct AudioStatus {
@@ -92,6 +95,7 @@ pub struct AudioWorker {
 }
 
 impl AudioWorker {
+    #[cfg(target_os = "macos")]
     pub fn start(index: ProfileId, session: String, socket: String) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -105,11 +109,13 @@ impl AudioWorker {
         let join = thread::Builder::new()
             .name(format!("cocoa-way-audio-{}", index))
             .spawn(move || {
-                let result = run_audio_worker(index, &session, &socket, &thread_stop);
+                let mut bytes_played = 0;
+                let result =
+                    run_audio_worker(index, &session, &socket, &thread_stop, &mut bytes_played);
                 if let Err(error) = result {
                     if !thread_stop.load(Ordering::Relaxed) {
                         log::warn!("Audio forwarding for session #{} stopped: {}", index, error);
-                        record_status(index, &session, "error", error, 0);
+                        record_status(index, &session, "error", error, bytes_played);
                     }
                 }
             })
@@ -159,34 +165,73 @@ impl Drop for PublishedAudioReady {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_audio_worker(
     index: ProfileId,
     session: &str,
     socket: &str,
     stop: &AtomicBool,
+    bytes_played: &mut u64,
 ) -> Result<(), String> {
     let deadline = Instant::now() + APPLE_PUBLISH_READY_TIMEOUT + Duration::from_secs(5);
-    let Some(stream) = connect_audio_socket(socket, stop, deadline)? else {
+    let Some((mut stream, publisher)) = connect_audio_socket(socket, stop, deadline)? else {
         return Ok(());
     };
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|error| error.to_string())?;
-    record_status(
-        index,
-        session,
-        "idle",
-        "connected; waiting for guest playback",
-        0,
-    );
-    play_pcm_stream(index, session, stream, stop)
+    let mut retries = RECONNECT_MS.into_iter();
+    while !stop.load(Ordering::Relaxed) {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|error| error.to_string())?;
+        record_status(
+            index,
+            session,
+            "idle",
+            "connected; waiting for guest playback",
+            *bytes_played,
+        );
+        let before = *bytes_played;
+        play_pcm_stream(index, session, stream, stop, bytes_played)?;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // The guest relay accepts a fresh peer (and starts a new parec) after
+        // capture exits. A successful accept alone must not reset the budget.
+        if *bytes_played - before >= STABLE_BYTES {
+            retries = RECONNECT_MS.into_iter();
+        }
+        record_status(
+            index,
+            session,
+            "connecting",
+            "audio stream ended; reconnecting to guest relay",
+            *bytes_played,
+        );
+        let Some(next) = reconnect_audio_socket(socket, &publisher, stop, &mut retries)? else {
+            if !stop.load(Ordering::Relaxed) {
+                record_status(index, session, "idle", "audio relay closed", *bytes_played);
+            }
+            break;
+        };
+        stream = next;
+    }
+    Ok(())
+}
+
+// The socket name can be reused on the next launch. Keep the original ready
+// inode open so a removed/recreated marker can never authorize a reconnect.
+fn same_publisher(path: &Path, publisher: &File) -> bool {
+    let (Ok(current), Ok(original)) = (path.symlink_metadata(), publisher.metadata()) else {
+        return false;
+    };
+    current.is_file() && current.dev() == original.dev() && current.ino() == original.ino()
 }
 
 fn connect_audio_socket(
     socket: &str,
     stop: &AtomicBool,
     deadline: Instant,
-) -> Result<Option<UnixStream>, String> {
+) -> Result<Option<(UnixStream, File)>, String> {
     let ready = audio_ready_path(socket);
     // Connecting before the guest listener exists can stall the sole pending
     // connection even when the host-side socket is already accepting.
@@ -194,9 +239,17 @@ fn connect_audio_socket(
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let last_error = if ready.is_file() {
+        let last_error = if let Ok(marker) = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&ready)
+        {
+            if !same_publisher(&ready, &marker) {
+                return Err("audio relay readiness changed during connection".into());
+            }
             match UnixStream::connect(socket) {
-                Ok(stream) => return Ok(Some(stream)),
+                Ok(stream) if same_publisher(&ready, &marker) => return Ok(Some((stream, marker))),
+                Ok(_) => return Err("audio relay closed during connection".into()),
                 Err(error) => error.to_string(),
             }
         } else {
@@ -212,289 +265,123 @@ fn connect_audio_socket(
     }
 }
 
+fn reconnect_audio_socket(
+    socket: &str,
+    publisher: &File,
+    stop: &AtomicBool,
+    retries: &mut impl Iterator<Item = u64>,
+) -> Result<Option<UnixStream>, String> {
+    let ready = audio_ready_path(socket);
+    let mut reason = "stream ended without sustained playback".to_string();
+    while !stop.load(Ordering::Relaxed) && same_publisher(&ready, publisher) {
+        let Some(ms) = retries.next() else {
+            return Err(format!("audio relay reconnect limit reached: {reason}"));
+        };
+        let until = Instant::now() + Duration::from_millis(ms);
+        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        if stop.load(Ordering::Relaxed) || !same_publisher(&ready, publisher) {
+            return Ok(None);
+        }
+        match UnixStream::connect(socket) {
+            Ok(stream) if same_publisher(&ready, publisher) => return Ok(Some(stream)),
+            Ok(_) => return Ok(None),
+            Err(error) => reason = error.to_string(),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
 fn play_pcm_stream(
     index: ProfileId,
     session: &str,
     mut stream: UnixStream,
     stop: &AtomicBool,
+    bytes_played: &mut u64,
 ) -> Result<(), String> {
-    let (completed_sender, completed_receiver) = mpsc::channel();
-    let mut output = AudioOutput::new(completed_sender)?;
-    let mut bytes_played = 0u64;
-
-    for buffer in output.initial_buffers() {
-        let length = fill_audio_buffer(&mut stream, buffer, None, stop)?;
-        if length == 0 {
-            return Ok(());
-        }
-        output.enqueue(buffer, length)?;
-        bytes_played += length as u64;
-    }
-    output.start()?;
-    record_status(
-        index,
-        session,
-        "playing",
-        "CoreAudio 48 kHz stereo",
-        bytes_played,
-    );
+    let mut output = AudioOutput::new()?;
+    let mut reader = PcmReader::default();
     let mut last_status_update = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let buffer = match completed_receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(buffer) => buffer,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("CoreAudio buffer callback stopped".into());
-            }
+        let Some(data) = output.buffer()? else {
+            continue;
         };
-        let length = fill_audio_buffer(&mut stream, buffer, None, stop)?;
-        if length == 0 {
-            break;
+        let block = reader.fill(&mut stream, data, stop)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        output.enqueue(buffer, length)?;
-        bytes_played += length as u64;
-        if last_status_update.elapsed() >= Duration::from_secs(1) {
+        if block.len != 0 {
+            output.enqueue(block.len)?;
+            *bytes_played += block.len as u64;
+        }
+        let start = !output.started() && block.can_start(output.pending());
+        if start {
+            output.start()?;
+        }
+        if start
+            || (output.started()
+                && block.len != 0
+                && last_status_update.elapsed() >= Duration::from_secs(1))
+        {
             record_status(
                 index,
                 session,
                 "playing",
                 "CoreAudio 48 kHz stereo",
-                bytes_played,
+                *bytes_played,
             );
             last_status_update = Instant::now();
         }
+        if block.eof {
+            return output.drain(stop);
+        }
     }
-    output.stop();
     Ok(())
 }
 
-fn fill_audio_buffer(
-    stream: &mut UnixStream,
-    buffer: usize,
-    prefix: Option<u8>,
-    stop: &AtomicBool,
-) -> Result<usize, String> {
-    let buffer = buffer as AudioQueueBufferRef;
-    let mut offset = usize::from(prefix.is_some());
-    if let Some(prefix) = prefix {
-        unsafe {
-            *(*buffer).audio_data.cast::<u8>() = prefix;
-        }
-    }
-    while offset < BUFFER_BYTES && !stop.load(Ordering::Relaxed) {
-        let target = unsafe {
-            let data = (*buffer).audio_data.cast::<u8>();
-            std::slice::from_raw_parts_mut(data.add(offset), BUFFER_BYTES - offset)
-        };
-        match stream.read(target) {
-            Ok(0) => return Ok(offset),
-            Ok(length) => offset += length,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(format!("audio socket read failed: {}", error)),
-        }
-    }
-    Ok(offset)
-}
-
-type OSStatus = i32;
-type AudioQueueRef = *mut c_void;
-type AudioQueueBufferRef = *mut AudioQueueBuffer;
-
-#[repr(C)]
-struct AudioStreamBasicDescription {
-    sample_rate: f64,
-    format_id: u32,
-    format_flags: u32,
-    bytes_per_packet: u32,
-    frames_per_packet: u32,
-    bytes_per_frame: u32,
-    channels_per_frame: u32,
-    bits_per_channel: u32,
-    reserved: u32,
-}
-
-#[repr(C)]
-struct AudioQueueBuffer {
-    audio_data_bytes_capacity: u32,
-    audio_data: *mut c_void,
-    audio_data_byte_size: u32,
-    user_data: *mut c_void,
-    packet_description_capacity: u32,
-    packet_descriptions: *mut c_void,
-    packet_description_count: u32,
-}
-
-struct AudioCallbackContext {
-    completed: mpsc::Sender<usize>,
-}
-
-unsafe extern "C" fn audio_queue_callback(
-    user_data: *mut c_void,
-    _queue: AudioQueueRef,
-    buffer: AudioQueueBufferRef,
-) {
-    if user_data.is_null() || buffer.is_null() {
-        return;
-    }
-    let context = unsafe { &*(user_data.cast::<AudioCallbackContext>()) };
-    let _ = context.completed.send(buffer as usize);
-}
-
-struct AudioOutput {
-    queue: AudioQueueRef,
-    buffers: Vec<usize>,
-    callback_context: *mut AudioCallbackContext,
-    started: bool,
-}
-
-impl AudioOutput {
-    fn new(completed: mpsc::Sender<usize>) -> Result<Self, String> {
-        let format = AudioStreamBasicDescription {
-            sample_rate: SAMPLE_RATE,
-            format_id: u32::from_be_bytes(*b"lpcm"),
-            format_flags: (1 << 2) | (1 << 3),
-            bytes_per_packet: BYTES_PER_FRAME as u32,
-            frames_per_packet: 1,
-            bytes_per_frame: BYTES_PER_FRAME as u32,
-            channels_per_frame: CHANNELS,
-            bits_per_channel: BITS_PER_CHANNEL,
-            reserved: 0,
-        };
-        let callback_context = Box::into_raw(Box::new(AudioCallbackContext { completed }));
-        let mut queue = std::ptr::null_mut();
-        let status = unsafe {
-            AudioQueueNewOutput(
-                &format,
-                Some(audio_queue_callback),
-                callback_context.cast(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                &mut queue,
-            )
-        };
-        if status != 0 {
-            unsafe { drop(Box::from_raw(callback_context)) };
-            return Err(format!(
-                "AudioQueueNewOutput failed with OSStatus {}",
-                status
-            ));
-        }
-
-        let mut output = Self {
-            queue,
-            buffers: Vec::with_capacity(BUFFER_COUNT),
-            callback_context,
-            started: false,
-        };
-        for _ in 0..BUFFER_COUNT {
-            let mut buffer = std::ptr::null_mut();
-            let status =
-                unsafe { AudioQueueAllocateBuffer(output.queue, BUFFER_BYTES as u32, &mut buffer) };
-            if status != 0 {
-                return Err(format!(
-                    "AudioQueueAllocateBuffer failed with OSStatus {}",
-                    status
-                ));
+impl PcmReader {
+    fn fill(
+        &mut self,
+        stream: &mut impl Read,
+        target: &mut [u8; BUFFER_BYTES],
+        stop: &AtomicBool,
+    ) -> Result<PcmBlock, String> {
+        self.fill_with(target, |remaining| {
+            while !stop.load(Ordering::Relaxed) {
+                match stream.read(remaining) {
+                    Ok(n) => return Ok(Some(n)),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        return Ok(Some(0));
+                    }
+                    Err(e) => return Err(format!("audio socket read failed: {e}")),
+                }
             }
-            output.buffers.push(buffer as usize);
-        }
-        Ok(output)
+            Ok(None)
+        })
     }
-
-    fn initial_buffers(&self) -> Vec<usize> {
-        self.buffers.clone()
-    }
-
-    fn enqueue(&mut self, buffer: usize, length: usize) -> Result<(), String> {
-        let buffer = buffer as AudioQueueBufferRef;
-        unsafe {
-            (*buffer).audio_data_byte_size = length as u32;
-        }
-        let status = unsafe { AudioQueueEnqueueBuffer(self.queue, buffer, 0, std::ptr::null()) };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(format!(
-                "AudioQueueEnqueueBuffer failed with OSStatus {}",
-                status
-            ))
-        }
-    }
-
-    fn start(&mut self) -> Result<(), String> {
-        let status = unsafe { AudioQueueStart(self.queue, std::ptr::null()) };
-        if status == 0 {
-            self.started = true;
-            Ok(())
-        } else {
-            Err(format!("AudioQueueStart failed with OSStatus {}", status))
-        }
-    }
-
-    fn stop(&mut self) {
-        if self.started {
-            unsafe {
-                AudioQueueStop(self.queue, 1);
-            }
-            self.started = false;
-        }
-    }
-}
-
-impl Drop for AudioOutput {
-    fn drop(&mut self) {
-        self.stop();
-        if !self.queue.is_null() {
-            unsafe {
-                AudioQueueDispose(self.queue, 1);
-            }
-            self.queue = std::ptr::null_mut();
-        }
-        if !self.callback_context.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.callback_context));
-            }
-            self.callback_context = std::ptr::null_mut();
-        }
-    }
-}
-
-#[link(name = "AudioToolbox", kind = "framework")]
-unsafe extern "C" {
-    fn AudioQueueNewOutput(
-        format: *const AudioStreamBasicDescription,
-        callback: Option<unsafe extern "C" fn(*mut c_void, AudioQueueRef, AudioQueueBufferRef)>,
-        user_data: *mut c_void,
-        callback_run_loop: *mut c_void,
-        callback_run_loop_mode: *const c_void,
-        flags: u32,
-        queue: *mut AudioQueueRef,
-    ) -> OSStatus;
-    fn AudioQueueDispose(queue: AudioQueueRef, immediate: u8) -> OSStatus;
-    fn AudioQueueAllocateBuffer(
-        queue: AudioQueueRef,
-        capacity: u32,
-        buffer: *mut AudioQueueBufferRef,
-    ) -> OSStatus;
-    fn AudioQueueEnqueueBuffer(
-        queue: AudioQueueRef,
-        buffer: AudioQueueBufferRef,
-        packet_description_count: u32,
-        packet_descriptions: *const c_void,
-    ) -> OSStatus;
-    fn AudioQueueStart(queue: AudioQueueRef, start_time: *const c_void) -> OSStatus;
-    fn AudioQueueStop(queue: AudioQueueRef, immediate: u8) -> OSStatus;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcm::{BUFFER_COUNT, BYTES_PER_FRAME, FRAMES_PER_BUFFER, SAMPLE_RATE};
 
     #[test]
     fn pcm_geometry_is_ten_milliseconds() {
@@ -504,18 +391,72 @@ mod tests {
     }
 
     #[test]
-    fn core_audio_accepts_the_forwarding_format() {
-        let (sender, _receiver) = mpsc::channel();
-        let mut output = AudioOutput::new(sender).unwrap();
-        let buffer = output.initial_buffers()[0];
-        unsafe {
-            std::ptr::write_bytes(
-                (*(buffer as AudioQueueBufferRef)).audio_data,
-                0,
-                BUFFER_BYTES,
-            );
+    fn pcm_startup_preserves_full_prime_but_releases_short_streams() {
+        let stop = AtomicBool::new(false);
+        let mut reader = PcmReader::default();
+        let mut buf = [0; BUFFER_BYTES];
+        let data = [0; BUFFER_BYTES * BUFFER_COUNT];
+        let mut input = data.as_slice();
+        for pending in 1..=BUFFER_COUNT {
+            let block = reader.fill(&mut input, &mut buf, &stop).unwrap();
+            assert!(!block.eof);
+            assert_eq!(block.len, BUFFER_BYTES);
+            assert_eq!(block.can_start(pending), pending == BUFFER_COUNT);
         }
-        output.enqueue(buffer, BUFFER_BYTES).unwrap();
+        let end = reader.fill(&mut input, &mut buf, &stop).unwrap();
+        assert!(end.eof);
+        assert!(!end.can_start(0));
+        assert!(end.can_start(1)); // Exactly one full buffer, then EOF.
+        let mut short = &data[..BYTES_PER_FRAME + 1];
+        let block = reader.fill(&mut short, &mut buf, &stop).unwrap();
+        assert!(block.eof && block.can_start(1));
+        assert_eq!(block.len, BYTES_PER_FRAME);
+        assert_eq!(reader.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn pcm_gap_preserves_split_frames_without_inserting_silence() {
+        use std::io::Write;
+
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut reader = PcmReader::default();
+        let mut buf = [0; BUFFER_BYTES];
+        tx.write_all(&[1, 2, 3]).unwrap();
+        let gap = reader.fill(&mut rx, &mut buf, &stop).unwrap();
+        assert!(!gap.eof && !gap.can_start(0));
+        assert_eq!(gap.len, 0);
+        tx.write_all(&[4, 5, 6]).unwrap();
+        let first = reader.fill(&mut rx, &mut buf, &stop).unwrap();
+        assert!(!first.eof && first.can_start(1));
+        assert_eq!(&buf[..first.len], &[1, 2, 3, 4]);
+        tx.write_all(&[7, 8, 9]).unwrap();
+        drop(tx);
+        let last = reader.fill(&mut rx, &mut buf, &stop).unwrap();
+        assert!(last.eof);
+        assert_eq!(&buf[..last.len], &[5, 6, 7, 8]);
+        assert_eq!(reader.buffered_bytes(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn core_audio_accepts_the_forwarding_format() {
+        let mut output = AudioOutput::new().unwrap();
+        let len = output.buffer().unwrap().unwrap().len();
+        output.enqueue(len).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a working macOS audio output"]
+    fn native_audio_drains_a_single_silent_buffer() {
+        let mut output = AudioOutput::new().unwrap();
+        let len = output.buffer().unwrap().unwrap().len();
+        output.enqueue(len).unwrap();
+        output.start().unwrap();
+        output.drain(&AtomicBool::new(false)).unwrap();
+        assert!(!output.started(), "drain fell back to immediate shutdown");
     }
 
     #[test]
@@ -534,14 +475,39 @@ mod tests {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
         let ready = PublishedAudioReady::signal(socket).unwrap();
-        let _connection = connect_audio_socket(socket, &stop, Instant::now())
+        let (connection, publisher) = connect_audio_socket(socket, &stop, Instant::now())
             .unwrap()
             .unwrap();
         assert!(listener.accept().is_ok());
+        drop(connection);
+        let mut retries = [0].into_iter();
+        let second = reconnect_audio_socket(socket, &publisher, &stop, &mut retries)
+            .unwrap()
+            .unwrap();
+        assert!(listener.accept().is_ok());
+        drop(second);
+        assert!(reconnect_audio_socket(socket, &publisher, &stop, &mut retries).is_err());
+        let mut retries = [0].into_iter();
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            reconnect_audio_socket(socket, &publisher, &stop, &mut retries)
+                .unwrap()
+                .is_none()
+        );
+        stop.store(false, Ordering::Relaxed);
         drop(ready);
         assert!(!audio_ready_path(socket).exists());
+        let _replacement = PublishedAudioReady::signal(socket).unwrap();
+        assert!(
+            reconnect_audio_socket(socket, &publisher, &stop, &mut retries)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(retries.len(), 1);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires a working macOS audio output"]
     fn native_audio_refills_the_playing_queue_from_a_socket() {
@@ -557,7 +523,10 @@ mod tests {
             .unwrap();
 
         let (progressed, result) = thread::scope(|scope| {
-            let worker = scope.spawn(|| play_pcm_stream(index, "audio QA", sink, &stop));
+            let worker = scope.spawn(|| {
+                let mut bytes = 0;
+                play_pcm_stream(index, "audio QA", sink, &stop, &mut bytes)
+            });
             let writer = scope.spawn(move || {
                 let silence = [0u8; BUFFER_BYTES];
                 for _ in 0..200 {

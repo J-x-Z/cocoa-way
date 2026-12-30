@@ -2,16 +2,22 @@
 //!
 //! The caller owns dirty state, pending callbacks and redraw requests. This helper
 //! only supplies monotonic deadlines; it never creates a timer or polls a window.
+//! With `std`, timestamps are `std::time::Instant`. Without it, pass
+//! [`Duration`] since a fixed monotonic origin, not the time between frames.
 
-use std::time::{Duration, Instant};
+use core::time::Duration;
+#[cfg(not(feature = "std"))]
+use core::time::Duration as Timestamp;
+#[cfg(feature = "std")]
+use std::time::Instant as Timestamp;
 
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 
 #[derive(Debug)]
 pub struct FrameClock {
     refresh_millihertz: u32,
-    phase_anchor: Option<Instant>,
-    last_frame_started: Option<Instant>,
+    phase_anchor: Option<Timestamp>,
+    last_frame_started: Option<Timestamp>,
 }
 
 impl FrameClock {
@@ -47,7 +53,7 @@ impl FrameClock {
     /// phase-anchored, so render cost and wakeup jitter do not accumulate.
     /// Querying never consumes work or replays missed slots.
     /// Suppress scheduling while a requested redraw is already pending.
-    pub fn next_due(&self, now: Instant, has_work: bool) -> Option<Instant> {
+    pub fn next_due(&self, now: Timestamp, has_work: bool) -> Option<Timestamp> {
         if !has_work {
             return None;
         }
@@ -58,8 +64,8 @@ impl FrameClock {
                 // idle. Completion cannot consume an unstarted frame slot.
                 // Round up the period to avoid exceeding the rate.
                 let period_ns = 1_000_000_000_000_u64.div_ceil(u64::from(self.refresh_millihertz));
-                let offset_ns =
-                    (last.duration_since(anchor).as_nanos() % u128::from(period_ns)) as u64;
+                // Starts never rewind, and a rate change anchors at the latest start.
+                let offset_ns = ((last - anchor).as_nanos() % u128::from(period_ns)) as u64;
                 last + Duration::from_nanos(period_ns - offset_ns)
             }
             _ => now,
@@ -70,7 +76,7 @@ impl FrameClock {
     /// Call immediately before clear/render, including callback/cursor ticks.
     /// The first start anchors the phase; later starts consume elapsed slots
     /// without resetting that phase. Older timestamps cannot rewind progress.
-    pub fn record_frame_started(&mut self, started_at: Instant) {
+    pub fn record_frame_started(&mut self, started_at: Timestamp) {
         self.phase_anchor.get_or_insert(started_at);
         self.last_frame_started = Some(
             self.last_frame_started
@@ -82,7 +88,7 @@ impl FrameClock {
     /// rendering. Completion does not reserve another slot: a slow render has
     /// already spent its frame interval, so fresh demand may be due immediately.
     /// Without a prior start, this seeds the phase at submission time instead.
-    pub fn record_submission(&mut self, submitted_at: Instant) {
+    pub fn record_submission(&mut self, submitted_at: Timestamp) {
         if self.last_frame_started.is_none() {
             self.record_frame_started(submitted_at);
         }
@@ -95,9 +101,44 @@ impl Default for FrameClock {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "std")))]
+mod duration_tests {
+    use super::*;
+
+    #[test]
+    fn phase_survives_more_than_u64_nanoseconds_and_reanchors_on_rate_change() {
+        let mut clock = FrameClock::new(Some(1_000));
+        let anchor = Duration::from_nanos(345_678);
+        let late = Duration::new(u64::MAX - 2, 12_345_678);
+        clock.record_submission(anchor);
+        assert_eq!(clock.next_due(late, true), Some(late));
+        clock.record_frame_started(late);
+        clock.record_frame_started(anchor);
+        assert_eq!(
+            clock.next_due(late, true),
+            Some(Duration::new(u64::MAX - 1, 345_678))
+        );
+        clock.set_refresh_millihertz(Some(120_000));
+        assert_eq!(clock.next_due(late, false), None);
+        assert_eq!(
+            clock.next_due(late, true),
+            Some(late + Duration::from_nanos(8_333_334))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn unrepresentable_deadline_does_not_wrap_or_saturate() {
+        let mut clock = FrameClock::default();
+        clock.record_frame_started(Duration::MAX);
+        let _ = clock.next_due(Duration::MAX, true);
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn submission_at_next_boundary_does_not_consume_an_unstarted_slot() {

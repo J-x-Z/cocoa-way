@@ -1,25 +1,36 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
-use objc2_app_kit::NSStackView;
+use objc2_app_kit::{NSStackView, NSTextView};
 use objc2_foundation::{NSArray, NSURL};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
 use super::*;
-use crate::machines::{
-    self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation,
-};
+use crate::machines::{self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation};
 use crate::machines::{ViewerAction, ViewerPhase};
 
 thread_local! {
     static PAGE: RefCell<Option<Page>> = const {RefCell::new(None)};
     static NEXT: Cell<usize> = const {Cell::new(1)};
     static LAYOUT: Cell<bool> = const {Cell::new(false)};
+    // The page is rebuilt for every worker report. Keep only the last submitted
+    // form, never a request to replay or a reference to a previous page.
+    static LAST_SETUP: RefCell<Option<Draft>> = const {RefCell::new(None)};
+    static HAD_ERROR: Cell<bool> = const {Cell::new(false)};
 }
 
 #[derive(Clone)]
 enum Action {
     Create,
+    ChooseAppLibrary,
+    RestoreAppLibrary,
+    ReloadAppLibrary,
+    ChooseLocalApp(bool),
+    ChooseHeaven,
+    StopLocal(Arc<machines::PreviewToken>),
+    DataIso(Entry),
+    InstallerOnce(Entry),
+    EditSetup,
     Import,
     Locate(Entry),
     GuestApps((ProfileId, u64)),
@@ -64,13 +75,17 @@ pub(super) fn install(
 ) {
     let mut layout = panel_shell::WidePage::new(window, count, NAV_MACHINES, handler, mtm);
     let mut actions = HashMap::new();
+    let view = machines::snapshot();
+    // A manager error appears above the cards, possibly off screen. Reveal it
+    // once, without pulling the user back on subsequent progress reports.
+    let reveal_error = !HAD_ERROR.replace(view.error.is_some()) && view.error.is_some();
     Cards {
         content: &mut layout.content,
         actions: &mut actions,
         handler,
         mtm,
     }
-    .populate(&machines::snapshot());
+    .populate(&view);
     let key = format!("list:{NAV_MACHINES}");
     let distance = SCROLL_POSITIONS
         .lock()
@@ -90,7 +105,7 @@ pub(super) fn install(
     relayout();
     PAGE.with(|p| {
         if let Some(page) = p.borrow().as_ref() {
-            page.layout.content.restore(distance);
+            page.layout.content.restore(if reveal_error { 0.0 } else { distance });
         }
     });
 }
@@ -149,26 +164,58 @@ impl Cards<'_> {
         };
         self.label(&intro, &tr(title), TextStyle::Heading);
         if let Some(limits) = &view.limits {
-            let setup = tr_format(
-                "Run a guest on this {arch} Mac. Choose a local installer or open an existing machine.",
-                &[("arch", &limits.arch)],
-            );
+            let setup = tr_format("Run a guest on this {arch} Mac. Choose a local installer or open an existing machine.",
+                                  &[("arch", &limits.arch)]);
             self.label(&intro, &setup, TextStyle::Body);
         }
         if let Some(error) = &view.error {
-            let label = self.content.label(&tr(error), TextStyle::Body, mtm);
+            let label = self.content.label(&machine_error(error), TextStyle::Body, mtm);
             unsafe {
                 label.setTextColor(Some(&NSColor::systemRedColor()));
             }
             ui::arranged(&intro, &label, true);
         }
         let mut actions = Vec::new();
+        if recoverable_setup(view).is_some() {
+            actions.push(("Edit Last Setup...", Action::EditSetup));
+        }
         if view.limits.is_some() {
             actions.push(("New Virtual Machine", Action::Create));
         }
         actions.push(("Open Existing...", Action::Import));
         self.buttons(&intro, actions, !view.working);
+        self.app_library(&intro, view);
+        #[cfg(feature = "desktop-seat-lab")]
+        for (text, style) in desktop_seat_rows(crate::i18n::current_language()) {
+            self.label(&intro, text, style);
+        }
         ui::arranged(&self.content.body, &intro, true);
+        let can_play = !view.working && !view.preview_busy();
+        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() {
+            self.local_app_preview(view, can_play);
+        }
+        if let Some(state) = view.libre {
+            self.libre_preview(state, can_play, crate::game_session::Game::LibreQuake);
+        }
+        if let Some(state) = view.scene12 {
+            self.scene12_preview(state, can_play);
+        }
+        if let Some((kit, state)) = view.fte {
+            self.libre_preview(state, can_play, crate::game_session::Game::Fte(kit));
+        }
+        if let Some(state) = view.fte_sustain {
+            self.libre_preview(state, can_play,
+                crate::game_session::Game::Fte(crate::game_preview::FteKit::Sustain92));
+        }
+        if let Some(state) = view.preview {
+            self.preview(state, &view.preview_kits, can_play);
+        }
+        if let Some((kit, state)) = view.proton_qa {
+            self.proton_check(kit, state, can_play);
+        }
+        if view.windows_game.is_some() || view.windows_ready.is_some() || view.windows_direct.is_some() {
+            self.windows_game(view, can_play);
+        }
         for row in &view.rows {
             self.machine(row, view);
         }
@@ -180,6 +227,513 @@ impl Cards<'_> {
             );
             ui::arranged(&self.content.body, &note, true);
         }
+    }
+
+    fn app_library(&mut self, parent: &NSStackView, view: &machines::View) {
+        let arch = machines::architecture();
+        self.label(parent, app_library_notice(view, arch), TextStyle::Caption);
+        if let Some(error) = view.app_library_error {
+            self.label(parent, app_library_error(error), TextStyle::Body);
+        }
+        let mut actions = Vec::new();
+        if arch == "arm64" {
+            actions.push((app_text("Choose Library…", "选择运行库…"), Action::ChooseAppLibrary));
+        }
+        if view.app_library_selected {
+            actions.push((app_text("Restore Default", "恢复默认"), Action::RestoreAppLibrary));
+        }
+        if arch == "arm64" {
+            actions.push((app_text("Reload Library", "重载运行库"), Action::ReloadAppLibrary));
+        }
+        self.buttons(parent, actions, view.can_change_app_library());
+    }
+
+    fn game_card(&mut self, title: &str) -> Retained<NSStackView> {
+        self.preview_card(title, "gamecontroller")
+    }
+
+    fn preview_card(&mut self, title: &str, symbol: &str) -> Retained<NSStackView> {
+        let body = ui::stack(true, 9.0, self.mtm);
+        let heading = ui::stack(false, 8.0, self.mtm);
+        ui::arranged(&heading, &ui::symbol(symbol, &tr(title), self.mtm), false);
+        self.label(&heading, &tr(title), TextStyle::Heading);
+        ui::arranged(&body, &heading, true);
+        body
+    }
+
+    fn local_app_preview(&mut self, view: &machines::View, enabled: bool) {
+        use machines::{LocalPhase, LocalTarget, Preview};
+        let body = self.preview_card(
+            app_text(
+                "Local app · Proton (Linux VM)",
+                "本地应用 · Proton（Linux 虚拟机）",
+            ),
+            "app",
+        );
+        if let Some((target, phase)) = &view.local_run {
+            let (api, kind, limits) = match target {
+                LocalTarget::X64(mode) => (
+                    if mode.dx12 { "DX12" } else { "DX11" },
+                    app_mode_name(mode.continuous),
+                    app_limits(),
+                ),
+                LocalTarget::Heaven => (
+                    HEAVEN_TITLE,
+                    app_text("Experimental", "实验性"),
+                    app_text(
+                        "Temporary offline Linux VM. Changes are discarded on exit.",
+                        "临时离线 Linux 虚拟机，退出不保存。",
+                    ),
+                ),
+            };
+            let label = match phase {
+                LocalPhase::Preparing(token) if token.cancelled() => {
+                    app_text("Cancelling preparation…", "正在取消打包并清理临时文件…")
+                }
+                LocalPhase::Preparing(_) => {
+                    app_text("Checking and packaging files…", "正在检查并打包文件…")
+                }
+                LocalPhase::Running(_) => app_text("Running", "运行中"),
+                LocalPhase::Stopping => {
+                    app_text("Stopping… Waiting for cleanup.", "正在停止，等待清理完成…")
+                }
+                LocalPhase::Stopped => app_text(
+                    "Stopped by request. No verified result.",
+                    "已按请求停止，未记录为验证成功。",
+                ),
+            };
+            self.label(&body, &format!("{api} · {kind} · {label}"), TextStyle::Body);
+            if !matches!(phase, LocalPhase::Stopped) {
+                self.label(&body, limits, TextStyle::Caption);
+                if let LocalPhase::Preparing(token) | LocalPhase::Running(token) = phase
+                    && !token.cancelled()
+                {
+                    if matches!(target, LocalTarget::X64(mode) if mode.continuous)
+                        && matches!(phase, LocalPhase::Running(_))
+                    {
+                        let hint = app_text(
+                            "Press F8 when prompted in the game title bar. Check the title for confirmation. Esc or loss of focus releases the pointer.",
+                            "游戏标题栏提示时按 F8，确认已显示“指针已锁定”。按 Esc 或切换窗口即解锁。",
+                        );
+                        self.label(&body, hint, TextStyle::Caption);
+                        self.label(&body, app_text(
+                            "Gamepad off by default. Choose Gamepad > Connect Gamepad in the game window. Focus loss disconnects it.",
+                            "手柄默认关闭。在游戏窗口菜单中选择“手柄 > 连接手柄”，切换到其他窗口时会断开。",
+                        ), TextStyle::Caption);
+                        self.label(&body, app_text(
+                            "View > Enter Full Screen keeps the game resolution. For windowed play, use View > Keep Game Resolution When Resizing.",
+                            "在“显示”菜单中进入全屏，游戏分辨率保持不变。窗口模式下可勾选“调整窗口时保持游戏分辨率”。",
+                        ), TextStyle::Caption);
+                    }
+                    let stop = app_text("Stop app…", "停止应用…");
+                    self.buttons(&body, vec![(stop, Action::StopLocal(token.clone()))], true);
+                }
+                ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+                return;
+            }
+        }
+        let [dx11, dx12] = view.local_modes.map(app_mode_options);
+        let options = match (dx11, dx12) {
+            (Some(a), Some(b)) if a != b => Some(format!("DX11: {a} · DX12: {b}")),
+            (Some(label), _) | (_, Some(label)) => Some(label.to_owned()),
+            _ => None,
+        };
+        if let Some(options) = options {
+            self.label(&body, &format!("Windows x64 · {options}"), TextStyle::Body);
+            self.label(&body, app_limits(), TextStyle::Caption);
+        }
+        let mut choices = Vec::new();
+        for (dx12, slot) in [false, true].into_iter().zip(&view.local_apps) {
+            let Some(state) = slot else { continue };
+            if let Preview::Finished(stats) = state {
+                self.local_app_result(&body, if dx12 { "DX12" } else { "DX11" }, stats);
+            }
+            let caption = if dx12 {
+                app_text("Choose DX12 .exe...", "选择 DX12 .exe…")
+            } else {
+                app_text("Choose DX11 .exe...", "选择 DX11 .exe…")
+            };
+            choices.push((caption, Action::ChooseLocalApp(dx12)));
+        }
+        self.buttons(&body, choices, enabled);
+        if let Some(state) = &view.heaven {
+            self.label(&body, heaven_limits(), TextStyle::Caption);
+            if let Preview::Finished(stats) = state {
+                self.local_app_result(&body, HEAVEN_TITLE, stats);
+            }
+            let choose = app_text("Choose Heaven 4.0 folder…", "选择 Heaven 4.0 目录…");
+            self.buttons(&body, vec![(choose, Action::ChooseHeaven)], enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+    }
+
+    fn local_app_result(
+        &mut self,
+        body: &NSStackView,
+        api: &str,
+        stats: &crate::game_session::local_app::Stats,
+    ) {
+        let gpu = app_text("Frames submitted to Metal", "Metal 已提交帧数");
+        let shown = if stats.presented_frames == 0 {
+            app_text("No presentation timestamps", "未收到呈现时间戳").to_owned()
+        } else {
+            let label = app_text("Frames with presentation timestamps", "带呈现时间戳的帧数");
+            format!("{label}: {}", stats.presented_frames)
+        };
+        let last = app_text("Last run", "上次运行");
+        let kind = app_mode_name(stats.continuous);
+        let counts = format!(
+            "{last} · {api} · {kind} · {gpu}: {} · {shown}",
+            stats.gpu_frames
+        );
+        self.label(body, &counts, TextStyle::Caption);
+        if let Some(time) = stats.rx_to_presented {
+            let label = app_text("Mac frame receipt to presentation", "Mac 收帧到呈现");
+            let sample = if time.truncated {
+                app_text("samples, capped", "个样本，已截断")
+            } else {
+                app_text("samples", "个样本")
+            };
+            let ms = |ns: u64| ns as f64 / 1_000_000.;
+            let detail = format!(
+                "{label} ({} {sample})\nP50 {:.1} ms   P95 {:.1} ms   P99 {:.1} ms",
+                time.samples, ms(time.p50_ns), ms(time.p95_ns), ms(time.p99_ns)
+            );
+            self.label(body, &detail, TextStyle::Caption);
+        }
+        if let Some(audio) = stats.playback {
+            let issue = if audio.unavailable != 0 {
+                Some(app_text("Audio output was unavailable.", "音频输出设备不可用。"))
+            } else if audio.transport_error != 0 || audio.rejected_packets != 0 {
+                Some(app_text("Audio stream was interrupted.", "音频传输出现中断。"))
+            } else if audio.busy_frames != 0 || audio.guest_drops != 0
+                || audio.callback_frames < audio.queued_frames
+            {
+                Some(app_text("Some audio was skipped.", "部分音频未能播放。"))
+            } else {
+                None
+            };
+            if let Some(issue) = issue {
+                self.label(body, issue, TextStyle::Caption);
+            }
+        }
+    }
+
+    fn scene12_preview(
+        &mut self,
+        state: machines::Preview<crate::game_session::libre::LibreStats>,
+        enabled: bool,
+    ) {
+        use machines::Preview;
+        let body = self.preview_card("Scene12 (D3D12)", "cube");
+        self.label(&body, &tr(match state {
+            Preview::Ready => "Interactive Windows x64 demo on ARM64 Linux using UMU11, FEX and VKD3D-Proton.",
+            Preview::Active => "Preparing or running Scene12. Keep the demo window visible.",
+            Preview::Finished(_) => "Demo complete. Frame timing is measured on this Mac.",
+        }), TextStyle::Body);
+        if let Preview::Finished(stats) = &state {
+            self.preview_stats(&body, stats, false);
+        } else {
+            self.label(&body, &tr("Click the window to focus it. The demo closes automatically after four views."), TextStyle::Caption);
+        }
+        if state != Preview::Active {
+            let title = "Run Scene12";
+            self.buttons(&body, vec![(title, Action::Confirm(
+                "Run the Scene12 demo?",
+                tr("Starts a temporary offline ARM64 Linux guest with 4 GiB of memory and a read-only system disk. Scene12 closes automatically after four views.").into_owned(),
+                title,
+                Request::Play(crate::game_session::Game::Scene12),
+            ))], enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+    }
+
+    fn libre_preview(
+        &mut self,
+        state: machines::Preview<crate::game_session::libre::LibreStats>,
+        enabled: bool,
+        game: crate::game_session::Game,
+    ) {
+        use machines::Preview;
+        use crate::game_preview::FteKit::Sustain92;
+        use crate::game_session::Game;
+        let x64 = matches!(game, Game::Fte(_));
+        let sustain = matches!(game, Game::Fte(Sustain92));
+        let body = self.game_card(match game {
+            Game::Fte(Sustain92) => "LibreQuake x64 frame pacing",
+            Game::Fte(_) => "LibreQuake x64 preview",
+            _ => "LibreQuake preview",
+        });
+        self.label(&body, &tr(match state {
+            Preview::Ready if sustain => "92 scripted steps test movement, aiming and firing. No keyboard or mouse required.",
+            Preview::Active if sustain => "Running the test. Leave the game visible until it closes.",
+            Preview::Finished(_) if sustain => "Test complete. Frame rates cover the sustained movement sequence only.",
+            Preview::Ready if x64 => "Windows x64 via Proton 11 and DXVK. Up to 78 seconds offline, without audio or saved progress.",
+            Preview::Active if x64 => "Preparing or playing LibreQuake x64. Press and release F10 to quit.",
+            Preview::Ready => "Vulkan on Linux. Play offline for up to 90 seconds without audio or saved progress.",
+            Preview::Active => "Preparing or playing LibreQuake. Use the game menu to quit.",
+            Preview::Finished(_) => "Level loaded. The temporary Linux disk was removed.",
+        }), TextStyle::Body);
+        if let Preview::Finished(stats) = &state {
+            self.preview_stats(&body, stats, sustain);
+        }
+        self.label(&body, &tr(if sustain {
+            "Presentation timing is measured on the Mac, not inside the game."
+        } else if x64 {
+            "Click inside the game and move the mouse. F8 captures it, Esc releases it. WASD moves, left click fires, right click jumps. F10 quits. Hold Fn for media keys."
+        } else {
+            "Focus the window. Move with WASD, aim with the mouse, click to fire and press Space to jump."
+        }), TextStyle::Caption);
+        if state != Preview::Active {
+            let (title, question) = match game {
+                Game::Fte(Sustain92) => ("Run pacing test", "Run the 92-step test?"),
+                Game::Fte(_) => ("Play LibreQuake x64", "Start LibreQuake x64?"),
+                _ => ("Play LibreQuake", "Start LibreQuake?"),
+            };
+            self.buttons(&body, vec![(title, Action::Confirm(
+                question,
+                tr(if sustain {
+                    "Starts a temporary offline Linux guest with 4 GiB of memory. The game closes automatically."
+                } else if x64 {
+                    "Checks the local files and starts a temporary offline Linux guest with 4 GiB of memory. Quit with F10 or Fn-F10."
+                } else {
+                    "Checks the local files and starts a temporary offline Linux guest with 2 GiB of memory. Use the game menu to quit."
+                }).into_owned(),
+                title,
+                Request::Play(game),
+            ))], enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+    }
+
+    fn preview_stats(
+        &mut self,
+        body: &NSStackView,
+        stats: &crate::game_session::libre::LibreStats,
+        sustain: bool,
+    ) {
+        let line = tr_format(
+            "Input packets: {packets}   Frames shown: {unique}   Missing timestamps: {missing}",
+            &[("packets", &stats.input_packets.to_string()),
+              ("unique", &stats.unique_presented.to_string()),
+              ("missing", &stats.display.unreported.to_string())],
+        );
+        self.label(body, &line, TextStyle::Caption);
+        if stats.rx_to_presented_samples > 0 {
+            let ms = |ns: u64| format!("{:.2}", ns as f64 / 1_000_000.0);
+            let timing = tr_format(
+                "Host receipt to display (ms)   P50 {mid}   P95 {tail}   P99 {high}",
+                &[("mid", &ms(stats.rx_to_presented_p50_ns)),
+                  ("tail", &ms(stats.rx_to_presented_p95_ns)),
+                  ("high", &ms(stats.rx_to_presented_p99_ns))],
+            );
+            self.label(body, &timing, TextStyle::Caption);
+        }
+        if sustain && let Some(ns) = stats.cadence.and_then(|c| c.first_fire_gap_ns) {
+            let line = tr_format(
+                "First shot: longest frame interval {gap} ms",
+                &[("gap", &format!("{:.2}", ns as f64 / 1_000_000.0))],
+            );
+            self.label(body, &line, TextStyle::Caption);
+        }
+        let rate = stats.cadence.and_then(|c| {
+            if sustain { c.scripted_play } else { Some(c.observed) }
+        });
+        if let Some(rate) = rate
+            && let Some(low) = rate.low_1pct_millifps
+        {
+            let fps = |v: u64| format!("{:.1}", v as f64 / 1000.0);
+            let line = tr_format(
+                "Presented: {avg} FPS   1% low: {low} FPS",
+                &[("avg", &fps(rate.average_millifps)), ("low", &fps(low))],
+            );
+            self.label(body, &line, TextStyle::Caption);
+            if let Some(pair) = rate.longest_gap_endpoints {
+                let ms = |ns: u64| format!("{:.2}", ns as f64 / 1_000_000.0);
+                let line = tr_format(
+                    "Longest frame: {gap} ms apart on screen, {rx} ms apart on arrival",
+                    &[("gap", &ms(rate.longest_gap_ns)), ("rx", &ms(pair.rx_interval_ns))],
+                );
+                self.label(body, &line, TextStyle::Caption);
+            }
+        } else if sustain {
+            self.label(body, &tr("Not enough verified timestamps for frame pacing."), TextStyle::Caption);
+        }
+    }
+
+    fn proton_check(
+        &mut self,
+        kit: crate::game_preview::ProtonKit,
+        state: machines::Preview<crate::game_session::proton::Stats>,
+        enabled: bool,
+    ) {
+        use machines::Preview;
+        let body = self.game_card("Sopwith · DirectX 12");
+        let title = "Run Proton check";
+        match state {
+            Preview::Ready => {
+                self.label(&body, &tr("Windows x64 via Proton 11 on Linux. Automated test only."), TextStyle::Body);
+                if kit == crate::game_preview::ProtonKit::R26 {
+                    self.label(&body, &tr("Includes the D3D12 to Vulkan topology check."), TextStyle::Caption);
+                }
+            }
+            Preview::Active => self.label(&body, &tr("Testing game input and display. Keep the game visible. No clicks needed."), TextStyle::Body),
+            Preview::Finished(stats) => {
+                let result = tr_format(
+                    "Game frames: {shown}/301   Actions: {actions}/3   Readbacks: {reads}/6",
+                    &[("shown", &stats.game_presented.to_string()), ("actions", &stats.input_pairs.to_string()),
+                      ("reads", &stats.readbacks.to_string())],
+                );
+                self.label(&body, &result, TextStyle::Body);
+                if stats.experiment == crate::game_preview::ProtonKit::R26 {
+                    self.label(&body, &tr("D3D12 to Vulkan topology verified for Sopwith."), TextStyle::Caption);
+                }
+                if !stats.diagnostic_free {
+                    self.label(&body, &tr("The game ran, but the runtime logged diagnostics."), TextStyle::Caption);
+                }
+            }
+        }
+        if state != Preview::Active {
+            self.buttons(&body, vec![(title, Action::Confirm(
+                "Run the DirectX 12 check?",
+                tr("Starts an offline Linux guest with 2 GiB of memory. It runs 301 frames and shuts down automatically.").into_owned(),
+                title,
+                Request::Play(crate::game_session::Game::ProtonQa(kit)),
+            ))], enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+    }
+
+    fn windows_game(&mut self, view: &machines::View, enabled: bool) {
+        use crate::game_session::Game;
+        use machines::Preview;
+        let body = self.game_card("Sopwith on Windows ARM");
+        let classic = view.windows_game;
+        let warm = view.windows_ready;
+        let direct = view.windows_direct;
+        let playing = direct == Some(Preview::Active);
+        let console = classic == Some(Preview::Active) || warm == Some(Preview::Active);
+        if playing || console {
+            let hint = if playing {
+                "Run D:\\QA.CMD on the guest desktop. Approve once, then click the game to play. Use the green button for full screen."
+            } else {
+                "Leave the console open. Once the desktop is ready, choose Win+R, Type D:\\QA.CMD, then Enter."
+            };
+            self.label(&body, &tr(hint), TextStyle::Body);
+            let hint = if playing {
+                "After the game, shut down the guest from the console. Closing the game does not shut Windows down."
+            } else {
+                "Play in the game window. After it closes, dismiss the pause prompt. In the console choose Win+R, Type shutdown, then Enter."
+            };
+            self.label(&body, &tr(hint), TextStyle::Caption);
+        } else {
+            let completed = matches!(direct, Some(Preview::Finished(_)))
+                || matches!(classic, Some(Preview::Finished(_)))
+                || matches!(warm, Some(Preview::Finished(_)));
+            let text = if completed {
+                "Windows shut down. The temporary disk was removed."
+            } else {
+                "Developer preview. Boots a temporary Windows copy with a separate game window."
+            };
+            self.label(&body, &tr(text), TextStyle::Body);
+            if let Some(Preview::Finished(stats)) = direct {
+                self.label(&body, &tr_format("Direct: {visible} of {total} frames with display times. Inputs on timed frames: {inputs} of {used}.",
+                    &[("visible", &stats.display.presented_timestamps.to_string()), ("total", &stats.display.gpu_frames.to_string()),
+                      ("inputs", &stats.consumed_on_timed_frames.to_string()), ("used", &stats.consumed.to_string())]), TextStyle::Caption);
+                if !stats.joint_accepted {
+                    self.label(&body, &tr("The input and display check was incomplete."), TextStyle::Caption);
+                }
+            }
+            let warmed = matches!(warm, Some(Preview::Finished(_)));
+            if let Some(Preview::Finished(stats)) = if warmed { warm } else { classic } {
+                if warmed {
+                    self.label(&body, &tr("The first game frame received a display timestamp. The warm-up frame is not counted."), TextStyle::Caption);
+                }
+                let line = tr_format("GPU frames: {gpu}   Presented: {shown}   Missing timestamps: {missing}",
+                    &[("gpu", &stats.display.gpu_frames.to_string()), ("shown", &stats.display.presented_timestamps.to_string()),
+                      ("missing", &stats.display.unreported.to_string())]);
+                self.label(&body, &line, TextStyle::Caption);
+                if stats.display.presented_timestamps == 0 {
+                    self.label(&body, &tr(crate::game_session::NO_DISPLAY_TIMES), TextStyle::Caption);
+                }
+            }
+            let mut buttons = Vec::new();
+            if direct.is_some() {
+                let button = "Direct presentation";
+                buttons.push((button, Action::Confirm(
+                    "Start the direct game preview?",
+                    tr("This offline Windows copy needs your approval in the console. Click inside the game to start. Shut down Windows afterwards. Progress is not saved.").into_owned(),
+                    button, Request::Play(Game::WindowsScanout),
+                )));
+            }
+            if warm.is_some() {
+                let button = "Prewarm window";
+                buttons.push((button, Action::Confirm(
+                    "Prepare the window before play?",
+                    tr("Starts a temporary Windows guest. Run D:\\QA.CMD in its console. The game waits for the window to be ready. Shut down Windows afterwards. Progress is not saved.").into_owned(),
+                    button, Request::Play(Game::WindowsReady),
+                )));
+            }
+            if classic.is_some() {
+                let button = if direct.is_some() || warm.is_some() { "Compatibility window" } else { "Play on Windows" };
+                buttons.push((button, Action::Confirm(
+                    "Start the Windows preview?",
+                    tr("Boots a copy of the prepared Windows guest. Use the console controls to start the game and shut down Windows afterwards. Progress is not saved.").into_owned(),
+                    button, Request::Play(Game::WindowsSopwith),
+                )));
+            }
+            self.buttons(&body, buttons, enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
+    }
+
+    fn preview(&mut self, state: machines::Preview, kits: &[crate::game_preview::Kit], enabled: bool) {
+        use crate::game_preview::Kit;
+        use machines::Preview;
+        let body = self.game_card("Sopwith preview");
+        let status = match state {
+            Preview::Ready => "20 seconds in a temporary Linux guest. No network or saved disk.",
+            Preview::Active => "Game preview in progress. Press Escape in the game to finish.",
+            Preview::Finished(stats) if stats.input_pairs == 0 => "No input recorded. Click the game window before playing.",
+            Preview::Finished(_) => "Game input verified. The temporary guest has stopped.",
+        };
+        self.label(&body, &tr(status), TextStyle::Body);
+        if let Preview::Finished(stats) = state {
+            let metrics = tr_format(
+                "Key pairs: {keys}   GPU frames: {gpu}   Display timestamps: {shown}",
+                &[("keys", &stats.input_pairs.to_string()), ("gpu", &stats.display.gpu_frames.to_string()),
+                  ("shown", &stats.display.presented_timestamps.to_string())],
+            );
+            self.label(&body, &metrics, TextStyle::Caption);
+            if stats.display.presented_timestamps == 0 {
+                self.label(&body, &tr(crate::game_session::NO_DISPLAY_TIMES), TextStyle::Caption);
+            }
+            if let Some(bytes) = stats.transfer_bytes {
+                self.label(&body, &tr_format("Delta transfer: {bytes} bytes across the VM boundary",
+                           &[("bytes", &bytes.to_string())]), TextStyle::Caption);
+            }
+        }
+        self.label(&body, &tr("Arrow keys, X, Space, B, H and F. Escape to exit."), TextStyle::Caption);
+        if kits.contains(&Kit::Gamepad) {
+            self.label(&body, &tr("Controller mode: P cycles paired controllers, Return selects, 0 switches back to keyboard."), TextStyle::Caption);
+        }
+        if state != Preview::Active {
+            let choices = kits.iter().map(|&kit| {
+                let title = match kit {
+                    Kit::Portable => "Play Sopwith",
+                    Kit::Delta => "Play with Delta Transfer",
+                    Kit::Gamepad => "Play with Controller",
+                };
+                (title, Action::Confirm(
+                    "Start Sopwith?",
+                    tr("This starts an offline 512 MiB guest and opens a game window for up to 20 seconds.").into_owned(),
+                    title,
+                    Request::Play(crate::game_session::Game::Sopwith(kit)),
+                ))
+            }).collect();
+            self.buttons(&body, choices, enabled);
+        }
+        ui::arranged(&self.content.body, &ui::card(&body, self.mtm), true);
     }
 
     fn machine(&mut self, row: &Row, view: &machines::View) {
@@ -194,9 +748,7 @@ impl Cards<'_> {
         let (label, color) = unsafe {
             if row.busy {
                 ("In use", NSColor::systemOrangeColor())
-            } else if !row.active()
-                && (row.allocated.is_none() || (view.limits.is_some() && !view.supports(entry)))
-            {
+            } else if !row.active() && (row.allocated.is_none() || (view.limits.is_some() && !view.supports(entry))) {
                 ("Unavailable", NSColor::systemOrangeColor())
             } else {
                 match row.state {
@@ -257,21 +809,15 @@ impl Cards<'_> {
         );
         if let Some(limits) = &view.limits {
             if !row.active() && !view.supports(entry) {
-                self.label(
-                    &body,
-                    &unavailable(limits, spec.provider, spec.translation),
-                    TextStyle::Body,
-                );
+                self.label(&body, &unavailable(limits, spec.provider, spec.translation), TextStyle::Body);
             }
         }
         if spec.provider.windows() {
-            self.label(
-                &body,
-                &tr("Experimental QEMU console. Closing its window may stop the guest."),
-                TextStyle::Caption,
-            );
+            self.label(&body, &tr("Experimental QEMU console. Closing its window may stop the guest."), TextStyle::Caption);
         }
-        if row.installer && spec.provider == Provider::MacOS {
+        if row.data_iso_attached {
+            self.label(&body, &tr("Read-only data ISO attached for this session only."), TextStyle::Body);
+        } else if row.installer && spec.provider == Provider::MacOS {
             self.label(&body, &tr("Keep Cocoa-Way open during installation. Once stopped, choose Start to finish setup."), TextStyle::Body);
         } else if row.installer {
             let hint = tr(
@@ -298,25 +844,46 @@ impl Cards<'_> {
                 && matches!(catalog, GuestCatalog::Ready { names, .. } if !names.is_empty())
             {
                 let label = self.content.label(&status, TextStyle::Caption, mtm);
-                let button = self.button(
-                    "View Guest Apps...",
-                    Action::GuestApps(source),
-                    !view.working,
-                );
+                let button = self.button("View Guest Apps...", Action::GuestApps(source), !view.working);
                 ui::arranged(&body, &ui::toolbar(&label, &button, mtm), true);
             } else {
                 self.label(&body, &status, TextStyle::Caption);
+            }
+        }
+        if let Some(report) = row.windows_graphics {
+            use machines::WindowsGraphics::*;
+            let text = match report.d3d11 {
+                Waiting => "Windows: run cocoa-way-guest-windows-arm64.exe --virtio-diagnostics in the guest.",
+                Unavailable => "No valid Windows report. Check the ARM64 serial driver and Guest Tools.",
+                Unsupported => "This version of Guest Tools does not support graphics reports.",
+                NoCandidate => "Windows reported no eligible D3D11 adapter.",
+                Untested => "Windows could not test a D3D11 device.",
+                Failed => "D3D11 device creation failed in Windows.",
+                Level110 => "Windows reported D3D11 feature level 11.0. Host acceleration is unverified.",
+                Level111 => "Windows reported D3D11 feature level 11.1. Host acceleration is unverified.",
+            };
+            self.label(&body, &tr(text), TextStyle::Caption);
+            if report.d3d11 == Waiting {
+                self.label(&body, &tr("To also test D3D12, use --virtio-diagnostics-d3d12 instead."), TextStyle::Caption);
+            } else if let Some(test) = report.d3d12 {
+                use machines::WindowsD3D12 as D12;
+                let text = match test {
+                    D12::MissingRuntime => "Windows did not expose the D3D12 device creation API.",
+                    D12::NoCandidate => "Windows reported no eligible D3D12 adapter.",
+                    D12::Untested => "Windows could not test a D3D12 device.",
+                    D12::Failed => "D3D12 device creation failed in Windows.",
+                    D12::Created => "Windows created a D3D12 device. Rendering and host acceleration are unverified.",
+                };
+                self.label(&body, &tr(text), TextStyle::Caption);
             }
         }
         if let Some(phase) = row.viewer_phase() {
             let media = view.limits.as_ref().is_some_and(|caps| caps.bridge_media);
             self.viewer(&body, row, phase, !view.working, media);
         }
-        let kit = view.viewer_available();
-        let mut items = actions(row, view.supports(entry), kit);
+        let mut items = actions(row, view);
         // Keep disk boot choices together, separate from removal actions.
-        if items.len() > 3
-            && entry.spec.provider == Provider::Linux
+        if items.len() > 3 && entry.spec.provider != Provider::MacOS
             && let Some(index) = items.iter().position(|(_, action)| {
                 matches!(action, Action::Confirm(_, _, _, Request::Forget(_)))
             })
@@ -330,14 +897,7 @@ impl Cards<'_> {
         ui::arranged(&self.content.body, &card, true);
     }
 
-    fn viewer(
-        &mut self,
-        body: &NSStackView,
-        row: &Row,
-        phase: ViewerPhase,
-        enabled: bool,
-        media: bool,
-    ) {
+    fn viewer(&mut self, body: &NSStackView, row: &Row, phase: ViewerPhase, enabled: bool, media: bool) {
         use ViewerAction::*;
         use ViewerPhase::*;
         let (hint, choices): (&str, &[(&str, ViewerAction)]) = match phase {
@@ -355,20 +915,47 @@ impl Cards<'_> {
             ),
             Accepted => ("Window access granted for this Linux app only.", &[]),
             Draining => ("Closing the app connection. Linux stays on.", &[]),
-            Released => (
-                "App disconnected. Linux is still running.",
-                &[("Receive Next App", Rearm)],
-            ),
+            Released => ("App disconnected. Linux is still running.", &[("Receive Next App", Rearm)]),
         };
         self.label(body, &tr(hint), TextStyle::Body);
-        let buttons = choices
-            .iter()
-            .filter_map(|&(caption, decision)| {
-                row.viewer_request(decision)
-                    .map(|req| (caption, Action::Send(req)))
-            })
-            .collect();
+        let buttons = choices.iter().filter_map(|&(caption, decision)| {
+            row.viewer_request(decision).map(|req| (caption, Action::Send(req)))
+        }).collect();
         self.buttons(body, buttons, enabled);
+    }
+}
+
+#[cfg(feature = "desktop-seat-lab")]
+fn desktop_seat_rows(language: Language) -> [(&'static str, TextStyle); 2] {
+    let note = match language {
+        Language::SimplifiedChinese => "Plyra 开发者窗口说明：不检查或启动虚拟机。",
+        Language::TraditionalChinese => "Plyra 開發者視窗說明：不檢查或啟動虛擬機器。",
+        Language::Japanese => "Plyra 開発者ウインドウの説明のみ。仮想マシンの確認や起動は行いません。",
+        Language::Korean => "Plyra 개발자 창 안내입니다. 가상 머신을 확인하거나 시작하지 않습니다.",
+        Language::German => "Plyra-Entwicklerfenster: nur Anleitung, keine VM-Prüfung und kein Start.",
+        Language::French => "Guide de la fenêtre de développement Plyra. Aucune vérification ni aucun démarrage de VM.",
+        Language::Spanish => "Guía de la ventana de desarrollo de Plyra. No comprueba ni inicia máquinas virtuales.",
+        Language::Portuguese => "Guia da janela de desenvolvimento do Plyra. Não verifica nem inicia máquinas virtuais.",
+        Language::Russian => "Справка об окне разработчика Plyra. Виртуальная машина не проверяется и не запускается.",
+        _ => "Plyra developer window guide only. No VM check or launch.",
+    };
+    // Separate wrapping labels: Mono permits character breaks on narrow panels.
+    [(note, TextStyle::Caption), ("cocoa-wayctl desktop-seat info", TextStyle::Mono)]
+}
+
+#[cfg(all(test, feature = "desktop-seat-lab"))]
+#[test]
+fn desktop_seat_narrow_rows() {
+    for language in Language::ALL {
+        let [(note, style), (command, code)] = desktop_seat_rows(language);
+        assert!(matches!((style, code), (TextStyle::Caption, TextStyle::Mono)));
+        assert_eq!(command, "cocoa-wayctl desktop-seat info");
+        assert!(!note.contains(command));
+        match language {
+            Language::SimplifiedChinese => assert!(note.contains("不检查或启动虚拟机")),
+            Language::TraditionalChinese => assert!(note.contains("不檢查或啟動虛擬機器")),
+            _ => assert!(note.contains("Plyra")),
+        }
     }
 }
 
@@ -388,21 +975,13 @@ fn catalog_status(catalog: &GuestCatalog) -> String {
 }
 
 fn show_guest_apps(source: (ProfileId, u64)) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
+    let Some(mtm) = MainThreadMarker::new() else { return };
     let view = machines::snapshot();
-    let Some(catalog @ GuestCatalog::Ready { names, .. }) = view.guest_catalog(source) else {
-        return;
-    };
+    let Some(catalog @ GuestCatalog::Ready { names, .. }) = view.guest_catalog(source)
+    else { return };
     let mut list = ScrollStack::new(6.0, mtm);
     unsafe {
-        list.scroll.setFrame(rect(
-            0.,
-            0.,
-            380.,
-            (names.len() as f64 * 26.).clamp(80., 280.),
-        ));
+        list.scroll.setFrame(rect(0., 0., 380., (names.len() as f64 * 26.).clamp(80., 280.)));
         list.body.setSpacing(7.0);
         for name in names {
             let label = list.label(name, TextStyle::Body, mtm);
@@ -420,25 +999,17 @@ fn show_guest_apps(source: (ProfileId, u64)) {
     }
 }
 
-fn actions(row: &Row, supported: bool, viewer: bool) -> Vec<(&'static str, Action)> {
+fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
     let entry = &row.entry;
     let name = &entry.spec.name;
     let mut items = Vec::new();
     if row.active() {
         if entry.spec.provider == Provider::MacOS && row.installer {
             if row.state == State::Installing {
-                items.push((
-                    "Cancel Installation",
-                    Action::Confirm(
-                        "Cancel macOS installation?",
-                        format!(
-                            "{name}\n{}",
-                            tr("An incomplete installation may need to be started again.")
-                        ),
-                        "Cancel Installation",
-                        row.command(Op::CancelInstall),
-                    ),
-                ));
+                items.push(("Cancel Installation", Action::Confirm(
+                    "Cancel macOS installation?",
+                    format!("{name}\n{}",tr("An incomplete installation may need to be started again.")),
+                    "Cancel Installation", row.command(Op::CancelInstall))));
             }
             if matches!(row.state, State::Installing | State::Starting) {
                 return items;
@@ -447,17 +1018,15 @@ fn actions(row: &Row, supported: bool, viewer: bool) -> Vec<(&'static str, Actio
         if matches!(row.state, State::Running | State::Paused) {
             if !entry.spec.provider.windows() {
                 items.push((
-                    if row.console {
-                        "Show Console"
-                    } else {
-                        "Open Console"
-                    },
+                    if row.console { "Show Console" } else { "Open Console" },
                     Action::Send(row.command(Op::Show)),
                 ));
             }
             if row.state == State::Running {
                 items.push(("Pause", Action::Send(row.command(Op::Pause))));
-                items.push(("Shut Down", Action::Send(row.command(Op::Shutdown))));
+                if !row.shutdown_requested {
+                    items.push(("Shut Down", Action::Send(row.command(Op::Shutdown))));
+                }
             } else {
                 items.push(("Resume", Action::Send(row.command(Op::Resume))));
             }
@@ -476,45 +1045,33 @@ fn actions(row: &Row, supported: bool, viewer: bool) -> Vec<(&'static str, Actio
     } else if !row.busy {
         if row.allocated.is_none() {
             items.push(("Locate...", Action::Locate(entry.clone())));
-        } else if supported {
-            items.push((
-                "Start",
-                Action::Send(Request::Start(entry.clone(), Boot::Disk)),
-            ));
+        } else if view.supports(entry) {
+            items.push(("Start", Action::Send(Request::Start(entry.clone(), Boot::Disk))));
+            if view.limits.as_ref().is_some_and(|caps| caps.data_iso) && entry.spec.provider != Provider::MacOS {
+                items.push(("Start + Data ISO…", Action::DataIso(entry.clone())));
+            }
+            if entry.spec.provider == Provider::WindowsHvf && entry.spec.arch == "arm64" {
+                items.push(("Start + Diagnostics", Action::Send(Request::Start(entry.clone(), Boot::WindowsDiagnostics))));
+            }
             if entry.spec.provider == Provider::Linux {
-                items.push((
-                    "Start + Guest Tools",
-                    Action::Send(Request::Start(entry.clone(), Boot::GuestTools)),
-                ));
-                if viewer && entry.spec.arch == "arm64" {
-                    items.push((
-                        "Start + App Windows",
-                        Action::Send(Request::Start(entry.clone(), Boot::Viewer)),
-                    ));
+                items.push(("Start + Guest Tools", Action::Send(Request::Start(entry.clone(), Boot::GuestTools))));
+                if view.viewer_available() && entry.spec.arch == "arm64" {
+                    items.push(("Start + App Windows", Action::Send(Request::Start(entry.clone(), Boot::Viewer))));
                 }
             }
             if row.can_install && entry.spec.provider == Provider::MacOS {
-                items.push((
-                    "Reinstall macOS...",
-                    Action::Confirm(
-                        "Install macOS from the restore image?",
-                        format!(
-                            "{name}\n{}",
-                            tr("This may erase the virtual disk. Back up the guest first.")
-                        ),
-                        "Install macOS",
-                        Request::Start(entry.clone(), Boot::Installer),
-                    ),
-                ));
+                items.push(("Reinstall macOS...", Action::Confirm(
+                    "Install macOS from the restore image?",
+                    format!("{name}\n{}",tr("This may erase the virtual disk. Back up the guest first.")),
+                    "Install macOS", Request::Start(entry.clone(), Boot::Installer))));
             } else if row.can_install {
                 items.push((
-                    if entry.spec.provider.windows() {
-                        "Boot installer"
-                    } else {
-                        "Boot from ISO"
-                    },
+                    if entry.spec.provider.windows() { "Boot installer" } else { "Boot from ISO" },
                     Action::Send(Request::Start(entry.clone(), Boot::Installer)),
                 ));
+            }
+            if view.installer_once_available(row) {
+                items.push(("Boot from Another Installer…", Action::InstallerOnce(entry.clone())));
             }
         }
         items.push((
@@ -552,6 +1109,510 @@ fn send(req: Request) {
     }
 }
 
+fn app_text(en: &'static str, zh: &'static str) -> &'static str {
+    if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
+}
+
+const HEAVEN_TITLE: &str = "Heaven 4.0 · WoW64 · DX11";
+
+fn heaven_limits() -> &'static str {
+    app_text(
+        "Experimental WoW64 · DX11. Original Windows Heaven 4.0 only. Temporary offline Linux VM; changes are discarded on exit.",
+        "实验性 WoW64 · DX11，仅限 Windows 原版 Heaven 4.0。在临时离线 Linux 虚拟机中运行，退出不保存。",
+    )
+}
+
+fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
+    if arch != "arm64" {
+        return app_text(
+            "Windows app library · Requires ARM64 Cocoa-Way on an Apple silicon Mac.",
+            "Windows 应用运行库 · 需要在搭载 Apple 芯片的 Mac 上使用 ARM64 版 Cocoa-Way。",
+        );
+    }
+    if view.working {
+        return app_text("Windows app library · Checking…", "Windows 应用运行库 · 正在检查…");
+    }
+    if !view.can_change_app_library() {
+        return app_text(
+            "Windows app library · Wait for the current session to finish before switching.",
+            "Windows 应用运行库 · 当前会话结束后可更换。",
+        );
+    }
+    let detected = view.heaven.is_some() || view.local_apps.iter().any(Option::is_some);
+    match (view.app_library_selected, detected) {
+        (false, false) => app_text(
+            "Windows apps · No matching default runtime. Choose the offline Proton library on its original external APFS drive.",
+            "Windows 应用 · 默认位置未找到匹配的运行包。请选择原外置 APFS 盘上的离线 Proton 运行库。",
+        ),
+        (true, false) => app_text(
+            "Windows apps · Selected library offline or incompatible. Reconnect the original drive and reload, or choose another library.",
+            "Windows 应用 · 已选运行库离线或不匹配。请接回原盘并重载，或选择其他运行库。",
+        ),
+        (false, true) => app_text(
+            "Windows apps · Matching runtime found in the default library.",
+            "Windows 应用 · 默认运行库中已检测到匹配的运行包。",
+        ),
+        (true, true) => app_text(
+            "Windows apps · Matching runtime found on the selected external drive. Keep it connected.",
+            "Windows 应用 · 已在所选外置盘上检测到匹配的运行包。请保持连接。",
+        ),
+    }
+}
+
+fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => app_text(
+            "Library or required files not found. Reconnect the drive and check the folder.",
+            "找不到运行库或所需文件。请接回外置盘并检查所选目录。",
+        ),
+        ErrorKind::InvalidInput | ErrorKind::InvalidData => app_text(
+            "Invalid library. Choose the complete folder for this version on the original external APFS drive.",
+            "运行库无效。请选择原外置 APFS 盘上与此版本匹配的完整目录。",
+        ),
+        ErrorKind::WouldBlock => app_text(
+            "The library is busy. Try again after the session ends.",
+            "运行库正被使用。请在会话结束后重试。",
+        ),
+        _ => app_text(
+            "Could not change the library. Check the drive, folder and permissions.",
+            "未能更改运行库，请检查磁盘、目录和访问权限。",
+        ),
+    }
+}
+
+fn app_requirements() -> &'static str {
+    app_text(
+        "Choose a Windows x64 .exe. You can add data files, subfolders and arguments before running.",
+        "选择一个 Windows x64 .exe。运行前可按需添加数据文件、子目录和参数。",
+    )
+}
+
+fn app_limits() -> &'static str {
+    app_text(
+        "Offline Proton on Linux, not Windows. Changes are discarded on exit. Preview is silent. Long sessions add audio output and an optional gamepad.",
+        "通过离线 Linux 虚拟机中的 Proton 运行，非原生 Windows，退出不保存。短预览静音，长会话可播放声音并可选接入手柄。",
+    )
+}
+
+fn app_mode_name(continuous: bool) -> &'static str {
+    if continuous {
+        app_text("Long session", "长会话")
+    } else {
+        app_text("Preview (up to 78 s)", "短预览（最长约 78 秒）")
+    }
+}
+
+fn app_mode_options(modes: machines::LocalModes) -> Option<&'static str> {
+    match (modes.preview, modes.session) {
+        (true, true) => Some(app_text(
+            "Preview (up to 78 s) or long session",
+            "短预览（最长约 78 秒）或长会话",
+        )),
+        (true, false) => Some(app_mode_name(false)),
+        (false, true) => Some(app_mode_name(true)),
+        (false, false) => None,
+    }
+}
+
+fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
+    if crate::i18n::current_language() == Language::SimplifiedChinese {
+        match error {
+            machines::LOCAL_APP_SELECTION => return "请选择本地 x64 .exe 和普通数据文件。不能使用链接，选择后请勿更改文件。".into(),
+            machines::LOCAL_APP_DATA => return "请选择 .exe 所在目录内的数据文件或非空子目录，最多 2,047 个不同文件。名称仅限 ASCII，不能包含链接、程序或替换用运行库。".into(),
+            machines::LOCAL_APP_SIZE => return "应用和所选文件合计不能超过 512 MiB。".into(),
+            machines::LOCAL_APP_ARGS => return "参数最多 64 行，仅限可打印的 ASCII 字符，不留空行。每行最多 512 个字符，含分隔符总计不超过 8192。".into(),
+            machines::LOCAL_APP_UNAVAILABLE => return "所选 DirectX 运行环境已不可用，请刷新虚拟机页面。".into(),
+            machines::LOCAL_APP_START => return "无法启动应用。请检查 x64 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库，总计不超过 512 MiB）。".into(),
+            machines::LOCAL_APP_FAILED => return "应用已结束，未能验证运行结果。".into(),
+            machines::LOCAL_APP_STOP_FAILED => return "无法请求停止。请重试或关闭应用窗口。".into(),
+            machines::HEAVEN_SELECTION => return "请选择本机 Windows 原版 Heaven 4.0 安装目录（含 bin 和 data），不支持链接，选择后请勿改动。".into(),
+            machines::HEAVEN_START => return "无法启动 Heaven 4.0。请检查原版安装目录和对应的 WoW64 运行包。".into(),
+            _ => {}
+        }
+    }
+    tr(error)
+}
+
+#[derive(Default)]
+struct AppDataPick {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<AppDataPick, &'static str> {
+    let root = app.exe().parent().and_then(Path::to_str).ok_or(machines::LOCAL_APP_SELECTION)?;
+    let notice = app_text(
+        "Choose data beside the EXE. Subfolders include all visible files. Select SDL2.dll (2.32.10) or SDL3.dll (3.4.22) separately beside the EXE if needed. Official x64 builds only. Max 2,047 files, 512 MiB total.",
+        "选择 EXE 目录内的数据，子目录会包含各层可见文件。如需 SDL，请单独选择与 EXE 同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。限 2,047 个文件，含应用共 512 MiB。",
+    );
+    unsafe {
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(true);
+        panel.setCanCreateDirectories(false);
+        panel.setAllowsMultipleSelection(true);
+        panel.setResolvesAliases(false);
+        let _: () = msg_send![&*panel, setCanDownloadUbiquitousContents: false];
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(root), true);
+        let _: () = msg_send![&*panel, setDirectoryURL: &*url];
+        let _: () = msg_send![&*panel, setMessage: &*NSString::from_str(notice)];
+        let _: () = msg_send![&*panel, setPrompt: &*NSString::from_str(app_text("Add", "添加"))];
+        if panel.runModal() != NSModalResponseOK {
+            return Ok(AppDataPick::default());
+        }
+        let urls: Retained<NSArray<NSURL>> = msg_send_id![&*panel, URLs];
+        let count: usize = msg_send![&*urls, count];
+        if count > machines::LOCAL_APP_MAX_DATA.saturating_sub(app.assets().len()) {
+            return Err(machines::LOCAL_APP_DATA);
+        }
+        let mut pick = AppDataPick::default();
+        for i in 0..count {
+            let url: Retained<NSURL> = msg_send_id![&*urls, objectAtIndex: i];
+            if !url.isFileURL() {
+                return Err(machines::LOCAL_APP_DATA);
+            }
+            let path = PathBuf::from(url.path().ok_or(machines::LOCAL_APP_DATA)?.to_string());
+            // Only an explicitly selected directory URL may trigger enumeration.
+            let directory: bool = msg_send![&*url, hasDirectoryPath];
+            if directory { pick.folders.push(path); } else { pick.files.push(path); }
+        }
+        Ok(pick)
+    }
+}
+
+fn check_app_data(
+    app: &mut machines::SelectedApp,
+    pick: AppDataPick,
+    mtm: MainThreadMarker,
+) -> Result<(), &'static str> {
+    use crate::lifecycle_producers::GLOBAL;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSTimer;
+
+    // NSRunLoop bindings are feature-disabled. Use AppKit's actual modal mode.
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSModalPanelRunLoopMode: &'static NSString;
+    }
+    let run_loop = AnyClass::get("NSRunLoop").ok_or(machines::LOCAL_APP_DATA)?;
+    let Some(producer) = GLOBAL.begin() else {
+        return Ok(());
+    };
+    let mut candidate = app.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("cw-app-data".into())
+        .spawn(move || {
+            let _producer = producer;
+            let checked = candidate.add_assets_while(pick.files, pick.folders, || {
+                !stop.load(Ordering::Acquire) && !GLOBAL.closing()
+            });
+            let _ = send.send(checked.map(|()| candidate));
+        })
+        .map_err(|_| machines::LOCAL_APP_DATA)?;
+
+    // Keep AppKit processing events. Never wait on the worker or close a nested
+    // modal (e.g. a quit confirmation). Only this dialog can take its result.
+    let reply = unsafe {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(app_text(
+            "Checking data files…",
+            "正在检查数据文件…",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        let window: *mut AnyObject = msg_send![&*alert, window];
+        let application = NSApplication::sharedApplication(mtm);
+        let tick = block2::RcBlock::new(move |_: *mut AnyObject| {
+            if worker.is_finished() || GLOBAL.closing() {
+                let modal: *mut AnyObject = msg_send![&*application, modalWindow];
+                if !modal.is_null() && modal == window {
+                    let _: () = msg_send![&*application, stopModalWithCode: NSModalResponseOK];
+                }
+            }
+        });
+        let timer: Retained<NSTimer> = msg_send_id![NSTimer::class(),
+            timerWithTimeInterval: 0.05_f64 repeats: true block: &*tick];
+        let current: Retained<AnyObject> = msg_send_id![run_loop, currentRunLoop];
+        let _: () = msg_send![&*current, addTimer: &*timer forMode: NSModalPanelRunLoopMode];
+        let reply = alert.runModal();
+        timer.invalidate();
+        reply
+    };
+    cancel.store(true, Ordering::Release);
+    if reply == NSModalResponseOK && !GLOBAL.closing() {
+        *app = receive.try_recv().map_err(|_| machines::LOCAL_APP_DATA)??;
+    }
+    Ok(())
+}
+
+fn app_text_box(parent: &NSView, frame: NSRect, value: &str, editable: bool, mtm: MainThreadMarker) -> Retained<NSTextView> {
+    unsafe {
+        let scroll = NSScrollView::initWithFrame(mtm.alloc::<NSScrollView>(), frame);
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(false);
+        scroll.setAutohidesScrollers(true);
+        let size = scroll.contentSize();
+        let text: Retained<NSTextView> = msg_send_id![mtm.alloc::<NSTextView>(),
+            initWithFrame: rect(0., 0., size.width, size.height)];
+        text.setRichText(false);
+        text.setEditable(editable);
+        text.setSelectable(true);
+        text.setFont(Some(&label_font(TextStyle::Mono)));
+        text.setHorizontallyResizable(false);
+        text.setVerticallyResizable(true);
+        text.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+        text.setMaxSize(NSSize { width: f64::MAX, height: f64::MAX });
+        if !editable {
+            // Lay out the visible part of the frozen list, not a view per file.
+            let layout: *mut AnyObject = msg_send![&*text, layoutManager];
+            if !layout.is_null() {
+                let _: () = msg_send![layout, setAllowsNonContiguousLayout: true];
+            }
+            let container: *mut AnyObject = msg_send![&*text, textContainer];
+            if !container.is_null() {
+                let _: () = msg_send![container, setWidthTracksTextView: true];
+                let _: () = msg_send![container, setContainerSize: NSSize {
+                    width: size.width, height: f64::MAX
+                }];
+            }
+        }
+        // Preserve pasted quotes, dashes and whitespace as argument bytes.
+        let _: () = msg_send![&*text, setAutomaticQuoteSubstitutionEnabled: false];
+        let _: () = msg_send![&*text, setAutomaticDashSubstitutionEnabled: false];
+        let _: () = msg_send![&*text, setAutomaticTextReplacementEnabled: false];
+        let _: () = msg_send![&*text, setAutomaticSpellingCorrectionEnabled: false];
+        let _: () = msg_send![&*text, setSmartInsertDeleteEnabled: false];
+        text.setString(&NSString::from_str(value));
+        scroll.setDocumentView(Some(&text));
+        parent.addSubview(&scroll);
+        text
+    }
+}
+
+fn confirm_local_app(
+    dx12: bool,
+    modes: machines::LocalModes,
+    app: &mut machines::SelectedApp,
+    available: impl Fn() -> bool,
+    mtm: MainThreadMarker,
+) -> Option<bool> {
+    let question = if dx12 {
+        app_text("Trust this selection and run once with DX12?", "信任所选内容并使用 DX12 运行一次？")
+    } else {
+        app_text("Trust this selection and run once with DX11?", "信任所选内容并使用 DX11 运行一次？")
+    };
+    let name = app.exe().file_name()?;
+    let selectable = modes.preview && modes.session;
+    let mut continuous = !modes.preview;
+    let mut details = format!("{name:?}\n\n{}", app_limits());
+    if !selectable {
+        details.push('\n');
+        details.push_str(app_mode_name(continuous));
+    }
+    let mut args = String::new();
+    while available() {
+        let count = app.assets().len();
+        let list_height = if count > 4 { 136. } else { 62. };
+        let fields = if count == 0 { 86. } else { 118. + list_height };
+        let height = fields + if selectable { 38. } else { 0. };
+        let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., height)) };
+        // Keep the selected mode across Add Files, Clear List and validation retries.
+        let picker = selectable.then(|| {
+            add_popup(
+                &view,
+                rect(0., fields + 6., 440., 30.),
+                &[app_mode_name(false), app_mode_name(true)],
+                usize::from(continuous),
+                mtm,
+            )
+        });
+        if count != 0 {
+            let label = app_text("Data files", "数据文件");
+            let total = app_text("total", "合计");
+            let mib = app.total_bytes() as f64 / 1048576.;
+            let heading = format!(
+                "{label} ({count}/{})  ·  {total} {mib:.1} MiB",
+                machines::LOCAL_APP_MAX_DATA
+            );
+            add_label(
+                &view,
+                &heading,
+                rect(0., fields - 20., 440., 20.),
+                mtm,
+                TextStyle::Caption,
+            );
+            let files = app
+                .assets()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n");
+            app_text_box(&view, rect(0., 94., 440., list_height), &files, false, mtm);
+        }
+        let label = app_text("Optional arguments · one ASCII value per line, no shell", "可选参数 · 每行一个 ASCII 参数，原样传入，不经 shell 解析");
+        add_label(&view, label, rect(0., 66., 440., 20.), mtm, TextStyle::Caption);
+        let editor = app_text_box(&view, rect(0., 0., 440., 62.), &args, true, mtm);
+        let reply = unsafe {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(question));
+            alert.setInformativeText(&NSString::from_str(&details));
+            alert.setAccessoryView(Some(&view));
+            alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+            alert.addButtonWithTitle(&NSString::from_str(app_text("Trust and Run Once", "信任并运行一次")));
+            let add = alert.addButtonWithTitle(&NSString::from_str(app_text("Add Data…", "添加数据…")));
+            add.setEnabled(count < machines::LOCAL_APP_MAX_DATA);
+            if count != 0 {
+                alert.addButtonWithTitle(&NSString::from_str(app_text("Clear List", "清空列表")));
+            }
+            alert.runModal()
+        };
+        if !available() || !matches!(reply, 1001..=1003) {
+            return None;
+        }
+        if let Some(picker) = picker {
+            continuous = match popup_index(&picker) {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+        }
+        let input = unsafe { editor.string() };
+        let length: usize = unsafe { msg_send![&*input, length] };
+        if length > 8192 + 64 {
+            show_error_alert(&machine_error(machines::LOCAL_APP_ARGS));
+            return None;
+        }
+        args = input.to_string();
+        let result = match reply {
+            1001 => match app.set_arguments(&args) {
+                Ok(()) => return (available() && modes.supports(continuous)).then_some(continuous),
+                Err(error) => Err(error),
+            },
+            1002 => match pick_app_data(app, mtm) {
+                Ok(pick) if !available() || (pick.files.is_empty() && pick.folders.is_empty()) => continue,
+                Ok(pick) => check_app_data(app, pick, mtm),
+                Err(error) => Err(error),
+            },
+            1003 => { app.clear_assets(); continue; }
+            _ => return None,
+        };
+        if let Err(error) = result && available() {
+            show_error_alert(&machine_error(error));
+        }
+    }
+    None
+}
+
+fn change_app_library(action: Action) {
+    let available = || {
+        !crate::lifecycle_producers::GLOBAL.closing()
+            && panel_is_visible()
+            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && machines::snapshot().can_change_app_library()
+    };
+    if !available() {
+        return;
+    }
+    let command = match action {
+        Action::ChooseAppLibrary => {
+            let title = app_text("Choose Windows App Library", "选择 Windows 应用运行库");
+            let note = app_text(
+                "Choose the complete folder on the original external APFS drive containing FTEPayload3 and the matching LocalSession-*, LocalProton-* or LocalWow64-* folders. Used in place. Nothing is copied, installed or launched.",
+                "请选择原外置 APFS 盘上的完整运行库目录，内含 FTEPayload3 及匹配的 LocalSession-*、LocalProton-* 或 LocalWow64-* 子目录。直接使用原盘，不复制、不安装、不启动。",
+            );
+            let prompt = app_text("Use Library", "使用运行库");
+            let Some(path) = choose_panel(title, None, None, Some((note, prompt))) else { return };
+            if !available() {
+                return;
+            }
+            machines::AppLibrary::Choose(path)
+        }
+        Action::RestoreAppLibrary => machines::AppLibrary::RestoreDefault,
+        Action::ReloadAppLibrary => machines::AppLibrary::Reload,
+        _ => return,
+    };
+    if let Err(error) = machines::app_library(command) {
+        show_error_alert(&machine_error(&error));
+    }
+}
+
+fn choose_heaven() {
+    let available = || {
+        !crate::lifecycle_producers::GLOBAL.closing()
+            && panel_is_visible()
+            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && machines::snapshot().can_pick_heaven()
+    };
+    if !available() {
+        return;
+    }
+    let title = app_text("Choose the Heaven 4.0 installation", "选择 Heaven 4.0 安装目录");
+    let note = app_text(
+        "Select the original Windows folder containing bin and data. Only files from the built-in list are accepted.",
+        "请选择包含 bin 和 data 的 Windows 原版安装目录。仅接收内置清单指定的文件。",
+    );
+    let Some(path) = choose_panel(title, None, None, Some((note, "Continue"))) else { return };
+    if !available() {
+        return;
+    }
+    let result = machines::choose_heaven(path, |root| {
+        let Some(name) = root.file_name() else { return false };
+        available() && confirm(
+            app_text("Trust this installation and run Heaven 4.0 once?", "信任此安装目录并运行一次 Heaven 4.0？"),
+            &format!("{name:?}\n\n{}", heaven_limits()),
+            app_text("Trust and Run Once", "信任并运行一次"),
+        ) && available()
+    });
+    if let Err(error) = result && !crate::lifecycle_producers::GLOBAL.closing() {
+        show_error_alert(&machine_error(&error));
+    }
+}
+
+fn choose_local_app(dx12: bool) {
+    // Every modal loop can deliver shutdown, navigation and worker events.
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let modes = machines::snapshot().local_modes[usize::from(dx12)];
+    let available = || {
+        let current = machines::snapshot();
+        !crate::lifecycle_producers::GLOBAL.closing()
+            && panel_is_visible()
+            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && current.local_modes[usize::from(dx12)] == modes
+            && current.can_pick_app(machines::LocalMode {
+                dx12,
+                continuous: !modes.preview,
+            })
+    };
+    if !available() {
+        return;
+    }
+    let title = if dx12 {
+        app_text("Choose a DX12 application", "选择 DX12 应用")
+    } else {
+        app_text("Choose a DX11 application", "选择 DX11 应用")
+    };
+    let result = machines::choose_local_app(
+        dx12,
+        || {
+            let path = choose_panel(
+                title,
+                Some(&["exe"]),
+                None,
+                Some((app_requirements(), "Continue")),
+            )?;
+            available().then_some(path)
+        },
+        |app| confirm_local_app(dx12, modes, app, available, mtm),
+    );
+    if let Err(error) = result
+        && !crate::lifecycle_producers::GLOBAL.closing()
+    {
+        show_error_alert(&machine_error(&error));
+    }
+}
+
 pub(super) fn refresh() {
     send(Request::Refresh);
 }
@@ -566,6 +1627,58 @@ pub(super) fn dispatch(tag: usize) {
     // Never hold a page borrow across a modal AppKit event loop.
     match action {
         Action::Create => create(),
+        Action::ChooseAppLibrary | Action::RestoreAppLibrary | Action::ReloadAppLibrary => {
+            change_app_library(action)
+        }
+        Action::ChooseLocalApp(dx12) => choose_local_app(dx12),
+        Action::ChooseHeaven => choose_heaven(),
+        Action::StopLocal(token) => {
+            if confirm(
+                app_text("Stop this app?", "停止此应用？"),
+                app_text(
+                    "All changes in this session will be discarded.",
+                    "本次会话中的所有更改都将丢弃。",
+                ),
+                app_text("Stop app", "停止应用"),
+            ) && !crate::lifecycle_producers::GLOBAL.closing()
+            {
+                match machines::stop_local(token.clone()) {
+                    Err(error) => show_error_alert(&machine_error(&error)),
+                    Ok(()) if token.cancelled() => super::machines_changed(),
+                    Ok(()) => {}
+                }
+            }
+        }
+        Action::DataIso(entry) => {
+            let title = tr_format("Start {name} with a data ISO", &[("name", &entry.spec.name)]);
+            let notice = tr("Choose a local, non-bootable ISO 9660 image (up to 8 GiB). The guest can read all its files for this session only.");
+            if let Some(path) = choose_panel(&title, Some(&["iso"]), None, Some((&notice, "Start")))
+                && let Err(err) = machines::start_with_data_iso(entry, &path)
+            {
+                show_error_alert(&tr(&err));
+            }
+        }
+        Action::InstallerOnce(entry) => {
+            let notice = tr("Choose a matching bootable installer for this session only. The saved installer will not change.");
+            let Some(path) = choose_panel(
+                &installer_title(entry.spec.provider, &entry.spec.arch),
+                Some(entry.spec.provider.media()), None, Some((&notice, "Continue")),
+            ) else { return };
+            let warning = format!("{}\n\n{}\n{}\n\n{}\n{}",
+                tr("Installation can erase this virtual disk and all guest data. Back up the guest before proceeding. The next normal start uses the disk only."),
+                entry.spec.name, entry.bundle.join("Disk.raw").display(),
+                tr("One-time installer:"), path.display());
+            if let Err(err) = machines::start_with_installer_once(entry, &path, || {
+                confirm("Boot once from this installer?", &warning, "Boot Installer Once")
+            }) {
+                show_error_alert(&tr(&err));
+            }
+        }
+        Action::EditSetup => {
+            if let Some(draft) = recoverable_setup(&machines::snapshot()) {
+                edit_setup(draft);
+            }
+        }
         Action::GuestApps(source) => show_guest_apps(source),
         Action::Send(request) => send(request),
         Action::Confirm(title, text, button, request) => {
@@ -601,6 +1714,10 @@ pub(super) fn confirm(title: &str, text: &str, button: &str) -> bool {
 }
 
 fn choose(title: &str, media: Option<&[&str]>, initial: Option<&Path>) -> Option<PathBuf> {
+    choose_panel(title, media, initial, None)
+}
+
+fn choose_panel(title: &str, media: Option<&[&str]>, initial: Option<&Path>, notice: Option<(&str, &str)>) -> Option<PathBuf> {
     let mtm = MainThreadMarker::new()?;
     let directory = media.is_none();
     unsafe {
@@ -608,26 +1725,40 @@ fn choose(title: &str, media: Option<&[&str]>, initial: Option<&Path>) -> Option
         panel.setCanChooseFiles(!directory);
         panel.setCanChooseDirectories(directory);
         panel.setAllowsMultipleSelection(false);
-        panel.setCanCreateDirectories(directory);
+        panel.setCanCreateDirectories(directory && notice.is_none());
         let _: () = msg_send![&*panel,setTitle:&*NSString::from_str(&tr(title))];
+        if let Some((notice, prompt)) = notice {
+            panel.setResolvesAliases(false);
+            if directory {
+                let _: () = msg_send![&*panel, setCanDownloadUbiquitousContents: false];
+            }
+            let _: () = msg_send![&*panel, setMessage:&*NSString::from_str(notice)];
+            let _: () = msg_send![&*panel, setPrompt:&*NSString::from_str(&tr(prompt))];
+        }
         if let Some(path) = initial.and_then(Path::to_str) {
             let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
             let _: () = msg_send![&*panel,setDirectoryURL:&*url];
         }
         if let Some(media) = media {
+            if media == ["exe"] {
+                let _: () = msg_send![&*panel, setCanDownloadUbiquitousContents: false];
+            }
             let list = NSArray::from_vec(media.iter().map(|ext| NSString::from_str(ext)).collect());
             let _: () = msg_send![&*panel,setAllowedFileTypes:&*list];
         }
         if panel.runModal() != NSModalResponseOK {
             return None;
         }
-        Some(PathBuf::from(panel.URL()?.path()?.to_string()))
+        let url = panel.URL()?;
+        if !url.isFileURL() {
+            return None;
+        }
+        Some(PathBuf::from(url.path()?.to_string()))
     }
 }
 
 fn unavailable(host: &machines::Limits, provider: Provider, translation: Translation) -> String {
-    let reason = host
-        .availability(provider, translation)
+    let reason = host.availability(provider, translation)
         .filter(|c| !c.available)
         .and_then(|c| c.reason.as_deref())
         .unwrap_or("The guest architecture does not match this Mac.");
@@ -635,37 +1766,34 @@ fn unavailable(host: &machines::Limits, provider: Provider, translation: Transla
 }
 
 fn select_guest(host: &machines::Limits, mtm: MainThreadMarker) -> Option<(Provider, Translation)> {
-    use Provider::*;
-    use Translation::*;
-    let options = [
-        (Linux, Native),
-        (Linux, Rosetta),
-        (MacOS, Native),
-        (WindowsHvf, Native),
-        (WindowsTcg, Native),
-    ];
-    let names = options.map(|(p, t)| {
-        let suffix = if !host.supports(p, t) {
-            format!("  ·  {}", tr("Unavailable"))
-        } else if p.windows() {
-            format!("  ·  {}", tr("Experimental"))
-        } else {
-            String::new()
-        };
-        format!("{}  ({}){suffix}", p.label(t), p.guest_arch(&host.arch))
+    let options = machines::Limits::GUESTS;
+    let selected = host.first_supported()?;
+    let names = options.map(|(p,t)| {
+        let suffix = if !host.supports(p,t) { format!("  ·  {}",tr("Unavailable")) }
+                     else if p.windows() { format!("  ·  {}",tr("Experimental")) }
+                     else { String::new() };
+        format!("{}  ({}){suffix}",p.label(t),p.guest_arch(&host.arch))
     });
     let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 420., 42.)) };
-    let popup = add_popup(
-        &view,
-        rect(0., 6., 420., 30.),
-        &names.each_ref().map(String::as_str),
-        0,
-        mtm,
-    );
+    let popup = add_popup(&view, rect(0., 6., 420., 30.), &names.each_ref().map(String::as_str), selected, mtm);
+    let mut notice = tr("Linux: ISO. Windows: ISO or a bootable FAT32 setup disk (.raw). macOS: IPSW. No automatic downloads.").into_owned();
+    if host.vz.as_ref().is_some_and(|vz| !vz.available) {
+        notice.push_str("\n\n");
+        notice.push_str(&unavailable(host, Provider::Linux, Translation::Native));
+        unsafe {
+            let _: () = msg_send![&*popup, setAutoenablesItems: false];
+            for (index, (provider, _)) in options.iter().enumerate() {
+                if !provider.windows() {
+                    let item: *mut AnyObject = msg_send![&*popup, itemAtIndex: index as isize];
+                    let _: () = msg_send![item, setEnabled: false];
+                }
+            }
+        }
+    }
     let alert = unsafe { NSAlert::new(mtm) };
     unsafe {
         alert.setMessageText(&NSString::from_str(&tr("Choose a guest system")));
-        alert.setInformativeText(&NSString::from_str(&tr("Linux: ISO. Windows: ISO or a bootable FAT32 setup disk (.raw). macOS: IPSW. No automatic downloads.")));
+        alert.setInformativeText(&NSString::from_str(&notice));
         alert.setAccessoryView(Some(&view));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Continue")));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
@@ -680,11 +1808,62 @@ fn select_guest(host: &machines::Limits, mtm: MainThreadMarker) -> Option<(Provi
     None
 }
 
+fn registered_names(view: &machines::View) -> impl Iterator<Item = &str> {
+    view.rows.iter().map(|row| row.entry.spec.name.as_str())
+}
+
+fn check_name<'a>(name: &str, mut names: impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return Err("Choose a name with 1 to 60 characters.");
+    }
+    // Library::insert compares Unicode lowercase, not just ASCII.
+    let key = name.to_lowercase();
+    if names.any(|other| other.to_lowercase() == key) {
+        return Err("A machine with this name is already registered.");
+    }
+    Ok(())
+}
+
+fn recoverable_setup(view: &machines::View) -> Option<Draft> {
+    LAST_SETUP.with_borrow_mut(|last| {
+        let draft = last.as_ref()?;
+        // Create registers the bundle before boot. A boot error must not
+        // suggest creating another machine in place of the registered one.
+        if check_name(&draft.name, registered_names(view)).is_err() {
+            *last = None;
+            return None;
+        }
+        let host = view.limits.as_ref()?;
+        (!view.working && view.error.is_some() && host.supports(draft.provider, draft.translation))
+            .then(|| draft.clone())
+    })
+}
+
+fn installer_title(provider: Provider, arch: &str) -> String {
+    match provider {
+        Provider::MacOS => tr("Choose a macOS restore image (.ipsw)").into_owned(),
+        Provider::Linux => tr_format("Choose a Linux installer ISO for {arch}", &[("arch", arch)]),
+        _ => tr_format("Choose a Windows installer for {arch} (.iso or .raw)", &[("arch", arch)]),
+    }
+}
+
+fn choose_installer(provider: Provider, arch: &str, initial: Option<&Path>) -> Option<PathBuf> {
+    choose(&installer_title(provider, arch), Some(provider.media()), initial)
+}
+
+fn choose_library(initial: Option<&Path>) -> Option<PathBuf> {
+    choose("Choose where to store the virtual machine", None, initial)
+}
+
 pub(super) fn create() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let view = machines::snapshot();
+    if view.working {
+        show_error_alert(&tr("Checking virtual machines..."));
+        return;
+    }
     let Some(host) = view.limits else {
         show_error_alert(&tr(view
             .error
@@ -693,29 +1872,12 @@ pub(super) fn create() {
         refresh();
         return;
     };
-    if view.working {
-        return;
-    }
-    let Some((provider, translation)) = select_guest(&host, mtm) else {
-        return;
-    };
+    let Some((provider, translation)) = select_guest(&host, mtm) else { return };
     let arch = provider.guest_arch(&host.arch);
-    let prompt = match provider {
-        Provider::MacOS => tr("Choose a macOS restore image (.ipsw)").into_owned(),
-        Provider::Linux => tr_format("Choose a Linux installer ISO for {arch}", &[("arch", arch)]),
-        _ => tr_format(
-            "Choose a Windows installer for {arch} (.iso or .raw)",
-            &[("arch", arch)],
-        ),
-    };
-    let Some(installer) = choose(&prompt, Some(provider.media()), None) else {
+    let Some(installer) = choose_installer(provider, arch, None) else {
         return;
     };
-    let Some(library) = choose(
-        "Choose where to store the virtual machine",
-        None,
-        view.folder.as_deref(),
-    ) else {
+    let Some(library) = choose_library(view.folder.as_deref()) else {
         return;
     };
     let label = provider.label(translation);
@@ -726,7 +1888,27 @@ pub(super) fn create() {
         .chars()
         .take(60)
         .collect::<String>();
-    let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 448., 132.)) };
+    edit_setup(Draft {
+        provider,
+        translation,
+        name: default_name,
+        cpus: 2u32.clamp(host.min_cpus, host.max_cpus),
+        memory_mib: 4096u64.clamp(host.min_memory_mib, host.max_memory_mib),
+        disk_gib: if provider == Provider::Linux { 32 } else { 64 },
+        installer,
+        library,
+    });
+}
+
+fn edit_setup(mut draft: Draft) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let provider = draft.provider;
+    let translation = draft.translation;
+    let label = provider.label(translation);
+    let arch = provider.guest_arch(machines::architecture());
+    let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 448., 180.)) };
+    let image = add_label(&view, "", rect(0., 158., 448., 18.), mtm, TextStyle::Body);
+    let location = add_label(&view, "", rect(0., 136., 448., 18.), mtm, TextStyle::Body);
     add_label(
         &view,
         &tr("Name"),
@@ -734,7 +1916,7 @@ pub(super) fn create() {
         mtm,
         TextStyle::Caption,
     );
-    let name = add_text_field(&view, rect(0., 80., 448., 25.), label, &default_name, mtm);
+    let name = add_text_field(&view, rect(0., 80., 448., 25.), label, &draft.name, mtm);
     let field = |column: f64, caption: &str, value: &str| {
         let x = column * 154.;
         add_label(
@@ -746,37 +1928,13 @@ pub(super) fn create() {
         );
         add_text_field(&view, rect(x, 18., 140., 25.), "", value, mtm)
     };
-    let cpu = field(
-        0.,
-        "vCPU",
-        &2u32.clamp(host.min_cpus, host.max_cpus).to_string(),
-    );
-    let ram = field(
-        1.,
-        "RAM (MiB)",
-        &4096u64
-            .clamp(host.min_memory_mib, host.max_memory_mib)
-            .to_string(),
-    );
-    let disk = field(
-        2.,
-        &format!("{} (GiB)", tr("Disk")),
-        if provider == Provider::Linux {
-            "32"
-        } else {
-            "64"
-        },
-    );
+    let cpu = field(0., "vCPU", &draft.cpus.to_string());
+    let ram = field(1., "RAM (MiB)", &draft.memory_mib.to_string());
+    let disk = field(2., &format!("{} (GiB)", tr("Disk")), &draft.disk_gib.to_string());
     let alert = unsafe { NSAlert::new(mtm) };
     let mut info = format!(
-        "{label}   ·   {arch}   ·   {}\n{}\n{}\n{}",
-        if provider.windows() {
-            tr("Offline")
-        } else {
-            "NAT".into()
-        },
-        installer.file_name().unwrap_or_default().to_string_lossy(),
-        library.display(),
+        "{label}   ·   {arch}   ·   {}\n{}",
+        if provider.windows() { tr("Offline") } else { "NAT".into() },
         tr("The disk grows as needed. No host folders are shared.")
     );
     if provider.windows() {
@@ -790,35 +1948,95 @@ pub(super) fn create() {
         alert.setAccessoryView(Some(&view));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Create & Start")));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Change Installer...")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Change Location...")));
         let _: () = msg_send![&*alert, layout];
     }
-    while unsafe { alert.runModal() } == 1000 {
-        let name = field_string(&name);
-        if let (Ok(cpus), Ok(memory_mib), Ok(disk_gib)) = (
-            field_string(&cpu).parse::<u32>(),
-            field_string(&ram).parse::<u64>(),
-            field_string(&disk).parse::<u64>(),
-        ) {
-            if !name.is_empty()
-                && name.chars().count() <= 60
-                && (host.min_cpus..=host.max_cpus).contains(&cpus)
-                && (host.min_memory_mib.max(512)..=host.max_memory_mib).contains(&memory_mib)
-                && (1..=16_384).contains(&disk_gib)
-            {
-                send(Request::Create(Draft {
-                    provider,
-                    translation,
-                    name,
-                    cpus,
-                    memory_mib,
-                    disk_gib,
-                    installer,
-                    library,
-                }));
-                return;
+    loop {
+        for (field, caption, path) in [
+            (&image, "Image", &draft.installer),
+            (&location, "Storage", &draft.library),
+        ] {
+            let text = NSString::from_str(&format!("{}: {}", tr(caption), path.display()));
+            unsafe {
+                let _: () = msg_send![&**field, setStringValue: &*text];
+                let _: () = msg_send![&**field, setLineBreakMode: 5isize]; // Truncate the middle.
+                let _: () = msg_send![&**field, setToolTip: &*text];
             }
         }
-        show_error_alert(&format!(
+        match unsafe { alert.runModal() } {
+            1000 => {}
+            1002 => {
+                if let Some(path) = choose_installer(provider, arch, draft.installer.parent()) {
+                    draft.installer = path;
+                }
+                continue;
+            }
+            1003 => {
+                if let Some(path) = choose_library(Some(&draft.library)) {
+                    draft.library = path;
+                }
+                continue;
+            }
+            _ => return,
+        }
+        // A modal loop can outlive the page and the host capabilities it showed.
+        let result = checked_setup(
+            &machines::snapshot(),
+            &draft,
+            &field_string(&name),
+            [&field_string(&cpu), &field_string(&ram), &field_string(&disk)],
+        );
+        match result.and_then(|setup| {
+            machines::request(Request::Create(setup.clone()))?;
+            Ok(setup)
+        }) {
+            Ok(setup) => {
+                LAST_SETUP.set(Some(setup));
+                HAD_ERROR.set(false);
+                return;
+            }
+            Err(error) => unsafe {
+                let message = format!("{}\n\n{info}", tr(&error));
+                alert.setInformativeText(&NSString::from_str(&message));
+                let _: () = msg_send![&*alert, layout];
+            },
+        }
+    }
+}
+
+fn checked_setup(
+    view: &machines::View,
+    draft: &Draft,
+    name: &str,
+    [cpu, ram, disk]: [&str; 3],
+) -> Result<Draft, String> {
+    if view.working {
+        return Err("Virtual machine manager is busy. Try again.".into());
+    }
+    let host = view.limits.as_ref().ok_or_else(|| {
+        view.error.clone().unwrap_or_else(|| "Checking virtual machines...".into())
+    })?;
+    if !host.supports(draft.provider, draft.translation) {
+        return Err(unavailable(host, draft.provider, draft.translation));
+    }
+    let name = name.trim();
+    check_name(name, registered_names(view))?;
+    if let (Ok(cpus), Ok(memory_mib), Ok(disk_gib)) =
+        (cpu.parse::<u32>(), ram.parse::<u64>(), disk.parse::<u64>())
+        && (host.min_cpus..=host.max_cpus).contains(&cpus)
+        && (host.min_memory_mib.max(512)..=host.max_memory_mib).contains(&memory_mib)
+        && (1..=16_384).contains(&disk_gib)
+    {
+        Ok(Draft {
+            name: name.to_owned(),
+            cpus,
+            memory_mib,
+            disk_gib,
+            ..draft.clone()
+        })
+    } else {
+        Err(format!(
             "{}\nvCPU: {}–{}   RAM: {}–{} MiB   {}: 1–16384 GiB",
             tr("Check the name and resource limits."),
             host.min_cpus,
@@ -826,6 +2044,107 @@ pub(super) fn create() {
             host.min_memory_mib.max(512),
             host.max_memory_mib,
             tr("Disk")
-        ));
+        ))
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn app_library_distinguishes_default_missing_external_offline_and_matching() {
+        let mut view = machines::View::default();
+        let missing = app_library_notice(&view, "arm64");
+        assert!(missing.contains("APFS") && missing.contains("Proton"));
+        assert!(app_library_notice(&view, "x86_64").contains("ARM64"));
+        view.working = true;
+        assert_ne!(app_library_notice(&view, "arm64"), missing);
+        view.working = false;
+        view.app_library_selected = true;
+        let offline = app_library_notice(&view, "arm64");
+        assert_ne!(offline, missing);
+        view.heaven = Some(machines::Preview::Ready);
+        let external = app_library_notice(&view, "arm64");
+        assert_ne!(external, offline);
+        view.heaven = None;
+        view.local_apps[1] = Some(machines::Preview::Ready);
+        assert_eq!(app_library_notice(&view, "arm64"), external);
+        view.app_library_selected = false;
+        assert_ne!(app_library_notice(&view, "arm64"), external);
+        assert_ne!(app_library_error(std::io::ErrorKind::InvalidData),
+                   app_library_error(std::io::ErrorKind::NotFound));
+    }
+
+    fn linux_setup() -> (machines::View, Draft) {
+        let limits = machines::Limits {
+            arch: "arm64".into(),
+            min_cpus: 1,
+            max_cpus: 4,
+            min_memory_mib: 256,
+            max_memory_mib: 8192,
+            ..Default::default()
+        };
+        let draft = Draft {
+            provider: Provider::Linux,
+            translation: Translation::Native,
+            name: "Linux".into(),
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 32,
+            installer: "/media/linux.iso".into(),
+            library: "/machines".into(),
+        };
+        (machines::View { limits: Some(limits), ..Default::default() }, draft)
+    }
+
+    #[test]
+    fn setup_names_match_library_rules() {
+        assert_eq!(
+            check_name("开发É", ["other", "开发é"].into_iter()),
+            Err("A machine with this name is already registered.")
+        );
+        assert!(check_name("a\nb", std::iter::empty()).is_err());
+        assert!(check_name(&"机".repeat(60), std::iter::empty()).is_ok());
+        assert!(check_name(&"机".repeat(61), std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn edit_rechecks_current_limits_and_preserves_paths() {
+        let (mut view, draft) = linux_setup();
+        let fields = ["4", "512", "16384"];
+        let edited = checked_setup(&view, &draft, "  Linux 2  ", fields).unwrap();
+        assert_eq!(edited.name, "Linux 2");
+        assert_eq!((edited.cpus, edited.memory_mib, edited.disk_gib), (4, 512, 16384));
+        assert_eq!(edited.installer, draft.installer);
+        assert_eq!(edited.library, draft.library);
+        assert!(checked_setup(&view, &draft, "  ", fields).is_err());
+        for bad in [["2", "511", "1"], ["2", "512", "16385"], ["", "512", "1"]] {
+            assert!(checked_setup(&view, &draft, "Linux", bad).is_err());
+        }
+        view.limits.as_mut().unwrap().max_cpus = 2;
+        assert!(checked_setup(&view, &draft, "Linux", fields).is_err());
+    }
+
+    #[test]
+    fn recovery_requires_an_error_and_an_available_idle_host() {
+        let (mut view, draft) = linux_setup();
+        LAST_SETUP.set(Some(draft.clone()));
+        assert!(recoverable_setup(&view).is_none());
+        view.error = Some("offline".into());
+        view.working = true;
+        assert!(recoverable_setup(&view).is_none());
+        assert!(checked_setup(&view, &draft, "Linux", ["1", "512", "1"]).is_err());
+        view.working = false;
+        assert_eq!(recoverable_setup(&view).unwrap().installer, draft.installer);
+        let mut unavailable = draft.clone();
+        unavailable.translation = Translation::Rosetta;
+        LAST_SETUP.set(Some(unavailable.clone()));
+        assert!(recoverable_setup(&view).is_none());
+        assert!(checked_setup(&view, &unavailable, "Linux", ["1", "512", "1"]).is_err());
+        LAST_SETUP.set(Some(draft));
+        view.limits = None;
+        assert!(recoverable_setup(&view).is_none());
+        LAST_SETUP.set(None);
     }
 }

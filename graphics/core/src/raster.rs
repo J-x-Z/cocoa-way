@@ -7,12 +7,17 @@ use crate::{
     Buffer, Error, Format, Frame, Key, Outcome, Result, Role, Scene, Source, Storage,
     wire::{Commit, Decoded, Stream},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
+#[cfg(feature = "std")]
 mod channel;
 #[cfg(feature = "app-slot")]
 pub mod slot;
-pub use channel::{Change, Channel};
+#[cfg(feature = "std")]
+pub use channel::Channel;
 
 pub const MAX_IMAGE: usize = 64 << 20;
 pub const MAX_POPUPS: usize = 8;
@@ -27,23 +32,74 @@ pub struct Popup {
     pub grab: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Created(Key),
+    Toplevel(Key),
+    Popup(Key, Popup),
+    Updated(Commit),
+    Destroyed(Key),
+}
+
+#[cfg(feature = "std")]
 impl Popup {
     fn valid(&self, key: Key) -> bool {
         key != self.parent && self.x.unsigned_abs() <= 32768 && self.y.unsigned_abs() <= 32768
     }
 }
 
+// Shared only by consumers that want to select a full snapshot *after*
+// obtaining output credit. A lease pins this allocation, not the Receiver.
+#[cfg(feature = "frame-lease")]
+type Pixels = alloc::sync::Arc<Vec<u8>>;
+#[cfg(not(feature = "frame-lease"))]
+type Pixels = Vec<u8>;
+
 #[derive(Debug)]
 pub struct Image {
     pub key: Key,
     pub desc: Buffer,
     pub serial: u64,
-    bytes: Vec<u8>,
+    bytes: Pixels,
 }
 
 impl Image {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Keep an admission ticket, not a second owner of the pixel storage.
+    /// The transport can replace this frame or patch its storage in place.
+    #[cfg(feature = "frame-lease")]
+    pub fn lease(&self) -> ImageLease {
+        ImageLease {
+            key: self.key,
+            desc: self.desc,
+            serial: self.serial,
+            bytes: alloc::sync::Arc::downgrade(&self.bytes),
+        }
+    }
+}
+
+#[cfg(feature = "frame-lease")]
+pub struct ImageLease {
+    pub key: Key,
+    pub desc: Buffer,
+    pub serial: u64,
+    bytes: alloc::sync::Weak<Vec<u8>>,
+}
+
+#[cfg(feature = "frame-lease")]
+impl ImageLease {
+    /// Call only for the duration of synchronous staging. None means a newer
+    /// commit or removal is in transit; wait for that notice, not a timer.
+    pub fn acquire(&self) -> Option<Image> {
+        Some(Image {
+            key: self.key,
+            desc: self.desc,
+            serial: self.serial,
+            bytes: self.bytes.upgrade()?,
+        })
     }
 }
 
@@ -126,6 +182,7 @@ impl Receiver {
         false
     }
 
+    #[cfg(feature = "std")]
     fn place(&mut self, key: Key, popup: Popup) -> Result<()> {
         if !popup.valid(key)
             || !self.scene.contains(key)
@@ -280,12 +337,22 @@ impl Offer<'_> {
                         key,
                         desc,
                         serial: c.serial,
-                        bytes: bytes.into_boxed_slice().into_vec(),
+                        bytes: Pixels::from(bytes.into_boxed_slice().into_vec()),
                     },
                 );
             } else {
                 let image = rx.images.get_mut(&c.surface).ok_or(Error::Stale)?;
                 let mut payload = bytes.as_slice();
+                // Dissociate waiting weak tickets without copying the Vec's
+                // backing store. Only an active staging read requires COW.
+                #[cfg(feature = "frame-lease")]
+                let pixels = if payload.is_empty() {
+                    &mut [][..]
+                } else {
+                    alloc::sync::Arc::make_mut(&mut image.bytes).as_mut_slice()
+                };
+                #[cfg(not(feature = "frame-lease"))]
+                let pixels = &mut image.bytes;
                 for r in self.decoded.damage() {
                     let stride = desc.stride as usize;
                     let mut start = r.y as usize * stride + r.x as usize * 4;
@@ -296,7 +363,7 @@ impl Offer<'_> {
                         (r.h, row)
                     };
                     for _ in 0..copies {
-                        image.bytes[start..start + count].copy_from_slice(&payload[..count]);
+                        pixels[start..start + count].copy_from_slice(&payload[..count]);
                         payload = &payload[count..];
                         start += stride;
                     }

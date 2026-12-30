@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, feature = "std"))]
 use cocoa_way_core::{
     Key,
     clipboard::{Channel, Focus, LIMIT, PNG_LIMIT, Reply, Request, valid, valid_png},

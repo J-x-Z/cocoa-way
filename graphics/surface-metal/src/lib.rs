@@ -5,15 +5,21 @@
 //! Accepts packed XRGB/ARGB8888 up to 8 MiB and 4096 pixels per edge.
 
 use cocoa_way_core::{Buffer, Damage, Format, Key, MAX_DAMAGE, Rect, Size, Storage, raster::Image};
+use cocoa_way_kernels::{BufferDamage, DamagePlan, MAX_INPUTS, REGIONS};
 use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use std::{mem::size_of_val, ptr::NonNull};
+use std::{mem::size_of_val, ptr::NonNull, sync::Arc};
 
 pub use std::io::{Error, ErrorKind, Result};
+
+#[cfg(feature = "late-latch")]
+mod latch;
+#[cfg(feature = "late-latch")]
+pub use latch::{FrameLatch, LatchPoll};
 
 #[cfg(feature = "present")]
 mod present;
@@ -70,7 +76,21 @@ struct Frame {
     desc: Buffer,
     texture: Metal<dyn MTLTexture>,
     slot: Option<usize>,
+    reserved: Option<Arc<Blocked>>,
 }
+
+struct Blocked {
+    serial: u64,
+    // Identity only, never dereferenced. The viewer keeps the receiver
+    // credit (and therefore this allocation) until it submits or abandons.
+    pixels: usize,
+    damage: Damage,
+}
+
+/// One per admitted update. Keep with the immutable image until staged, or
+/// drop to abandon the update. A fresh token cannot use a reserved base.
+#[derive(Default)]
+pub struct UploadRetry(Option<Arc<Blocked>>);
 
 pub struct MetalReceiver {
     device: Metal<dyn MTLDevice>,
@@ -124,6 +144,45 @@ fn validate(image: &Raster<'_>, damage: &Damage) -> Result<()> {
         return Err(Error::new(ErrorKind::InvalidInput, "invalid damage"));
     }
     Ok(())
+}
+
+// Image holds the retained, fully applied contents (including any overlap).
+// Merge only if that saves dispatches without buying them with extra traffic.
+fn compact_regions<'a>(
+    input: &'a [Rect],
+    size: Size,
+    bytes: usize,
+    output: &'a mut [Rect; REGIONS],
+) -> (&'a [Rect], usize) {
+    if input.len() < 2 || input.len() > MAX_INPUTS || cocoa_way_kernels::engine() == "rust" {
+        return (input, bytes);
+    }
+    let mut batch = [BufferDamage::default(); MAX_INPUTS];
+    for (to, r) in batch.iter_mut().zip(input) {
+        *to = BufferDamage {
+            x: r.x,
+            y: r.y,
+            width: r.w as i32,
+            height: r.h as i32,
+        };
+    }
+    let (w, h) = (size.w as i32, size.h as i32);
+    let plan = DamagePlan::build(&batch[..input.len()], w, h);
+    if plan.is_empty() || plan.regions().len() >= input.len() {
+        return (input, bytes);
+    }
+    let Some(merged) = plan.packed_len(w, h).filter(|&n| n <= bytes) else {
+        return (input, bytes);
+    };
+    for (to, r) in output.iter_mut().zip(plan.regions()) {
+        *to = Rect {
+            x: r.x,
+            y: r.y,
+            w: r.width as u32,
+            h: r.height as u32,
+        };
+    }
+    (&output[..plan.regions().len()], merged)
 }
 
 fn grid(w: u32, h: u32) -> MTLSize {
@@ -211,8 +270,45 @@ impl MetalReceiver {
 
     /// Same serial, format, size and damage contract as `submit`.
     pub fn submit_raster(&mut self, image: Raster<'_>, damage: &Damage) -> Result<Submission> {
+        self.try_upload(image, damage, None)?
+            .ok_or_else(|| ErrorKind::WouldBlock.into())
+    }
+
+    /// Like `submit`, but Ok(None) reserves the last texture for an exact
+    /// retry. Hold receiver credit and retry with the same image, damage
+    /// and token. Abandoning or replacing a blocked update forces Full.
+    pub fn poll_ordered(
+        &mut self,
+        image: &Image,
+        damage: &Damage,
+        retry: &mut UploadRetry,
+    ) -> Result<Option<Submission>> {
+        self.try_upload(image.into(), damage, Some(retry))
+    }
+
+    fn try_upload(
+        &mut self,
+        image: Raster<'_>,
+        damage: &Damage,
+        mut ordered: Option<&mut UploadRetry>,
+    ) -> Result<Option<Submission>> {
         autoreleasepool(|_| {
-            let previous = self.frame.take();
+            let retry = ordered.as_mut().and_then(|r| r.0.take());
+            let previous = self
+                .frame
+                .take()
+                .filter(|old| match (&old.reserved, &retry) {
+                    (None, None) => true,
+                    (Some(base), Some(ticket)) => {
+                        Arc::ptr_eq(base, ticket)
+                            && ticket.serial == image.serial
+                            && ticket.pixels == image.bytes.as_ptr().addr()
+                            && ticket.damage == *damage
+                            && old.key == image.key
+                            && old.desc == image.desc
+                    }
+                    _ => false,
+                });
             validate(&image, damage)?;
             if image.serial <= self.serial {
                 return Err(Error::new(ErrorKind::InvalidInput, "stale image serial"));
@@ -228,17 +324,39 @@ impl MetalReceiver {
                 }
                 _ => &full,
             };
-            let total: usize = rects.iter().map(|r| (r.w * r.h * 4) as usize).sum();
-            // Coalesced damage can overlap. Never stage more than one full image.
-            let (rects, uploaded_bytes) = if total > image.bytes.len() {
-                (full.as_slice(), image.bytes.len())
-            } else {
-                (rects, total)
-            };
             let slot = if rects.is_empty() {
                 None
+            } else if let Some(i) = free {
+                Some(i)
             } else {
-                Some(free.ok_or(ErrorKind::WouldBlock)?)
+                if let Some(token) = ordered {
+                    let ticket = retry.filter(|_| previous.is_some()).unwrap_or_else(|| {
+                        Arc::new(Blocked {
+                            serial: image.serial,
+                            pixels: image.bytes.as_ptr().addr(),
+                            damage: damage.clone(),
+                        })
+                    });
+                    if let Some(mut old) = previous
+                        && old.key == image.key
+                        && old.desc == image.desc
+                    {
+                        old.reserved = Some(Arc::clone(&ticket));
+                        self.frame = Some(old);
+                    }
+                    token.0 = Some(ticket);
+                }
+                return Ok(None);
+            };
+            // Two successive updates can cover the same large viewport. Merge
+            // before capping, otherwise a repeated rectangle forces full staging.
+            let total: usize = rects.iter().map(|r| (r.w * r.h * 4) as usize).sum();
+            let mut compact = [size.rect(); REGIONS];
+            let (rects, bytes) = compact_regions(rects, size, total, &mut compact);
+            let (rects, uploaded_bytes) = if bytes > image.bytes.len() {
+                (full.as_slice(), image.bytes.len())
+            } else {
+                (rects, bytes)
             };
             let texture = match previous {
                 Some(old) if old.desc.pixels == size => old.texture,
@@ -252,12 +370,13 @@ impl MetalReceiver {
                 desc: image.desc,
                 texture,
                 slot,
+                reserved: None,
             });
             self.serial = image.serial;
-            Ok(Submission {
+            Ok(Some(Submission {
                 serial: self.serial,
                 uploaded_bytes,
-            })
+            }))
         })
     }
 

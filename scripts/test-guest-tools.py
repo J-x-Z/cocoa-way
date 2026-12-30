@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,8 @@ def archive(init, agent, *, waypipe=None, fixture=()):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--windows-replay", type=Path, metavar="DIR",
+                      help="validate a lab03 --guest-status results directory using the Swift host")
     mode.add_argument("--boot-arch", type=Path, help="untouched 7.1.6-1-aarch64-ARCH Image")
     mode.add_argument("--graphics-fd", type=int,
                       help="query one fresh v1 agent over an inherited connected local stream FD (>=3), no VM")
@@ -76,14 +79,19 @@ def main():
              "-parse-as-library", "-warnings-as-errors", "-O", "native/guest/GuestCatalog.swift",
              "native/guest/GuestChannel.swift", "native/guest/GuestPort.swift",
              "native/guest/GuestGraphics.swift", "native/guest/GuestDiagnostics.swift",
-             "native/machines/QEMUGuestPort.swift"]
-    if port_fd is None:
+             "native/machines/QEMUGuestPort.swift", "native/machines/WindowsPortProbe.swift"]
+    if port_fd is None and args.windows_replay is None:
         subprocess.run(["go", "test", *common, "."], cwd=src, env=env, check=True)
         subprocess.run(["go", "test", *common, "-c", "-o", OUT / "guest-fixture.test", "."],
                        cwd=src, env=env, check=True)
     subprocess.run([*swift, "tests/guest/GuestCatalogTests.swift", "tests/guest/WindowsPortTests.swift",
                     "-o", OUT / "host-tests"],
                    cwd=ROOT, env=env, check=True)
+    if args.windows_replay is not None:
+        sys.path.insert(0, str(ROOT / "tests/hvf/windows"))
+        from toolmedia import guest_status
+        print(json.dumps(guest_status.verify(OUT / "host-tests", args.windows_replay), sort_keys=True))
+        return
     if port_fd is not None:
         # dup2 the requested full-duplex stream onto stdin. stdout only carries
         # a validated report; no guest-controlled command, path or agent launch.

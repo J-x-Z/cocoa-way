@@ -1,7 +1,7 @@
 //! Ordered metadata and resource lanes. One outstanding update is the credit
 //! limit. Never drive this blocking channel on the input or UI thread. Any
 //! framing or I/O error terminates the session, including both physical lanes.
-use super::{MAX_IMAGE, Popup, Receiver};
+use super::{Change, MAX_IMAGE, Popup, Receiver};
 use crate::{
     Format, Key, Source,
     transport::{Lane, Link, Stats, Stream},
@@ -35,15 +35,6 @@ fn get_key(bytes: &[u8]) -> io::Result<Key> {
         u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
     )
     .map_err(|_| invalid())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change {
-    Created(Key),
-    Toplevel(Key),
-    Popup(Key, Popup),
-    Updated(Commit),
-    Destroyed(Key),
 }
 
 pub struct Channel<M, P> {

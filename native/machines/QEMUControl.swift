@@ -1,12 +1,21 @@
 import Darwin
 import Foundation
 
-// One outstanding command, apart from an explicit quit which can supersede it.
+// One outstanding state change, apart from an explicit quit which can supersede it.
 struct QEMUControl {
-    private(set) var state = "starting"
-    private(set) var shutdownRequested = false
+    private(set) var state = "starting" {
+        didSet {
+            if state == "paused" || state == "stopping" { powerButtonSent = false }
+        }
+    }
+    // A rejected pause must not erase an already delivered power button.
+    private var powerButtonSent = false
+    var shutdownRequested: Bool { state == "running" && powerButtonSent }
     private(set) var message: String?
     private var pending: String? = "greeting"
+    private var observedState: String?
+    private var confirmationDeadline: DispatchTime?
+    private var disconnectHandled = false
     private(set) var quit = false
 
     private mutating func request(_ name: String) -> String {
@@ -23,10 +32,9 @@ struct QEMUControl {
         case "force" where !quit:
             quit = true
             state = "stopping"
-            shutdownRequested = false
+            observedState = nil
             if pending != "greeting" && pending != "qmp_capabilities" { return request("quit") }
         case "pause" where pending == nil && state == "running":
-            shutdownRequested = false
             state = "pausing"
             return request("stop")
         case "resume" where pending == nil && state == "paused":
@@ -41,6 +49,33 @@ struct QEMUControl {
         return nil
     }
 
+    // Never start or resume on EOF. Let an already issued transition settle
+    // inside the original grace period before deciding how to stop the guest.
+    mutating func parentDisconnected() -> String? {
+        guard !disconnectHandled, !quit, state != "stopping",
+              state != "pausing", state != "resuming" else { return nil }
+        disconnectHandled = true
+        if state != "running" { return command("force") }
+        guard !shutdownRequested, pending != "system_powerdown" else { return nil }
+        return command("shutdown")
+    }
+
+    private mutating func useEvent(_ observed: String) {
+        state = observed
+        message = "Could not confirm QEMU state. Using the latest VM event."
+    }
+
+    mutating func expireConfirmation(at now: DispatchTime) -> Bool {
+        guard pending == "query-status", let confirmationDeadline, now >= confirmationDeadline,
+              let observed = observedState else { return false }
+        // QMP IDs here are command names. Reserve this ID until the late
+        // reply drains, but don't block pause, resume or graceful shutdown.
+        pending = nil
+        observedState = nil
+        useEvent(observed)
+        return true
+    }
+
     mutating func receive(_ data: Data) throws -> String? {
         guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw WorkerError("Invalid QMP response.")
@@ -51,26 +86,45 @@ struct QEMUControl {
             return request("qmp_capabilities")
         }
         if let event = response["event"] as? String {
-            if state == "stopping" { return nil }
             switch event {
-            case "STOP" where pending != "stop":
-                state = "paused"
-                shutdownRequested = false
-            case "RESUME" where pending != "cont": state = "running"
             case "SHUTDOWN":
+                // A late reply (including an error) must not restart the guest
+                // or send the monitor down its failed-channel SIGKILL path.
+                pending = nil
+                observedState = nil
                 state = "stopping"
-                shutdownRequested = false
+            case "STOP", "RESUME":
+                guard state != "stopping" else { return nil }
+                let next = event == "STOP" ? "paused" : "running"
+                if pending == "stop" || pending == "cont" || pending == "query-status" {
+                    observedState = next
+                } else {
+                    state = next
+                }
             default: break
             }
             return nil
         }
-        guard let id = response["id"] as? String, id == pending else { return nil }
+        guard let id = response["id"] as? String else { return nil }
+        if id == "query-status" { confirmationDeadline = nil }
+        guard id == pending else { return nil }
         pending = nil
+        let observed = observedState
+        observedState = nil
+        if id == "query-status", let observed {
+            if let result = response["return"] as? [String: Any],
+               let running = result["running"] as? NSNumber, CFGetTypeID(running) == CFBooleanGetTypeID() {
+                state = running.boolValue ? "running" : "paused"
+            } else {
+                useEvent(observed)
+            }
+            return nil
+        }
         if let error = response["error"] as? [String: Any] {
             let reason = String((error["desc"] as? String ?? "QMP command failed.").prefix(256))
             if state == "starting" || state == "stopping" { throw WorkerError(reason) }
-            if state == "pausing" { state = "running" }
-            if state == "resuming" { state = "paused" }
+            if state == "pausing" { state = observed ?? "running" }
+            if state == "resuming" { state = observed ?? "paused" }
             message = reason
             return nil
         }
@@ -78,9 +132,21 @@ struct QEMUControl {
         if id == "qmp_capabilities" { return request(quit ? "quit" : "cont") }
         if state != "stopping" {
             switch id {
-            case "cont": state = "running"
-            case "stop": state = "paused"
-            case "system_powerdown": shutdownRequested = state == "running"
+            case "cont", "stop":
+                let expected = id == "cont" ? "running" : "paused"
+                if let observed, observed != expected {
+                    // Events and replies share the stream. A successful command
+                    // need not describe the final state after a competing event.
+                    guard confirmationDeadline == nil else {
+                        useEvent(observed)
+                        return nil
+                    }
+                    observedState = observed
+                    confirmationDeadline = .now() + 2
+                    return request("query-status")
+                }
+                state = expected
+            case "system_powerdown": powerButtonSent = state == "running"
             default: break
             }
         }
@@ -112,16 +178,20 @@ struct QEMULines {
 }
 
 enum QEMUSession {
-    static func run(_ machine: QEMUMachine, parent: pid_t, guestPort: QEMUGuestPort? = nil) throws {
+    static func run(_ machine: QEMUMachine, parent: pid_t, diagnostics: Bool = false) throws {
         // Route termination through the same cleanup path as parent stdin EOF.
         for sig in [SIGTERM, SIGINT, SIGHUP] { signal(sig) { _ in close(STDIN_FILENO) } }
         defer { withExtendedLifetime(machine) {} }
-        let child = try QEMUChild(machine, guestPort: guestPort)
+        let channel = diagnostics ? try GuestPort.channel() : nil
+        let probe = try channel.map { try WindowsPortProbe(host: $0.host) }
+        let port = try channel.map { try QEMUGuestPort(device: $0.device) }
+        let child = try QEMUChild(machine, guestPort: port)
         defer { child.reap() }
-        try monitor(child, parent: parent)
+        try monitor(child, parent: parent, probe: probe, media: machine.selectedMedia?.mode)
     }
 
-    static func monitor(_ child: QEMUChild, parent: pid_t, input: Int32 = STDIN_FILENO) throws {
+    static func monitor(_ child: QEMUChild, parent: pid_t, input: Int32 = STDIN_FILENO,
+                        probe: WindowsPortProbe? = nil, media: SelectedMedia.Mode? = nil) throws {
         var control = QEMUControl()
         var commands = QEMULines(limit: 32)
         var qmp = QEMULines(limit: 64 * 1024)
@@ -132,6 +202,7 @@ enum QEMUSession {
             pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
         }
         fds[3].events = 0
+        if let probe { fds.append(pollfd(fd: probe.fd, events: Int16(POLLIN), revents: 0)) }
         let startup = DispatchTime.now() + 20
         var orphan: DispatchTime?
         var stopping: DispatchTime?
@@ -191,15 +262,14 @@ enum QEMUSession {
                 }
                 return
             }
+            if control.expireConfirmation(at: now) { report = true }
             if disconnected && orphan == nil {
                 orphan = .now() + 5
                 fds[0].fd = -1
                 fds[3].fd = -1
-                let running = control.state == "running"
-                try send(control.command(running ? "shutdown" : "force"))
             }
-            if let orphan, now >= orphan && !control.quit {
-                try send(control.command("force"))
+            if let orphan, !control.quit {
+                try send(now >= orphan ? control.command("force") : control.parentDisconnected())
             }
             if control.quit && stopping == nil { stopping = .now() + 3 }
             if control.state == "starting" && now >= startup {
@@ -208,10 +278,20 @@ enum QEMUSession {
             if let stopping, now >= stopping {
                 throw WorkerError("QEMU did not exit after the stop request.")
             }
+            if let probe, fds[4].fd >= 0 {
+                if orphan != nil || control.shutdownRequested || control.state == "stopping" {
+                    fds[4].fd = -1
+                } else if probe.advance(readable: fds[4].revents != 0) {
+                    fds[4].fd = -1
+                    report = true
+                }
+            }
             if report && orphan == nil {
                 var out = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
                 if poll(&out, 1, 0) > 0 && out.revents & Int16(POLLOUT) != 0 {
-                    ProtocolIO.report(control.state, control.message, shutdownRequested: control.shutdownRequested)
+                    ProtocolIO.report(control.state, control.message, shutdownRequested: control.shutdownRequested,
+                                      windowsGraphics: probe?.result?.rawValue,
+                                      windowsD3D12: probe?.d3d12Result?.rawValue, media: media)
                     report = false
                 }
             }

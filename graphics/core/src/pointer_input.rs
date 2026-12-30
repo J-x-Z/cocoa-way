@@ -1,6 +1,6 @@
 //! Pointer ownership and lock decisions without window, protocol, or hardware IO.
 
-use std::collections::BTreeSet;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointerFocus<Owner, Surface> {
@@ -251,7 +251,7 @@ impl<Owner: Copy + Eq, Surface: Clone + Eq> PointerInput<Owner, Surface> {
     }
 
     pub fn take_buttons(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.held_buttons).into_iter().collect()
+        core::mem::take(&mut self.held_buttons).into_iter().collect()
     }
 }
 
@@ -284,6 +284,7 @@ pub fn relative_delta(delta: (f64, f64), points_per_logical: f64) -> Option<(f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn focused() -> PointerInput<u64, u64> {
         let mut input = PointerInput::default();

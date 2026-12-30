@@ -11,6 +11,8 @@ const SAMPLES: usize = 256;
 
 pub enum Applied {
     Upload(usize),
+    #[cfg(feature = "late-latch")]
+    Deferred,
     Retain,
     Abandon,
 }
@@ -34,6 +36,8 @@ impl Traffic {
                 self.staged = self.staged.saturating_add(bytes as u64);
             }
             Applied::Retain => self.retained += 1,
+            #[cfg(feature = "late-latch")]
+            Applied::Deferred => {}
             Applied::Abandon => {}
         }
     }

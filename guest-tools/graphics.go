@@ -16,6 +16,7 @@ type graphicsStatus struct {
 	Execution   string            `json:"execution"`
 	DXGI        bool              `json:"dxgi"`
 	D3D11       bool              `json:"d3d11"`
+	D3D12       *bool             `json:"d3d12,omitempty"` // nil only on the original wire format
 	Compiler47  bool              `json:"compiler_47"`
 	Enumeration string            `json:"enumeration"`
 	HRESULT     string            `json:"hresult,omitempty"`
@@ -30,6 +31,8 @@ type graphicsAdapter struct {
 	DriverVersion string `json:"driver_version,omitempty"`
 	DeviceTest    string `json:"device_test"`
 	HRESULT       string `json:"hresult,omitempty"`
+	D3D12Test     string `json:"d3d12_test,omitempty"`
+	D3D12HRESULT  string `json:"d3d12_hresult,omitempty"`
 }
 
 // Only the model IDs cross the pipe. Name and LUID are local exclusion hints,
@@ -70,6 +73,23 @@ func (a *graphicsAdapter) checkDevice(create func() (level, hr uint32, created b
 		a.DeviceTest = "11_1"
 	default:
 		a.DeviceTest = "11_0"
+	}
+}
+
+func (a *graphicsAdapter) checkD3D12(native, available bool, create func() (hr uint32, created bool)) {
+	a.D3D12Test, a.D3D12HRESULT = "not_tested", ""
+	if !native || !available || a.Kind != "candidate" {
+		return
+	}
+	hr, created := create()
+	switch {
+	case int32(hr) < 0:
+		a.D3D12Test = "failed"
+		a.D3D12HRESULT = fmt.Sprintf("0x%08x", hr)
+	case hr != 0 || !created:
+		a.D3D12Test = "invalid_result"
+	default:
+		a.D3D12Test = "created"
 	}
 }
 

@@ -94,19 +94,34 @@ fn read_device(control: &mut UnixStream) -> io::Result<Device> {
     Device::parse(&ready).map_err(|_| fail())
 }
 
+#[cfg(feature = "app-slot")]
+fn match_slot(request: Option<Device>, mode: Device) -> io::Result<()> {
+    let offered = matches!(mode, Device::PanelSlot | Device::GameSlot).then_some(mode);
+    if request != offered {
+        return Err(fail());
+    }
+    Ok(())
+}
+
 impl Ports {
     pub fn inherit(
         named: bool,
         pointer: bool,
         text: bool,
         png: bool,
-        slot: bool,
+        #[cfg(feature = "app-slot")] slot: Option<crate::app_slot::Host>,
     ) -> io::Result<Self> {
-        if slot && (!named || !pointer || text || !cfg!(feature = "app-slot")) {
+        #[cfg(feature = "app-slot")]
+        if slot.is_some() && (!named || !pointer || text || png) {
             return Err(fail());
         }
         #[cfg(feature = "app-slot")]
-        let slot = slot.then(crate::app_slot::host).transpose()?;
+        let request = slot.as_ref().map(|s| match s {
+            crate::app_slot::Host::Cube => Device::PanelSlot,
+            crate::app_slot::Host::Game(_) => Device::GameSlot,
+        });
+        #[cfg(feature = "app-slot")]
+        let slot = slot.map(crate::app_slot::host).transpose()?;
         for fd in 3..=if text {
             7
         } else if pointer {
@@ -140,9 +155,7 @@ impl Ports {
         };
         if named {
             #[cfg(feature = "app-slot")]
-            if (mode == Device::PanelSlot) != slot.is_some() {
-                return Err(fail());
-            }
+            match_slot(request, mode)?;
             if (mode != Device::Basic && !pointer) || (mode.text() && !text) || (mode.png() && !png)
             {
                 return Err(fail());
@@ -769,6 +782,26 @@ impl Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "app-slot")]
+    #[test]
+    fn slot_preambles_must_match_both_endpoints() {
+        for request in [None, Some(Device::PanelSlot), Some(Device::GameSlot)] {
+            for offered in [
+                Device::PanelWindow { paired: true },
+                Device::PanelSlot,
+                Device::GameSlot,
+            ] {
+                let (mut guest, mut viewer) = UnixStream::pair().unwrap();
+                guest.write_all(offered.greeting()).unwrap();
+                let mode = read_device(&mut viewer).unwrap();
+                assert_eq!(
+                    match_slot(request, mode).is_ok(),
+                    request.unwrap_or(Device::PanelWindow { paired: true }) == offered
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_unclaimed_launch_offer_is_never_a_device_greeting() {

@@ -1,4 +1,5 @@
 use cocoa_way_core::{Error, transport::*};
+#[cfg(feature = "std")]
 use std::io::{self, Cursor, Read};
 
 fn hello(session: u64) -> Hello {
@@ -139,6 +140,7 @@ fn a_missing_lane_is_not_silently_downgraded() {
     };
     let link = a.agree(b).unwrap();
     assert!(!link.supports(Lane::Audio));
+    #[cfg(feature = "std")]
     assert!(link.bind(Lane::Clipboard).is_err());
     assert_eq!(
         Hello {
@@ -148,15 +150,19 @@ fn a_missing_lane_is_not_silently_downgraded() {
         .agree(b),
         Err(Error::Unsupported)
     );
-    let mut lane = link.bind(Lane::Resource).unwrap();
-    let mut bytes = Vec::new();
-    assert!(lane.send(&mut bytes, 1, &[1; 8193]).is_err());
-    assert!(!lane.failed());
+    #[cfg(feature = "std")]
+    {
+        let mut lane = link.bind(Lane::Resource).unwrap();
+        let mut bytes = Vec::new();
+        assert!(lane.send(&mut bytes, 1, &[1; 8193]).is_err());
+        assert!(!lane.failed());
+    }
     let mut envelope = a.encode().unwrap();
     envelope[4] = 9;
     assert_eq!(Hello::decode(&envelope), Err(Error::Unsupported));
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn truncated_cross_stream_and_replayed_packets_retire_only_that_stream() {
     let h = hello(1);
@@ -190,7 +196,7 @@ fn truncated_cross_stream_and_replayed_packets_retire_only_that_stream() {
     assert_eq!(cursor.position(), 32);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 #[test]
 fn a_blocked_graphics_write_does_not_hold_input() {
     use std::{os::unix::net::UnixStream, thread, time::Duration};

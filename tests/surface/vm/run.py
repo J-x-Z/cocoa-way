@@ -187,7 +187,7 @@ def main():
             parser.error("--viewer-catalog expects the Linux agent (up to 32 MiB)")
     compare = args.waypipe_host or args.waypipe_guest
     if args.diff_replay:
-        probe = ROOT / "target/lite-provider"
+        probe = ROOT / "target/lite-provider-next"
         if (not args.terminal or not boot or args.abba or compare or args.reference_first
                 or args.host != probe / "release/examples/terminal"
                 or args.guest != probe / "aarch64-unknown-linux-musl/release/cocoa-way-bridge"

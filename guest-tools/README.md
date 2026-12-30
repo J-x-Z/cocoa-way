@@ -77,37 +77,33 @@ Example replies (opaque values abbreviated):
 
 ## Optional Windows ARM64 VirtIO port
 
-Off by default. This is a worker API, not a new production CLI or GUI switch.
-Only an installed Windows ARM64 disk boot can opt in. No port is added to
-installation, preparation, x64 or frozen checks.
+On an installed Windows ARM64 QEMU guest choose **Start + Diagnostics**.
+This is a one-boot option, not part of Start, installation or x64 emulation.
+It adds a private VirtIO serial port. QMP stays separate. There is no TCP
+listener, shared directory, automatic driver installation or application launch.
 
-1. Before launching the worker, create a fresh `let pair = try GuestPort.channel()`.
-   Keep `pair.host` in the caller. Pass only `pair.device` to the worker as an
-   inherited non-stdio FD and close the caller's copy of that end after spawn.
-   In the worker construct `try QEMUGuestPort(device: inheritedHandle)` and pass
-   it as `guestPort:` to `WindowsQEMU.execute` (or `QEMUSession.run`). The worker
-   passes that FD once to the QEMU socket chardev and closes its copy. There
-   is no listening socket. QMP stays on stdio. Never use the QMP pipe, the
-   Linux publication channel, or an existing negotiated stream for this.
-2. In the Windows guest, with a compatible signed ARM64 VirtIO serial driver
-   already installed and access already granted to the current account, run
-   `.\cocoa-way-guest-windows-arm64.exe --virtio-serial` once. The only device
-   opened is `\\.\Global\org.cocoaway.guest.v1`. The agent writes
-   `CW_WINDOWS_V1` followed by LF and serves the same v1 JSON frames. Only
-   `status` is advertised. No app list, launch, stdio fallback or installer.
-3. After starting the agent, on the caller's main actor use
-   `let session = try GuestDiagnostics(windowsVirtioPort: pair.host)` and
-   `let status = try await session.status()`. Only on explicit request use
-   `let graphics = try await session.graphics()` on the same session. Call
-   `session.stop()` and close the host handle when done. The worker's QMP
-   loop is synchronous; do not run the host reader on that blocked thread.
+1. Use a guest with a compatible signed ARM64 VirtIO serial driver and permission
+   to access `\\.\Global\org.cocoaway.guest.v1`.
+2. In Windows run `.\cocoa-way-guest-windows-arm64.exe --virtio-diagnostics`
+   once. It announces readiness, accepts only hello, status and graphics status
+   in order and exits. The older `--virtio-serial` mode is still available.
+3. Read the device result in the VM panel or `cocoa-wayctl --json machines`.
+   The optional `windows_graphics.d3d11` is guest-reported. A successful device
+   creation does not establish host acceleration, rendering or presentation.
+   `waiting` means that no complete report has arrived, not a GPU failure.
+   The panel waits silently for the first byte, then limits each exchange to
+   eight seconds. Malformed replies retire the port, not the VM.
+
+For a recorded QA disk result use
+`python3 -B scripts/test-guest-tools.py --windows-replay ABS_RESULTS_DIR`.
+This replays the saved status and graphics replies; it does not boot a VM.
 
 For local diagnostics instead of a UI, pass the still-unused host socket
 as an inherited FD (>=3) to `scripts/test-guest-tools.py --windows-graphics-fd N`.
 The script **does not start QEMU**. The older `--graphics-fd N` expects raw
 stdio v1 without the readiness marker. Both print only the validated report.
 
-An absent or old agent, missing driver, denied access or invalid handshake
+In the standalone Swift client, an absent or old agent, missing driver, denied access or invalid handshake
 means `WindowsPortError.unavailable`, not a GPU result. The host cannot
 distinguish those causes from silence. Each wait is bounded to eight seconds.
 If the first wait was completely silent, an explicit `status()` may try again
@@ -116,6 +112,42 @@ The [vioser driver](https://github.com/virtio-win/kvm-guest-drivers-windows/blob
 can restrict access to administrators and SYSTEM. No token elevation, ACL
 changes or driver installation are attempted. Local socketpair tests simulate
 Windows identity and graphics; they do not establish Windows driver support.
+
+### Opt-in D3D12 device creation
+
+On an updated host choose **Start + Diagnostics** as above. In Windows run
+`.\cocoa-way-guest-windows-arm64.exe --virtio-diagnostics-d3d12` **instead of**
+the original one-shot command. This uses the same authorized Windows ARM64
+VirtIO port and 30-second process timeout. It installs nothing. The host
+recognizes `CW_WINDOWS_D3D12_V1` followed by LF and issues exactly these
+three requests in order, waiting for each reply:
+
+```jsonl
+{"v":1,"id":1,"method":"hello"}
+{"v":1,"id":2,"method":"status"}
+{"v":1,"id":4,"method":"status","diagnostics":"graphics_d3d12"}
+```
+
+Hello still advertises only `["status"]`; ordinary status is unchanged.
+An unexpected request (including the old third request) ends this exchange.
+The guest exits after the third reply. The original `CW_WINDOWS_V1` modes
+and stdio never accept `graphics_d3d12`; use the old command with old hosts.
+An absent D3D12 report is not a failed device creation.
+
+The third reply retains the D3D11 fields below and adds:
+
+- `result.graphics.d3d12`: whether the System32 `d3d12.dll` export
+  `D3D12CreateDevice` resolved, **not** a device result.
+- `d3d12_test` on every adapter: `not_tested` unless native execution, a
+  candidate adapter and the export are all present. The test uses that
+  explicit adapter and minimum feature level 11_0, independently of D3D11.
+  Only S_OK with a non-null ID3D12Device is `created`. A failing HRESULT
+  gives `failed` with an independent `d3d12_hresult` (e.g. `0x887a0004`).
+  Other results are `invalid_result`. Only `failed` includes that code.
+
+No default adapter or WARP fallback. The device is released without drawing.
+Creation does not establish feature level 12_0, game compatibility, host
+acceleration or presentation.
 
 ## Optional Windows graphics status
 
@@ -127,7 +159,8 @@ these lines in order, reading each reply before the next request:
 {"v":1,"id":2,"method":"status","diagnostics":"graphics"}
 ```
 
-This is the only accepted diagnostic selector, only on `status`. No adapter,
+This is the only diagnostic selector on stdio and the original VirtIO modes,
+only on `status`. No adapter,
 path, argument or command input. The existing hello capabilities and plain
 `status` replies are unchanged. Do not send this extension through the strict
 catalog decoder. A pre-extension agent returns `invalid_request` (ID 0);

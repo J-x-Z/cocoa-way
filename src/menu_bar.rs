@@ -155,11 +155,19 @@ declare_class!(
         }
 
         #[method(quitCocoaWay:)]
-        fn quit_cocoa_way(&self,_sender:&AnyObject){
-            let Some(mtm)=MainThreadMarker::new() else {return;};
-            let view=crate::machines::snapshot();
-            if (view.working || view.rows.iter().any(crate::machines::Row::active))
-                && !crate::container_mode::confirm_quit_machines() {return;}
+        fn quit_cocoa_way(&self, _sender: &AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let view = crate::machines::snapshot();
+            if view.needs_quit_confirmation() {
+                let confirmed = if view.preview_busy() {
+                    confirm_quit_preview(mtm)
+                } else {
+                    crate::container_mode::confirm_quit_machines()
+                };
+                if !confirmed {
+                    return;
+                }
+            }
             unsafe { NSApplication::sharedApplication(mtm).terminate(None); }
         }
 
@@ -520,6 +528,19 @@ unsafe fn show_quick_connect_dialog() {
         } else {
             show_connection_error(&tr("Enter a hostname or IP address."), mtm);
         }
+    }
+}
+
+fn confirm_quit_preview(mtm: MainThreadMarker) -> bool {
+    unsafe {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&tr("Quit Cocoa-Way?")));
+        alert.setInformativeText(&NSString::from_str(&tr(
+            "Quitting stops the preview and all virtual machines, including paused ones. Local app preview changes are discarded. Other unsaved changes may be lost.",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Quit Cocoa-Way")));
+        alert.runModal() == 1001
     }
 }
 

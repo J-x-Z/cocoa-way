@@ -192,9 +192,12 @@ final class GuestCatalogClient {
     // JSONDecoder ignores duplicate/extra keys. Count members against the
     // required schema, bound nesting and collection work before decoding,
     // Graphics alone has one extra level (adapter records) and uint32 IDs.
-    static func memberCount(_ frame: Data, graphics: Bool = false) throws -> Int {
+    static func memberCount(_ frame: Data, graphics: Bool = false, d3d12: Bool = false) throws -> Int {
         guard frame.count <= frameLimit else { throw Failure.frameTooLarge }
         guard let text = String(data: frame, encoding: .utf8) else { throw Failure.invalidReply }
+        // Eight adapters require "limited" (no enumeration HRESULT). Only the
+        // extended reply can contain nine fields per adapter. Keep v1 at 69/65.
+        let graphicsLimit = d3d12 ? 13 + 8 * 9 : 69
         var quoted = false, escaped = false
         var depth = 0, members = 0, commas = 0
         var digits = 0
@@ -217,10 +220,10 @@ final class GuestCatalogClient {
                 guard previous != "," else { throw Failure.invalidReply }
             case ":":
                 members += 1
-                guard members <= (graphics ? 69 : 5 + 3 * maxApps) else { throw Failure.invalidReply }
+                guard members <= (graphics ? graphicsLimit : 5 + 3 * maxApps) else { throw Failure.invalidReply }
             case ",":
                 commas += 1
-                guard commas <= (graphics ? 65 : 3 + 3 * maxApps) else { throw Failure.invalidReply }
+                guard commas <= (graphics ? graphicsLimit - 4 : 3 + 3 * maxApps) else { throw Failure.invalidReply }
             case "0"..."9" where graphics:
                 if previous == ":" {
                     digits = 1

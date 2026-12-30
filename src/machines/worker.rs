@@ -1,14 +1,18 @@
 //! Only the signed sibling helper owns VZ objects. One child, one ordered
 //! command pipe, and one bounded event stream per running machine.
 use serde::Deserialize;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Boot, Entry, GuestCatalog, Provider, State, Translation, viewer};
+use super::{Boot, Entry, GuestCatalog, Provider, State, Translation, WindowsD3D12, WindowsGraphics, WindowsReport, viewer};
 use crate::config_file::invalid;
 use crate::container_sessions::ProfileId;
 
@@ -27,6 +31,9 @@ pub(crate) struct Limits {
     pub max_cpus: u32,
     pub min_memory_mib: u64,
     pub max_memory_mib: u64,
+    // Older helpers only returned "ready" after successfully creating a VZ host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vz: Option<Availability>,
     #[serde(default)]
     pub macos: Availability,
     #[serde(default)]
@@ -39,16 +46,159 @@ pub(crate) struct Limits {
     pub surface_viewer: bool,
     #[serde(default)]
     pub bridge_media: bool,
+    #[serde(default)]
+    pub data_iso: bool,
+    #[serde(default)]
+    pub installer_once: bool,
+}
+
+// The chooser grants one open file, never a path for the worker to resolve later.
+#[derive(Clone)]
+pub(crate) struct SelectedMedia {
+    file: Arc<File>,
+    stamp: String,
+    // Only installation grants carry a pre-confirmation disk binding.
+    install_target: Option<String>,
+}
+
+impl std::fmt::Debug for SelectedMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SelectedMedia")
+    }
+}
+
+impl SelectedMedia {
+    fn stamp(meta: &Metadata) -> String {
+        format!("{}:{}:{}:{}:{}:{}:{}", meta.dev() as u32, meta.ino(), meta.len(),
+                meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+    }
+
+    pub(super) fn open(path: &Path, install: Option<&Entry>) -> io::Result<Self> {
+        let rejected = || invalid(if install.is_some() {
+            "Choose a local, unlinked installer for this guest (up to 32 GiB)."
+        } else {
+            "Choose a local, unlinked, non-bootable data ISO (up to 8 GiB)."
+        });
+        let raw = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("raw"));
+        let iso = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso"));
+        if !path.is_absolute() || !(iso || raw && install.is_some_and(|e| e.spec.provider.windows())) {
+            return Err(rejected());
+        }
+        let install_target = install.map(|entry| {
+            Boot::InstallerOnce.check_provider(entry)?;
+            entry.storage_binding()
+        }).transpose()?;
+        let min = if raw { 256u64 << 20 } else { 65536 };
+        let max = if install.is_some() { 32u64 << 30 } else { 8u64 << 30 };
+        let sector = if raw { 512 } else { 2048 };
+        let named = path.symlink_metadata().map_err(|_| rejected())?;
+        if !named.is_file() || named.nlink() != 1 || !(min..=max).contains(&named.len())
+            || named.len() % sector != 0 {
+            return Err(rejected());
+        }
+        // Darwin O_NOFOLLOW_ANY rejects symlinks in parent components too.
+        let file = OpenOptions::new().read(true)
+            .custom_flags(0x2000_0000 | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path).map_err(|_| rejected())?;
+        let meta = file.metadata()?;
+        let stamp = Self::stamp(&meta);
+        if file.as_raw_fd() < 3 || !meta.is_file() || meta.nlink() != 1 || Self::stamp(&named) != stamp {
+            return Err(rejected());
+        }
+        let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // fstatfs fills the structure on success. Never hand a remote descriptor
+        // to the helper, even if a network volume appears under a local path.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0
+            || unsafe { volume.assume_init() }.f_flags & libc::MNT_LOCAL as u32 == 0
+        {
+            return Err(rejected());
+        }
+        Ok(Self { file: Arc::new(file), stamp, install_target })
+    }
+
+    pub(super) fn boot(&self) -> Boot {
+        if self.install_target.is_some() { Boot::InstallerOnce } else { Boot::DataIso }
+    }
+
+    fn inherit(&self, cmd: &mut Command, storage: &str) -> io::Result<()> {
+        if self.install_target.as_deref().is_some_and(|target| target != storage) {
+            return Err(invalid("Virtual machine files changed during setup."));
+        }
+        if Self::stamp(&self.file.metadata()?) != self.stamp {
+            return Err(invalid("The selected image changed. Choose it again."));
+        }
+        let file = Arc::clone(&self.file);
+        cmd.arg(format!("{}:{}", file.as_raw_fd(), self.stamp));
+        // Only the forked child changes its descriptor flags. No parent-wide
+        // inheritance window, and only async-signal-safe operations after fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+}
+
+const UNSUPPORTED: &str = "Unsupported virtualization capabilities.";
+
+// Only Host.Unavailable diagnostics may reach the picker from a failed VZ probe.
+fn vz_diagnostic(reason: &str) -> &str {
+    match reason {
+        "Rebuild or re-sign cocoa-way-vm with com.apple.security.virtualization enabled."
+        | "Run the native arm64 cocoa-way-vm helper instead of using Rosetta."
+        | "Virtualization is unavailable. Run the native helper on a supported Mac with virtualization enabled." => reason,
+        _ => UNSUPPORTED,
+    }
 }
 
 impl Limits {
-    pub fn availability(
-        &self,
-        provider: Provider,
-        translation: Translation,
-    ) -> Option<&Availability> {
+    pub const GUESTS: [(Provider, Translation); 5] = [
+        (Provider::Linux, Translation::Native),
+        (Provider::Linux, Translation::Rosetta),
+        (Provider::MacOS, Translation::Native),
+        (Provider::WindowsHvf, Translation::Native),
+        (Provider::WindowsTcg, Translation::Native),
+    ];
+
+    pub fn first_supported(&self) -> Option<usize> {
+        Self::GUESTS.iter().position(|&(p, t)| self.supports(p, t))
+    }
+
+    pub(super) fn from_probe(reply: serde_json::Value) -> io::Result<Self> {
+        // Only an omitted field has the legacy meaning, not an explicit null.
+        if reply.get("vz").is_some_and(serde_json::Value::is_null) {
+            return Err(invalid(UNSUPPORTED));
+        }
+        let mut limits: Self = serde_json::from_value(reply).map_err(|_| invalid(UNSUPPORTED))?;
+        if limits.arch != super::library::architecture()
+            || limits.min_cpus == 0
+            || limits.min_cpus > limits.max_cpus
+            || limits.min_memory_mib == 0
+            || limits.min_memory_mib > limits.max_memory_mib
+            || limits.first_supported().is_none()
+        {
+            return Err(invalid(UNSUPPORTED));
+        }
+        if let Some(vz) = limits.vz.as_mut().filter(|v| !v.available) {
+            vz.reason = Some(vz_diagnostic(vz.reason.as_deref().unwrap_or_default()).into());
+            limits.macos = vz.clone();
+            limits.rosetta = vz.clone();
+            limits.surface_viewer = false;
+            limits.bridge_media = false;
+        }
+        Ok(limits)
+    }
+
+    pub fn availability(&self, provider: Provider, translation: Translation) -> Option<&Availability> {
+        if !provider.windows() && self.vz.as_ref().is_some_and(|vz| !vz.available) {
+            return self.vz.as_ref();
+        }
         match (provider, translation) {
-            (Provider::Linux, Translation::Native) => None,
+            (Provider::Linux, Translation::Native) => self.vz.as_ref(),
             (Provider::Linux, Translation::Rosetta) => Some(&self.rosetta),
             (Provider::MacOS, _) => Some(&self.macos),
             (Provider::WindowsHvf, _) => Some(&self.windows_hvf),
@@ -60,9 +210,7 @@ impl Limits {
         (provider == Provider::Linux || translation == Translation::Native)
             && (provider == Provider::WindowsTcg || provider.guest_arch(&self.arch) == self.arch)
             && (translation != Translation::Rosetta || self.arch == "arm64")
-            && self
-                .availability(provider, translation)
-                .is_none_or(|c| c.available)
+            && self.availability(provider, translation).is_none_or(|c| c.available)
     }
 }
 
@@ -81,6 +229,10 @@ fn select(cmd: &mut Command, provider: Provider, translation: Translation) {
 pub(super) struct Event {
     pub state: State,
     #[serde(default)]
+    pub data_iso_attached: bool,
+    #[serde(default)]
+    pub installer_once: bool,
+    #[serde(default)]
     pub console: bool,
     #[serde(default)]
     pub shutdown_requested: bool,
@@ -88,6 +240,8 @@ pub(super) struct Event {
     pub message: Option<String>,
     #[serde(skip)]
     pub guest_catalog: Option<GuestCatalog>,
+    #[serde(skip)]
+    pub windows_graphics: Option<WindowsReport>,
     #[serde(skip)]
     pub viewer: Option<viewer::Report>,
 }
@@ -152,25 +306,11 @@ impl Helper {
     pub fn probe(&self) -> io::Result<Limits> {
         let mut cmd = self.command()?;
         cmd.arg("--probe");
-        let limits: Limits = serde_json::from_value(self.query(cmd, "ready")?).map_err(invalid)?;
-        if limits.arch != super::library::architecture()
-            || limits.min_cpus == 0
-            || limits.min_cpus > limits.max_cpus
-            || limits.min_memory_mib == 0
-            || limits.min_memory_mib > limits.max_memory_mib
-        {
-            return Err(invalid("Unsupported virtualization capabilities."));
-        }
-        Ok(limits)
+        let reply = self.query(cmd, "ready").map_err(|e| invalid(vz_diagnostic(&e.to_string())))?;
+        Limits::from_probe(reply)
     }
 
-    pub fn prepare(
-        &self,
-        bundle: &Path,
-        id: ProfileId,
-        provider: Provider,
-        translation: Translation,
-    ) -> io::Result<[u64; 2]> {
+    pub fn prepare(&self, bundle: &Path, id: ProfileId, provider: Provider, translation: Translation) -> io::Result<[u64; 2]> {
         let mut cmd = self.command()?;
         cmd.arg("--prepare").arg(bundle).arg(id.to_string());
         select(&mut cmd, provider, translation);
@@ -178,32 +318,32 @@ impl Helper {
         serde_json::from_value(reply["prepared_inodes"].take()).map_err(invalid)
     }
 
-    pub(super) fn run_command(
-        &self,
-        entry: &Entry,
-        boot: Boot,
-        limits: &Limits,
-    ) -> io::Result<Command> {
-        if boot == Boot::GuestTools && entry.spec.provider != Provider::Linux {
-            return Err(invalid("Guest Tools require a Linux disk boot."));
+    pub(super) fn run_command(&self, entry: &Entry, boot: Boot, limits: &Limits,
+                              media: Option<&SelectedMedia>) -> io::Result<Command> {
+        boot.check_provider(entry)?;
+        if boot == Boot::DataIso && !limits.data_iso {
+            return Err(invalid("This VM helper does not support data ISO attachment."));
         }
-        if boot == Boot::Viewer {
-            viewer::check_boot(entry)?;
+        if boot == Boot::InstallerOnce && !limits.installer_once {
+            return Err(invalid("This VM helper does not support one-time installers."));
         }
         let mut cmd = self.command()?;
-        cmd.arg("--run")
+        let storage = entry.storage_binding()?;
+        // Older workers must reject these verbs, not silently boot the saved media.
+        cmd.arg(match boot {
+            Boot::DataIso => "--run-data-iso-v1",
+            Boot::InstallerOnce => "--run-installer-once-v1",
+            _ => "--run",
+        })
             .arg(&entry.bundle)
             .arg(entry.spec.id.to_string())
-            .env("COCOA_WAY_VM_STORAGE", entry.storage_binding()?);
+            .env("COCOA_WAY_VM_STORAGE", &storage);
         select(&mut cmd, entry.spec.provider, entry.spec.translation);
         match boot {
-            Boot::Disk => {}
-            Boot::Installer => {
-                cmd.arg("--installer");
-            }
-            Boot::GuestTools => {
-                cmd.arg("--guest-tools");
-            }
+            Boot::Disk | Boot::DataIso | Boot::InstallerOnce => {}
+            Boot::Installer => { cmd.arg("--installer"); }
+            Boot::GuestTools => { cmd.arg("--guest-tools"); }
+            Boot::WindowsDiagnostics => { cmd.arg("--windows-diagnostics"); }
             Boot::Viewer => {
                 cmd.args(["--surface-viewer", "--on-demand"]);
                 if limits.bridge_media {
@@ -211,6 +351,12 @@ impl Helper {
                 }
                 cmd.arg("--manual-start");
             }
+        }
+        match (boot, media) {
+            (_, Some(grant)) if boot == grant.boot() => grant.inherit(&mut cmd, &storage)?,
+            (Boot::DataIso | Boot::InstallerOnce, None) | (_, Some(_)) =>
+                return Err(invalid("Invalid one-time media boot mode.")),
+            _ => {}
         }
         Ok(cmd)
     }
@@ -220,9 +366,10 @@ impl Helper {
         entry: &Entry,
         boot: Boot,
         limits: &Limits,
+        media: Option<SelectedMedia>,
         mut report: impl FnMut(Option<io::Result<Event>>) -> bool + Send + 'static,
     ) -> io::Result<Process> {
-        let mut cmd = self.run_command(entry, boot, limits)?;
+        let mut cmd = self.run_command(entry, boot, limits, media.as_ref())?;
         let guest_arch = entry.spec.arch.clone();
         let mut proc = Process(
             cmd.stdin(Stdio::piped())
@@ -264,11 +411,7 @@ impl Helper {
     }
 }
 
-pub(super) fn read_event(
-    reader: &mut impl BufRead,
-    boot: Boot,
-    guest_arch: &str,
-) -> io::Result<Option<Event>> {
+pub(super) fn read_event(reader: &mut impl BufRead, boot: Boot, guest_arch: &str) -> io::Result<Option<Event>> {
     let mut line = Vec::new();
     if reader.take(16 * 1024).read_until(b'\n', &mut line)? == 0 {
         return Ok(None);
@@ -279,16 +422,48 @@ pub(super) fn read_event(
     // Decode the optional payload separately: bad guest data must never enter
     // the helper protocol failure path, which closes the VM's command pipe.
     let mut event: Event = serde_json::from_slice(&line).map_err(invalid)?;
+    let live = matches!(event.state,
+        State::Running | State::Paused | State::Pausing | State::Resuming | State::Stopping);
+    if event.installer_once != (boot == Boot::InstallerOnce && live)
+        || (boot == Boot::InstallerOnce && event.state == State::Installing) {
+        return Err(invalid("The VM helper did not confirm one-time installer mode."));
+    }
+    if event.data_iso_attached != (boot == Boot::DataIso && live) || (boot == Boot::DataIso && event.state == State::Installing) {
+        return Err(invalid("The VM helper did not confirm the requested data ISO mode."));
+    }
     if boot == Boot::GuestTools {
         event.guest_catalog = GuestCatalog::decode(&line, guest_arch);
-    } else if boot == Boot::Viewer
-        && guest_arch == "arm64"
-        && event.state == State::Running
-        && !event.shutdown_requested
+    } else if boot == Boot::WindowsDiagnostics && guest_arch == "arm64" {
+        event.windows_graphics = read_windows_report(&line);
+    } else if boot == Boot::Viewer && guest_arch == "arm64"
+        && event.state == State::Running && !event.shutdown_requested
     {
         event.viewer = viewer::Report::decode(&line, &mut event.message);
     }
     Ok(Some(event))
+}
+
+// A malformed optional DX12 field must neither discard a valid DX11 result
+// nor tear down the VM. Only consume both results from the same event.
+fn read_windows_report(line: &[u8]) -> Option<WindowsReport> {
+    #[derive(Deserialize)]
+    struct Report {
+        windows_graphics: Option<WindowsGraphics>,
+    }
+    #[derive(Deserialize)]
+    struct Extension {
+        windows_d3d12: WindowsD3D12,
+    }
+    use WindowsGraphics::*;
+    let d3d11 = match serde_json::from_slice::<Report>(line) {
+        Ok(report) => report.windows_graphics?,
+        Err(_) => Unavailable,
+    };
+    let d3d12 = match d3d11 {
+        Waiting | Unsupported | Unavailable => None,
+        _ => serde_json::from_slice::<Extension>(line).ok().map(|row| row.windows_d3d12),
+    };
+    Some(WindowsReport { d3d11, d3d12 })
 }
 
 pub(super) struct Process(Child);

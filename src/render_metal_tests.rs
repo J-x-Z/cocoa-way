@@ -58,6 +58,58 @@ fn region(width: usize, height: usize) -> MTLRegion {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "explicit opt-in: shared Metal textures on Apple silicon"]
+fn headless_metal_linear_pitched_snapshot_and_patch() {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let device =
+            Retained::<ProtocolObject<dyn MTLDevice>>::from_raw(MTLCreateSystemDefaultDevice())
+                .expect("Metal device required");
+        let alignment =
+            device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        let budget = TextureBudget::shared();
+        let window = BudgetWake::new(|| {});
+        let (w, h) = (1022usize, 173usize);
+        let mut resource =
+            LinearStorage::allocate(&device, &budget, &window, alignment, w as i32, h as i32)
+                .unwrap();
+        let (bytes, pitch) = Rc::get_mut(resource.linear.as_mut().unwrap())
+            .unwrap()
+            .contents();
+        assert!(pitch >= w * 4 && pitch.is_multiple_of(alignment));
+        let mut expected = Vec::with_capacity(w * h * 4);
+        bytes.fill(0xbe);
+        for (i, row) in bytes.chunks_exact_mut(pitch).enumerate() {
+            row[..w * 4].fill(i as u8);
+            expected.extend_from_slice(&row[..w * 4]);
+        }
+        let pixel = [0xffu8, 0x30, 0x51, 0xba];
+        let mut last = region(1, 1);
+        last.origin.x = w - 1;
+        last.origin.y = h - 1;
+        resource
+            .texture
+            .replaceRegion_mipmapLevel_withBytes_bytesPerRow(last, 0, slice_bytes(&pixel), 4);
+        expected[w * h * 4 - 4..].copy_from_slice(&pixel);
+        let mut out = vec![0u8; w * h * 4];
+        resource
+            .texture
+            .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(out.as_mut_ptr().cast()).unwrap(),
+                w * 4,
+                region(w, h),
+                0,
+            );
+        assert_eq!(
+            out.iter()
+                .zip(expected)
+                .position(|(&actual, want)| actual != want),
+            None
+        );
+    });
+}
+
 #[test]
 #[ignore = "explicit opt-in: requires Metal and two offscreen Retina textures"]
 fn headless_metal_retina_replacement_budget() {

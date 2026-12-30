@@ -1,12 +1,14 @@
 //! CWT1 private point-to-point streams. No network listener or credential handling.
 //! Bind a separate ordered transport for input and graphics; never share a write lock.
 use crate::{Error, Result};
+#[cfg(feature = "std")]
 use std::io::{self, Read, Write};
 
 mod output;
 pub use output::OutputMode;
 
 const MAGIC: [u8; 4] = *b"CWT1";
+#[cfg(feature = "std")]
 const HEADER: usize = 32;
 const VERSION: u16 = 1;
 pub const MAX_CHUNK: u32 = 8 << 20;
@@ -27,6 +29,8 @@ const DEVICE_PNG: &[u8; 11] = b"CWT1_TPNG1\n";
 const DEVICE_MENU_PNG: &[u8; 11] = b"CWT1_MPNG1\n";
 const DEVICE_PANEL: &[u8; 11] = b"CWT1_PANEL\n";
 const DEVICE_MOTION: &[u8; 11] = b"CWT1_MPAIR\n";
+#[cfg(feature = "app-slot")]
+pub const CWT1_GAME_SLOT1: &[u8; 11] = b"CWT1_GSLT1\n";
 
 /// The readiness preamble precedes Hello. Keep the same eleven bytes for
 /// every dialect so legacy devices never need to parse unknown Hello bits.
@@ -46,6 +50,8 @@ pub enum Device {
     },
     #[cfg(feature = "app-slot")]
     PanelSlot,
+    #[cfg(feature = "app-slot")]
+    GameSlot,
 }
 
 impl Device {
@@ -64,6 +70,8 @@ impl Device {
             Self::PanelWindow { paired: true } => b"CWT1_WMOT1\n",
             #[cfg(feature = "app-slot")]
             Self::PanelSlot => b"CWT1_SLOT1\n",
+            #[cfg(feature = "app-slot")]
+            Self::GameSlot => CWT1_GAME_SLOT1,
         }
     }
 
@@ -82,6 +90,8 @@ impl Device {
             Self::PanelWindow { paired: true },
             #[cfg(feature = "app-slot")]
             Self::PanelSlot,
+            #[cfg(feature = "app-slot")]
+            Self::GameSlot,
         ]
         .into_iter()
         .find(|mode| mode.greeting() == bytes)
@@ -115,6 +125,8 @@ impl Device {
             Self::PanelWindow { paired: false } => Self::Panel.required(),
             #[cfg(feature = "app-slot")]
             Self::PanelSlot => Self::Panel.required(),
+            #[cfg(feature = "app-slot")]
+            Self::GameSlot => Self::PanelWindow { paired: true }.required(),
         }
     }
 }
@@ -246,7 +258,12 @@ impl Hello {
             return Err(Error::Unsupported);
         }
         Ok(Link {
-            window_state: matches!(device, Device::PanelWindow { .. }),
+            window_state: match device {
+                Device::PanelWindow { .. } => true,
+                #[cfg(feature = "app-slot")]
+                Device::GameSlot => true,
+                _ => false,
+            },
             session: self.session,
             lanes,
             max_chunk: self.max_chunk.min(peer.max_chunk),
@@ -296,6 +313,7 @@ impl Link {
     pub fn relative_pair(&self) -> bool {
         self.lanes & RELATIVE_PAIR != 0
     }
+    #[cfg(feature = "std")]
     pub fn bind(&self, lane: Lane) -> Result<Stream> {
         if !self.supports(lane) {
             return Err(Error::Unsupported);
@@ -324,6 +342,7 @@ pub struct Message {
     pub length: usize,
 }
 
+#[cfg(feature = "std")]
 pub struct Stream {
     session: u64,
     lane: Lane,
@@ -333,6 +352,7 @@ pub struct Stream {
     received: Stats,
 }
 
+#[cfg(feature = "std")]
 fn malformed() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -340,6 +360,7 @@ fn malformed() -> io::Error {
     )
 }
 
+#[cfg(feature = "std")]
 impl Stream {
     pub fn counts(&self) -> (Stats, Stats) {
         (self.sent, self.received)

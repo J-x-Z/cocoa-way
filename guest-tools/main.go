@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"time"
 )
 
 func launchOption(platform string, args []string) (optIn, valid bool) {
@@ -21,14 +22,27 @@ func publishOption(platform string, args []string) bool {
 	return platform == "linux" && len(args) == 1 && args[0] == "--publish-apps"
 }
 
+const (
+	serialFlag           = "--virtio-serial"
+	diagnosticsFlag      = "--virtio-diagnostics"
+	diagnosticsD3D12Flag = "--virtio-diagnostics-d3d12"
+)
+
 func virtioOption(platform, arch string, args []string) bool {
-	return platform == "windows" && arch == "arm64" && len(args) == 1 && args[0] == "--virtio-serial"
+	return platform == "windows" && arch == "arm64" && len(args) == 1 &&
+		(args[0] == serialFlag || args[0] == diagnosticsFlag || args[0] == diagnosticsD3D12Flag)
 }
 
 func main() {
 	args := os.Args[1:]
 	if virtioOption(runtime.GOOS, runtime.GOARCH, args) {
-		if err := runVirtioSerial(); err != nil {
+		if args[0] != serialFlag {
+			// The Windows driver can block inside a synchronous read. This
+			// opt-in probe is its own process, not a long-lived service.
+			timer := time.AfterFunc(30*time.Second, func() { os.Exit(3) })
+			defer timer.Stop()
+		}
+		if err := runVirtioSerial(args[0]); err != nil {
 			if os.IsPermission(err) {
 				fmt.Fprintln(os.Stderr, "Windows guest port unavailable: access denied")
 			} else {

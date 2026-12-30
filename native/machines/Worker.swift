@@ -1,6 +1,21 @@
 import AppKit
 import Virtualization
 
+struct VMShutdownLatch {
+    private(set) var pending = false
+
+    mutating func request(_ deliver: () throws -> Void) rethrows {
+        guard !pending else { return }
+        try deliver()
+        pending = true
+    }
+
+    mutating func observe(_ state: VZVirtualMachine.State?, disconnected: Bool) {
+        // Only a confirmed interactive pause can rearm the power button.
+        if state == .paused && !disconnected { pending = false }
+    }
+}
+
 @MainActor
 final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcurrency VZVirtualMachineDelegate {
     static let shared = Worker()
@@ -9,7 +24,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
     private var window: NSWindow?
     private var showOnStart = true
     private var disconnected = false
-    private var shutdownRequested = false
+    private var shutdown = VMShutdownLatch()
     private var forceDue = false
     private var finished = false
     private var publication: GuestPublication?
@@ -116,6 +131,8 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
     #endif
 
     private func boot(_ guest: VZVirtualMachine) {
+        do { try machine?.selectedMedia?.check() }
+        catch { return finish(error.localizedDescription) }
         guest.start { result in
             switch result {
             case .failure(let error):
@@ -211,7 +228,9 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         }
         #endif
         let state: String
-        switch vm?.state {
+        let observed = vm?.state
+        shutdown.observe(observed, disconnected: disconnected)
+        switch observed {
         case nil, .starting: state = "starting"
         case .running: state = "running"
         case .pausing: state = "pausing"
@@ -223,7 +242,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         default: return finish("Unexpected virtual machine state.")
         }
         #if SURFACE_KIT
-        let active = state == "running" && !shutdownRequested && !forceDue ? applicationWindow : nil
+        let active = state == "running" && !shutdown.pending && !forceDue ? applicationWindow : nil
         let offer = active?.ticket
         let phase = active?.phase
         let counters = meter.counters(phase: phase)
@@ -243,10 +262,11 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         let retry: UInt64? = nil
         #endif
         ProtocolIO.report(state, message, console: visible,
-                          shutdownRequested: shutdownRequested && state == "running", guestCatalog: catalog,
+                          shutdownRequested: shutdown.pending && state == "running", guestCatalog: catalog,
                           viewerOffer: offer, viewerPhase: phase, viewerRound: round,
                           viewerCounters: counters,
-                          viewerNotice: viewerNotice, viewerRetryRound: retry)
+                          viewerNotice: viewerNotice, viewerRetryRound: retry,
+                          media: machine?.selectedMedia?.mode)
     }
 
     func command(_ command: String) {
@@ -270,7 +290,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
         case "status": status()
         #if SURFACE_KIT
         case _ where command.hasPrefix("viewer-start ") || command.hasPrefix("viewer-skip "):
-            guard vm?.state == .running, !shutdownRequested, !forceDue,
+            guard vm?.state == .running, !shutdown.pending, !forceDue,
                   applicationWindow?.decide(command) == true else {
                 if vm?.state != .running, let launch = applicationWindow, let ticket = launch.ticket,
                    command == "viewer-start " + ticket || command == "viewer-skip " + ticket {
@@ -284,7 +304,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
             let request = UInt64(command.dropFirst("viewer-rearm ".count))
                 .flatMap { command == "viewer-rearm \($0)" && $0 > 0 ? $0 : nil }
             guard let launch = applicationWindow, vm?.state == .running,
-                  !shutdownRequested, !forceDue else {
+                  !shutdown.pending, !forceDue else {
                 if vm?.state != .running, let launch = applicationWindow, launch.phase == "released",
                    request == launch.round {
                     pausedRequest = (launch.round, "released")
@@ -312,13 +332,12 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
             window?.orderOut(nil)
             status()
         case "pause" where vm?.canPause == true:
-            shutdownRequested = false
             vm?.pause(completionHandler: completed)
             status()
         case "resume" where vm?.canResume == true:
             vm?.resume(completionHandler: completed)
             status()
-        case "shutdown" where vm?.canRequestStop == true:
+        case "shutdown" where shutdown.pending || vm?.canRequestStop == true:
             requestShutdown()
         case "force" where vm?.canStop == true:
             forceStop()
@@ -333,11 +352,9 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
     }
 
     private func requestShutdown() {
+        guard let vm else { return }
         do {
-            try vm?.requestStop()
-            // Power-button delivery is not a shutdown acknowledgement. Keep
-            // the request visible across console visibility changes.
-            shutdownRequested = true
+            try shutdown.request { try vm.requestStop() }
             status()
         } catch {
             status(error.localizedDescription)
@@ -345,7 +362,6 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
     }
 
     private func forceStop() {
-        shutdownRequested = false
         forceDue = false
         vm?.stop { error in self.status(error?.localizedDescription) }
         status()
@@ -389,6 +405,8 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
             return
         }
         #endif
+        // Keep the original exit grace period even if canRequestStop has changed.
+        if !forceDue && shutdown.pending { return }
         if !forceDue && vm.canRequestStop {
             requestShutdown()
         } else if vm.canStop {

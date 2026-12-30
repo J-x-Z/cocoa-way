@@ -1,3 +1,5 @@
+#![cfg(feature = "std")]
+
 use cocoa_way_core::{
     Format, Key, Size, Source,
     raster::{Change, Channel, Popup, Receiver},

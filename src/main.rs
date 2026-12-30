@@ -23,6 +23,8 @@ mod container_mode;
 mod container_sessions;
 mod control_api;
 mod control_protocol;
+mod game_preview;
+mod game_session;
 mod desktop_background;
 mod diagnostics;
 mod display_link;
@@ -4001,10 +4003,12 @@ fn create_event_handler(
     )
     .map_err(|error| format!("Cocoa-Way input initialization failed: {error}"))?;
     state.latency_trace = latency_trace;
-    let clipboard_proxy = event_proxy.clone();
-    state.set_host_clipboard_waker(std::sync::Arc::new(move || {
-        let _ = clipboard_proxy.send_event(());
-    }));
+    if state.host_clipboard_enabled() {
+        let clipboard_proxy = event_proxy.clone();
+        state.set_host_clipboard_waker(std::sync::Arc::new(move || {
+            let _ = clipboard_proxy.send_event(());
+        }));
+    }
     let initial_size = renderer.window.inner_size();
     let (initial_width, initial_height) = layout::sanitize_logical_size(
         f64::from(initial_size.width),
@@ -6945,7 +6949,9 @@ fn create_event_handler(
                     }
                 }
                 if now >= next_maintenance {
-                    state.poll_host_clipboard();
+                    if state.host_clipboard_enabled() {
+                        state.poll_host_clipboard();
+                    }
                     reap_classic_connections(&mut active_classic_connections);
                     let previous_active_count = active_container_sessions.len();
                     reap_exited_managed_displays(
@@ -7000,6 +7006,7 @@ fn create_event_handler(
                     let redraw_delta = perf_redraws.saturating_sub(perf_last_redraws);
                     let commit_delta = state.commit_counter.saturating_sub(perf_last_commits);
                     render_progress.surface_commits = state.commit_counter;
+                    render_progress.surface_upload = Some(metal_renderer::upload::transfers());
                     container_mode::record_performance_snapshot(
                         redraw_delta as f64 / elapsed,
                         commit_delta as f64 / elapsed,

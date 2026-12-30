@@ -285,7 +285,12 @@ impl Pair {
     }
 
     fn rejected(mut self, interface: &str, code: u32) {
+        assert!(self.provider.protocol_error().is_none());
         assert_eq!(self.dispatch(), Turn::ProtocolError);
+        let diagnostic = self.provider.protocol_error().unwrap();
+        assert!(diagnostic.starts_with(&format!("{interface}@")));
+        assert!(diagnostic.contains(&format!(" code={code}: ")));
+        assert!(!diagnostic.contains(['\n', '\r']));
         let _ = self.conn.prepare_read().unwrap().read();
         let err = self.conn.protocol_error().expect("wire protocol error");
         assert_eq!((err.object_interface.as_str(), err.code), (interface, code));

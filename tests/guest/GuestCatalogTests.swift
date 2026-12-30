@@ -15,10 +15,14 @@ enum GuestCatalogTests {
     static let statusRequest = line(#"{"v":1,"id":2,"method":"status"}"#)
     static let listRequest = line(#"{"v":1,"id":3,"method":"apps.list"}"#)
     static let graphicsRequest = line(#"{"v":1,"id":4,"method":"status","diagnostics":"graphics"}"#)
+    static let d3d12Request = line(#"{"v":1,"id":4,"method":"status","diagnostics":"graphics_d3d12"}"#)
     static let armWindows = windows.replacingOccurrences(of: "amd64", with: "arm64")
     static let adapter = #"{"index":0,"kind":"candidate","vendor_id":65535,"device_id":4294967295,"driver_version":"32.0.1.65535","device_test":"11_1"}"#
     static let graphics = #"{"execution":"native","dxgi":true,"d3d11":true,"compiler_47":true,"enumeration":"complete","adapters":[\#(adapter)]}"#
     static let queried = #"{"v":1,"id":4,"result":{"os":"windows","arch":"arm64","graphics":\#(graphics)}}"#
+    static let adapter12 = adapter.replacingOccurrences(of: #""11_1""#, with: #""11_1","d3d12_test":"created""#)
+    static let queried12 = queried.replacingOccurrences(of: adapter, with: adapter12)
+        .replacingOccurrences(of: #""d3d11":true"#, with: #""d3d11":true,"d3d12":true"#)
     static let oldAgent = #"{"v":1,"id":0,"error":"invalid_request"}"#
 
     static func line(_ text: String) -> Data { Data((text + "\n").utf8) }
@@ -195,6 +199,63 @@ enum GuestCatalogTests {
         try rejects(.invalidReply, client.receive(line(queried.replacingOccurrences(of: #""id":4"#, with: #""id":2"#))))
     }
 
+    static func d3d12Schema() throws {
+        let baseline = Client.Status(os: .windows, arch: .arm64)
+        func decode(_ reply: String) throws -> GuestGraphics? {
+            try GuestGraphics.decode(Data(reply.utf8), matching: baseline, query: .graphicsD3D12)
+        }
+        let good = try decode(queried12)
+        try check(good?.d3d12 == true && good?.adapters.first?.d3d12Test == .created)
+        try check(decode(oldAgent) == nil)
+        try rejects(.invalidReply, decode(queried))
+        for mixed in [queried12, queried12.replacingOccurrences(of: adapter12, with: adapter),
+                      queried.replacingOccurrences(of: adapter, with: adapter12),
+                      queried.replacingOccurrences(of: #""11_1""#, with: #""11_1","d3d12_hresult":"0x80004005""#)] {
+            try rejects(.invalidReply, GuestGraphics.decode(Data(mixed.utf8), matching: baseline))
+        }
+        try rejects(.invalidReply, Client.decodeStatus(Data(queried12.replacingOccurrences(
+            of: #""id":4"#, with: #""id":2"#).utf8)))
+        for (key, replacement) in [
+            (#","d3d12":true"#, ""), (#""d3d12":true"#, #""d3d12":1"#),
+            (#""d3d12":true"#, #""d3d12":true,"d3d12":true"#),
+            (#","d3d12_test":"created""#, ""), ("created", "11_1"), ("created", "not_tested"),
+            ("created", "failed"), (#""created""#, #""created","d3d12_hresult":"0x80004005""#),
+            (#""created""#, #""invalid_result","d3d12_hresult":"0x80004005""#),
+            (#""created""#, #""failed","hresult":"0x80004005""#),
+            (#""d3d12":true"#, #""d3d12":false"#), ("11_1", "not_tested")
+        ] {
+            try rejects(.invalidReply, decode(queried12.replacingOccurrences(of: key, with: replacement)))
+        }
+        let only12 = queried12.replacingOccurrences(of: #""d3d11":true"#, with: #""d3d11":false"#)
+            .replacingOccurrences(of: "11_1", with: "not_tested")
+        try check(decode(only12)?.adapters.first?.d3d12Test == .created)
+        for (key, replacement) in [("native", "emulated"), ("native", "unknown"), ("candidate", "software")] {
+            let skipped = only12.replacingOccurrences(of: key, with: replacement)
+            try rejects(.invalidReply, decode(skipped))
+            try check(decode(skipped.replacingOccurrences(of: "created", with: "not_tested")) != nil)
+        }
+
+        let failed = adapter12.replacingOccurrences(of: #""11_1""#, with: #""failed","hresult":"0x887a0004""#)
+            .replacingOccurrences(of: #""created""#, with: #""failed","d3d12_hresult":"0x80004005""#)
+        let single = queried12.replacingOccurrences(of: adapter12, with: failed)
+        for code in ["0x00000000", "0x7fffffff", "0x8000FFFF", "0X80004005", "0x8004005", "0x100000000"] {
+            try rejects(.invalidReply, decode(single.replacingOccurrences(of: "0x80004005", with: code)))
+        }
+        let entries = (0...7).map { failed.replacingOccurrences(of: #""index":0"#, with: #""index":\#($0)"#) }
+        let limited = queried12.replacingOccurrences(of: "complete", with: "limited")
+        let full = limited.replacingOccurrences(of: adapter12, with: entries.joined(separator: ","))
+        let data = Data(full.utf8)
+        try check(Client.memberCount(data, graphics: true, d3d12: true) == 85)
+        try rejects(.invalidReply, Client.memberCount(data, graphics: true))
+        let overflow = full.replacingOccurrences(of: #""v":1"#, with: #""v":1,"extra":true"#)
+        try rejects(.invalidReply, Client.memberCount(Data(overflow.utf8), graphics: true, d3d12: true))
+        let last = try decode(full)?.adapters.last
+        try check(last?.index == 7 && last?.hresult == "0x887a0004" && last?.d3d12HResult == "0x80004005")
+        try rejects(.invalidReply, decode(full.replacingOccurrences(of: "limited", with: "complete")))
+        let nine = (0...8).map { adapter12.replacingOccurrences(of: #""index":0"#, with: #""index":\#($0)"#) }
+        try rejects(.invalidReply, decode(limited.replacingOccurrences(of: adapter12, with: nine.joined(separator: ","))))
+    }
+
     enum PublicationCase: CaseIterable {
         case badMarker, malformed, extra, wrongOS, stopped, success
     }
@@ -272,7 +333,7 @@ enum GuestCatalogTests {
     }
 
     enum DiagnosticCase: CaseIterable {
-        case ordinary, linux, success, legacy, malformed, timeout, cancelled, eof
+        case ordinary, linux, success, d3d12, legacy, malformed, timeout, cancelled, eof
     }
 
     @MainActor
@@ -285,8 +346,9 @@ enum GuestCatalogTests {
         let replies = split ? fromAgent.fileHandleForWriting : channel.device
         let reader = split ? fromAgent.fileHandleForReading : channel.host
         let writer = split ? toAgent.fileHandleForWriting : channel.host
+        let extended = scenario == .d3d12
         let session = try GuestDiagnostics(reading: reader, writing: writer,
-                                           timeoutMS: scenario == .timeout ? 150 : 2_000)
+                                           timeoutMS: scenario == .timeout ? 150 : 2_000, windowsVirtio: extended)
         defer { session.stop() }
         let fd = requests.fileDescriptor
         try check(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0)
@@ -311,6 +373,7 @@ enum GuestCatalogTests {
 
         try check(readRequest().isEmpty)
         let initial = Task { try await session.status() }
+        if extended { try replies.write(contentsOf: line("CW_WINDOWS_D3D12_V1")) }
         try await expect(helloRequest)
         try replies.write(contentsOf: line(hello.replacingOccurrences(of: #","apps.list""#, with: "")))
         try await expect(statusRequest)
@@ -326,14 +389,15 @@ enum GuestCatalogTests {
         }
 
         let probe = Task { try await session.graphics() }
-        try await expect(graphicsRequest)
+        try await expect(extended ? d3d12Request : graphicsRequest)
         switch scenario {
-        case .success:
-            try replies.write(contentsOf: Data(queried.utf8))
+        case .success, .d3d12:
+            try replies.write(contentsOf: Data((extended ? queried12 : queried).utf8))
             try replies.write(contentsOf: Data([13, 10]))
             let value = try await probe.value
             let cached = try await session.graphics()
             try check(value?.adapters.first?.vendorID == 65535 && value == cached)
+            try check(value?.d3d12 == (extended ? true : nil))
         case .legacy:
             try replies.write(contentsOf: line(oldAgent))
             let value = try await probe.value
@@ -369,8 +433,28 @@ enum GuestCatalogTests {
 
     @MainActor
     static func localReport(windowsVirtio: Bool) async throws {
-        let session = try windowsVirtio ? GuestDiagnostics(windowsVirtioPort: .standardInput)
-                                       : GuestDiagnostics(port: .standardInput)
+        if windowsVirtio {
+            // Drive the same incremental reader as the panel worker. The
+            // standalone tester has no QMP loop, so also bound initial silence.
+            let probe = try WindowsPortProbe(host: .standardInput)
+            var endpoint = pollfd(fd: probe.fd, events: Int16(POLLIN), revents: 0)
+            let end = DispatchTime.now() + 30
+            while DispatchTime.now() < end {
+                let count = poll(&endpoint, 1, 100)
+                if count < 0 && errno == EINTR { continue }
+                guard count >= 0 else { break }
+                if probe.advance(readable: count > 0) { break }
+            }
+            guard let result = probe.result, result != .unavailable else {
+                throw GuestDiagnostics.WindowsPortError.unavailable
+            }
+            let report = LocalReport(os: "windows", arch: "arm64",
+                                     diagnostic: probe.graphics == nil ? "unavailable" : "reported",
+                                     graphics: probe.graphics)
+            print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+            return
+        }
+        let session = try GuestDiagnostics(port: .standardInput)
         defer { session.stop() }
         let status = try await session.status()
         let graphics: GuestGraphics?
@@ -406,6 +490,7 @@ enum GuestCatalogTests {
         try catalog()
         print("PASS GuestCatalog: read-only exchange, framing, schema, status and catalog bounds")
         try graphicsSchema()
+        try d3d12Schema()
         for scenario in DiagnosticCase.allCases { try await diagnostics(scenario) }
         print("PASS GuestDiagnostics: explicit graphics, schema, pipes, legacy, timeout, cancellation and EOF")
         try await windowsPort()

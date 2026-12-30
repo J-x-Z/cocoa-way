@@ -1,0 +1,125 @@
+// CWN1 host and guest snapshots are local, naturally aligned and private
+// to one queue. A queued copy is NOT a reusable buffer or a displayed frame.
+#![no_std]
+
+struct Packet {
+    version:u32, op:u16, phase:u16, session:u64, generation:u64,
+    serial:u64, retired:u64, width:u32, height:u32, format:u32,
+    index:u16, sync:u16, epoch:u32, error:u32
+}
+
+// The low bits of the optional rebind grant name exact width/height pairs.
+fn extent_bit(width:u32, height:u32)->u32 {
+    if width==960 && height==540 {return 1;}
+    if width==1024 && height==768 {return 2;}
+    if width==1280 && height==720 {return 4;}
+    if width==1280 && height==800 {return 8;}
+    if width==1600 && height==900 {return 16;}
+    return if width==1920 && height==1080 {32} else {0};
+}
+
+// Return the only transition the caller may commit. No pointer escapes.
+#[no_mangle]
+pub fn cw_cwn_ack_v1(sent:*Packet, reply:*Packet, offer:u32, retiring:u32)->u32 {
+    let events:bool=offer==10 || offer==11;
+    if (offer!=1 && offer!=9 && !events) || retiring>1 ||
+       sent.version!=1 || sent.phase!=0 || sent.error!=0 || sent.retired!=0 ||
+       sent.session==0 || sent.generation==0 || sent.epoch==0 ||
+       extent_bit(sent.width,sent.height)==0 || sent.format!=28 ||
+       sent.index>=2 || sent.sync>1 || sent.op<1 || sent.op>4 ||
+       (sent.op!=2 && (sent.sync!=0 || retiring!=0)) ||
+       (sent.op>=3 && sent.index!=0) || (sent.op==2 && sent.serial==0) {
+        return 0;
+    }
+    if reply.version!=sent.version || reply.op!=sent.op || reply.session!=sent.session ||
+       reply.generation!=sent.generation || reply.epoch!=sent.epoch ||
+       reply.serial!=sent.serial || reply.index!=sent.index || reply.sync!=sent.sync ||
+       reply.width!=sent.width || reply.height!=sent.height || reply.format!=sent.format ||
+       reply.retired>sent.serial {return 0;}
+    if reply.phase==7 || reply.error!=0 {return 5;}
+    let complete:bool=reply.retired==sent.serial;
+    if sent.op==1 {
+        if reply.phase==2 && complete {return 1;}
+        return 0;
+    }
+    if sent.op==2 {
+        if reply.phase==4 && complete {return 2;}
+        if reply.retired!=sent.serial-1 {return 0;}
+        // In paced mode, hold a sync present at the caller rather than
+        // recording the next frame against a full display queue.
+        if reply.phase==3 && retiring==0 && !(offer==11 && sent.sync==1) {return 3;}
+        if reply.phase==3 || (reply.phase==8 && retiring==0 && offer!=9) {
+            return if events {6} else {4};
+        }
+        return 0;
+    }
+    if !complete {return 0;}
+    if reply.phase==6 {return 1;}
+    if reply.phase==5 {return if events {6} else {4};}
+    return 0;
+}
+
+// Return a validated command, or zero. The caller supplies snapshots owned
+// by one ring and applies native object checks before publishing a reply.
+fn request(last:*Packet, next:*Packet, epoch:u32, bound:u32, lane:u32, modes:u32)->u32 {
+    if epoch==0 || last.session==0 || last.generation==0 || last.phase==7 ||
+       last.phase==5 || last.retired!=last.serial || last.serial==0xffffffffffffffff ||
+       next.version!=1 || next.phase!=0 || next.retired!=0 || next.error!=0 ||
+       next.session!=last.session || next.generation!=last.generation ||
+       next.epoch!=epoch || next.format!=28 { return 0; }
+    let bit:u32=extent_bit(next.width,next.height);
+    if bit==0 || (modes!=0 && (modes>63 || (modes & bit)==0)) { return 0; }
+    if (next.width!=last.width || next.height!=last.height) &&
+       (next.op!=3 || (modes & extent_bit(last.width,last.height))==0) {
+        return 0;
+    }
+    if next.op==2 {
+        if bound!=2 || lane>=2 || (next.index as u32)!=lane || next.sync>1 ||
+           last.serial>=0xfffffffffffffffe || next.serial!=last.serial+1 { return 0; }
+        return 2;
+    }
+    if next.serial!=last.serial || next.sync!=0 { return 0; }
+    if next.op==1 {
+        return if bound<2 && (next.index as u32)==bound {1} else {0};
+    }
+    if bound!=2 || next.index!=0 { return 0; }
+    if next.op==3 && epoch!=0xffffffff { return 3; }
+    return if next.op==4 {4} else {0};
+}
+
+// Old entry points never authorize a change of extent.
+#[no_mangle]
+pub fn cw_cwn_request_v1(last:*Packet, next:*Packet, epoch:u32, bound:u32, lane:u32)->u32 {
+    return request(last,next,epoch,bound,lane,0);
+}
+
+#[no_mangle]
+pub fn cw_cwn_plan_v1(last:*Packet, next:*Packet, epoch:u32, bound:u32,
+                      lane:u32, fixed:u64)->u32 {
+    return cw_cwn_plan_modes_v1(last,next,epoch,bound,lane,fixed,0);
+}
+
+// Both fixed and modes come from the owner, never from the request.
+#[no_mangle]
+pub fn cw_cwn_plan_modes_v1(last:*Packet, next:*Packet, epoch:u32, bound:u32,
+                            lane:u32, fixed:u64, modes:u32)->u32 {
+    if fixed!=0 && (modes!=0 || fixed==0xffffffffffffffff || epoch!=1 || next.op==3 ||
+       next.serial>fixed || (next.op==4 && next.serial!=fixed)) {return 0;}
+    return request(last,next,epoch,bound,lane,modes);
+}
+
+// The producer cannot switch between copies and borrowed images within
+// an epoch. BIND restarts at lane zero, but PRESENT serials never reset.
+// Subtract only after ordering checks, including the final empty epoch.
+#[no_mangle]
+pub fn cw_cwn_retire_v1(previous:u64, serial:u64, epochs:u32, epoch:u32,
+                         lane0:u64, lane1:u64, copied:u64)->u32 {
+    if epochs==0xffffffff || epoch!=epochs+1 || serial<previous ||
+       serial==0xffffffffffffffff { return 0; }
+    let n:u64=serial-previous;
+    if copied!=0 {
+        return if copied==n && lane0==0 && lane1==0 {1} else {0};
+    }
+    let pairs:u64=n>>1;
+    return if lane0==n-pairs && lane1==pairs {1} else {0};
+}

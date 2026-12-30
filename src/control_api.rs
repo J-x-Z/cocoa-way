@@ -826,6 +826,8 @@ fn feature_matrix_snapshot() -> Value {
             "virtual_machines": {"backend":"Virtualization.framework","requires":"macOS 13+ on a supported Mac",
                 "guest":"host-native Linux","providers":["linux","macos","windows-hvf","windows-tcg"],
                 "backends":["Virtualization.framework","QEMU HVF","QEMU TCG"], "experimental":["windows-hvf","windows-tcg"],
+                "data_iso":{"action":"Start + Data ISO…","read_only":true,"scope":"one disk boot","probe":"limits.data_iso","mcp_can_attach":false},
+                "installer_once":{"action":"Boot from Another Installer…","probe":"limits.installer_once","requires_local_confirmation":true,"mcp_can_attach":false},
                 "guide":"machine-plan", "container_runtime_required":false, "inventory":"machines", "lifecycle":"GUI only"},
             "apple_container": ["system", "containers", "images", "volumes"],
             "docker": ["contexts", "containers", "images"],

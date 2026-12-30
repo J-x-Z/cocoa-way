@@ -6,4 +6,7 @@ publish = false
 license = "GPL-3.0-only"
 
 [features]
-app-slot = []
+default = ["std"]
+std = []
+app-slot = ["std"]
+frame-lease = ["std"]

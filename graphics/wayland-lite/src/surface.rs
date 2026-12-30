@@ -137,10 +137,11 @@ impl Surface {
         &mut self,
         surface: &WlSurface,
         serial: &mut u32,
-        standalone: bool,
+        tree: Option<&crate::subsurface::Tree>,
         seat: Option<&mut crate::seat::Seat>,
         capture: &mut crate::Capture,
     ) -> Result<Option<Event>, ()> {
+        let standalone = tree.is_none();
         let mut event = None;
         let damage = std::mem::take(&mut self.damage);
         let detaching = self.attachment.as_ref().is_some_and(|a| a.buffer.is_none());
@@ -178,24 +179,30 @@ impl Surface {
                 self.scale,
                 self.transform,
             )?;
-            // The retained tree handles cropped damage as a full capture.
             let damage = damage.resolve(width, height, self.scale, self.transform);
             let layout = (width, height, buffer.format);
-            // Cached layers outlive the last acknowledged wire image.
-            // Use normal SHM reuse and accounting, never a wire-relative delta.
-            let can_diff =
-                standalone && !self.cursor_role && self.current == Some(layout) && offset == (0, 0);
+            let stable = !self.cursor_role && self.current == Some(layout) && offset == (0, 0);
             // Bound the number of short preads for narrow, tall updates.
             let crop = damage.filter(|d| {
-                can_diff
+                stable
                     && (d.width != width || d.height != height)
                     && (d.width == width || d.height <= 16)
+                    && tree.is_none_or(|tree| {
+                        self.shell.is_some()
+                            && self.view.is_none()
+                            && self.transform == Transform::default()
+                            && self.geometry == (self.scale, self.transform)
+                            && tree.can_patch_root(self.key)
+                    })
                     && capture
                         .allow_patch
                         .as_ref()
                         .is_some_and(|allow| allow(self.key, *d))
             });
-            let full = can_diff && damage.is_none_or(|d| d.width == width && d.height == height);
+            // A retained source is not a loan of the acknowledged wire image.
+            let full = standalone
+                && stable
+                && damage.is_none_or(|d| d.width == width && d.height == height);
             let Ok((pixels, plan)) = capture.snapshot(self.key, buffer, crop, full) else {
                 buffer.read_error();
                 return Err(());
@@ -430,12 +437,15 @@ impl Dispatch<WlSurface, ()> for State {
                 } else {
                     s
                 };
-                let managed =
-                    state.tree.is_some() && (!s.cursor_role || state.preferred_120.is_some());
+                let tree = state
+                    .tree
+                    .as_ref()
+                    .filter(|_| !s.cursor_role || state.preferred_120.is_some());
+                let managed = tree.is_some();
                 let Ok(event) = s.commit(
                     surface,
                     &mut state.serial,
-                    !managed,
+                    tree,
                     state.seat.as_mut(),
                     &mut state.capture,
                 ) else {

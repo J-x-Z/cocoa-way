@@ -22,6 +22,8 @@ mod menu;
 mod menu_check;
 mod metrics;
 mod pair;
+#[cfg(feature = "panel-lab")]
+mod panel_lab;
 mod png_clip;
 mod pointer;
 mod qt_check;
@@ -62,6 +64,8 @@ fn unchanged(old: Commit, c: Commit, damage: &Damage) -> bool {
 
 enum Notice {
     Cursor,
+    #[cfg(feature = "panel-lab")]
+    PanelReady(panel_lab::Ready),
     Clipboard(Option<cocoa_way_core::clipboard::Reply>),
     Drawable(Key, u64, u64, f64, Option<usize>, Size),
     Image(Update),
@@ -90,6 +94,7 @@ struct ApplicationWindow {
     commit: Commit,
     pointer: pointer::Local,
     title: &'static str,
+    capture_outcome: Option<capture::Outcome>,
 }
 
 #[derive(Default)]
@@ -154,8 +159,11 @@ struct Viewer {
     windows: BTreeMap<Key, ApplicationWindow>,
     seat: Seat,
     grab: Option<capture::Capture>,
+    session_zh: Option<bool>,
     check: Option<check::Check>,
     receipt: Option<receipt::Report>,
+    #[cfg(feature = "panel-lab")]
+    gate: Option<panel_lab::Gate>,
     clipboard: Option<clipboard::Exchange>,
     deadline: Option<Instant>,
     end: Option<(u64, u64)>,
@@ -186,14 +194,40 @@ fn suggestion(backing: Size, scale: f64, guest_scale_120: u32) -> Option<Size> {
 }
 
 impl Viewer {
+    fn panel_lab(&self) -> bool {
+        #[cfg(feature = "panel-lab")]
+        {
+            self.gate.is_some()
+        }
+        #[cfg(not(feature = "panel-lab"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "panel-lab")]
+    fn finish_panel(&mut self) -> io::Result<()> {
+        if let Some(gate) = &mut self.gate {
+            gate.close(|key| {
+                if self.end.is_some() || self.windows.len() != 1 || !self.windows.contains_key(&key)
+                {
+                    return Err(Error::other("desktop lab root unavailable"));
+                }
+                self.input.action(key, WindowAction::Close)
+            })?;
+        }
+        Ok(())
+    }
+
     fn refresh_pointer(&mut self) {
         for (&key, window) in &mut self.windows {
-            let captured = self.grab.as_ref().is_some_and(|g| g.key == key);
             let mut title = capture::title(
+                self.session_zh,
                 self.check.is_none()
                     && window.view.menus.top_grab().is_none()
                     && self.seat.requested(key),
-                captured,
+                self.grab.as_ref().filter(|g| g.key == key),
+                &mut window.capture_outcome,
             );
             if title == capture::TITLE
                 && self.seat.owner == Some(key)
@@ -221,6 +255,14 @@ impl Viewer {
 
     fn handle(&mut self, el: &ActiveEventLoop, msg: Notice) -> io::Result<()> {
         match msg {
+            #[cfg(feature = "panel-lab")]
+            Notice::PanelReady(ready) => {
+                self.gate
+                    .as_mut()
+                    .ok_or_else(|| Error::other("unexpected desktop lab message"))?
+                    .ready(ready)?;
+                self.finish_panel()?;
+            }
             Notice::ModeChanged(key) => {
                 if self.end.is_none()
                     && let Some(w) = self.windows.get_mut(&key)
@@ -243,6 +285,11 @@ impl Viewer {
                 if !zero {
                     if let Some(window) = self.windows.get_mut(&key) {
                         window.view.shown(revision);
+                        #[cfg(feature = "panel-lab")]
+                        if let Some(gate) = &mut self.gate {
+                            gate.shown(key, serial, time)?;
+                            self.finish_panel()?;
+                        }
                     }
                     if self.check.as_ref().is_some_and(|q| q.menu.is_some()) {
                         return self.menu_presented(key, revision);
@@ -333,9 +380,13 @@ impl Viewer {
                 if let Some(report) = &mut self.receipt {
                     image.marker = report.observe(&image);
                 }
-                let check = self.check.is_some();
+                let check = self.check.is_some() || self.panel_lab();
                 let created = !self.windows.contains_key(&c.surface);
                 if created {
+                    #[cfg(feature = "panel-lab")]
+                    if let Some(gate) = &mut self.gate {
+                        gate.map(c.surface)?;
+                    }
                     if self.windows.len() >= MAX_WINDOWS {
                         return Err(Error::other("window capacity exceeded"));
                     }
@@ -394,6 +445,7 @@ impl Viewer {
                             commit: c,
                             pointer: pointer::Local::default(),
                             title: capture::TITLE,
+                            capture_outcome: None,
                         },
                     );
                 }
@@ -436,7 +488,7 @@ impl Viewer {
                         c.logical.h as i32 * 2 / 3,
                     )?;
                 } else if created && !check && window.view.window.has_focus() {
-                    self.release_pointer(false)?;
+                    self.release_with(false, capture::Outcome::FocusLost)?;
                     self.route_event(c.surface, &WindowEvent::Focused(true))?;
                 }
                 if let Some(game) = self.check.as_mut().and_then(|qa| qa.game.as_mut()) {
@@ -464,6 +516,10 @@ impl Viewer {
                     self.seat.remove(target);
                 }
                 if let Some(mut window) = self.windows.remove(&key) {
+                    #[cfg(feature = "panel-lab")]
+                    if let Some(gate) = &self.gate {
+                        gate.finish()?;
+                    }
                     window.pointer.reset(&window.view.window);
                     window.view.hide()?;
                     if let Some(qa) = &mut self.check {
@@ -490,7 +546,13 @@ impl Viewer {
         else {
             return Ok(());
         };
-        if self.check.is_none() && self.end.is_none() && self.intercept(key, &event)? {
+        let lab = self.panel_lab();
+        if lab && matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+            return Err(Error::other(
+                "desktop lab interrupted by local window closure",
+            ));
+        }
+        if !lab && self.check.is_none() && self.end.is_none() && self.intercept(key, &event)? {
             return Ok(());
         }
         if self.check.is_none()
@@ -538,7 +600,7 @@ impl Viewer {
             self.seat.controls.invalidate_hit();
             self.refresh_pointer();
         }
-        if self.check.is_none() && self.end.is_none() {
+        if !lab && self.check.is_none() && self.end.is_none() {
             self.route_event(key, &event)?;
         }
         let w = self.windows.get_mut(&key).unwrap();
@@ -567,7 +629,8 @@ impl Viewer {
                     && self.end.is_none()
                 {
                     observer.update(&self.input, v, c, changed)?;
-                } else if self.check.is_none()
+                } else if !lab
+                    && self.check.is_none()
                     && self.end.is_none()
                     && changed
                     && let Some(size) = suggestion(v.size, v.window.scale_factor(), c.scale_120)
@@ -582,7 +645,12 @@ impl Viewer {
                 v.occlusion(hidden)
             }
             WindowEvent::RedrawRequested => {
-                let ticket = self.check.as_ref().map(check::Check::next_ticket);
+                // Ask for a positive drawable notice only for a verification run.
+                let ticket = self
+                    .check
+                    .as_ref()
+                    .map(check::Check::next_ticket)
+                    .or(lab.then_some(0));
                 let start = self
                     .check
                     .as_ref()
@@ -665,7 +733,7 @@ impl Viewer {
                     wait(Some(end));
                     return Ok(());
                 }
-                self.release_pointer(true)?;
+                self.release_with(true, capture::Outcome::TimedOut)?;
             }
             wait(None);
             return Ok(());
@@ -720,7 +788,7 @@ impl ApplicationHandler<Notice> for Viewer {
             let fixed = self.check.as_ref().is_some_and(check::Check::fixed_size);
             self.first_window = View::hidden(
                 el,
-                self.check.is_some(),
+                self.check.is_some() || self.panel_lab(),
                 fixed.then_some(40.),
                 winit::dpi::LogicalSize::new(800., 600.),
             )
@@ -780,11 +848,34 @@ impl ApplicationHandler<Notice> for Viewer {
 fn main() -> io::Result<()> {
     let entered = objc2_quartz_core::CACurrentMediaTime();
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // The private long-session projection validates and strips this suffix
+    // before receipt parsing. Do not extend the stock viewer argument grammar.
+    let local_session = args.last().is_some_and(|arg| arg == "--gamepad");
+    #[cfg(feature = "panel-lab")]
+    let (args, mode) = panel_lab::parse(&args)?;
+    #[cfg(feature = "panel-lab")]
+    let lab = mode.is_some();
+    #[cfg(not(feature = "panel-lab"))]
+    let lab = false;
     let (args, receipt) = receipt::parse(&args);
+    #[cfg(feature = "panel-lab")]
+    let receipt = receipt.map(|mut report| {
+        if mode == Some(panel_lab::Mode::NativeApp) {
+            report.track_native();
+        }
+        report
+    });
     let demand = args.last().is_some_and(|s| s == "--on-demand");
     let args = &args[..args.len() - usize::from(demand)];
     if demand && args == ["--check-game-receive", "--pointer"] {
-        return game_check::receive(Ports::inherit(true, true, false, false, false)?);
+        return game_check::receive(Ports::inherit(
+            true,
+            true,
+            false,
+            false,
+            #[cfg(feature = "app-slot")]
+            None,
+        )?);
     }
     let metrics = args.last().is_some_and(|s| s == "--metrics");
     let args = &args[..args.len() - usize::from(metrics)];
@@ -822,17 +913,32 @@ fn main() -> io::Result<()> {
         }
     };
     let cube = cube_check::mode(&args[0]);
-    let slot = cube.is_some_and(|(slot, _)| slot);
     if cube.is_some() {
         let _ = cube_check::OPEN.set(entered);
     }
+    let check = qa.then(|| check::Check::new(&args[0], demand));
+    let game = check.as_ref().and_then(|qa| qa.game.as_ref());
+    #[cfg(feature = "app-slot")]
+    let slot = if cube.is_some_and(|(slot, _)| slot) {
+        Some(app_slot::Host::Cube)
+    } else {
+        game.and_then(|g| g.snapshots.clone())
+            .map(app_slot::Host::Game)
+    };
     let outlet = metrics.then(metrics::Outlet::inherit).transpose()?;
-    let mut ports = Ports::inherit(args[0] != "run-fds", pointer, text, png, slot)?;
+    let mut ports = Ports::inherit(
+        args[0] != "run-fds",
+        pointer,
+        text,
+        png,
+        #[cfg(feature = "app-slot")]
+        slot,
+    )?;
     if qa && demand {
         println!("CW_VIEWER_DEMAND 1");
     }
     let mut builder = EventLoop::<Notice>::with_user_event();
-    if qa {
+    if qa || lab {
         builder
             .with_activation_policy(ActivationPolicy::Accessory)
             .with_default_menu(false)
@@ -842,6 +948,15 @@ fn main() -> io::Result<()> {
     el.set_control_flow(ControlFlow::Wait);
     let panel = ports.send_panel_mode(qa)?;
     let proxy = door::Proxy::AppKit(el.create_proxy());
+    #[cfg(feature = "panel-lab")]
+    let gate = if lab {
+        if !panel || receipt.is_none() {
+            return Err(Error::other("desktop lab requires a negotiated panel"));
+        }
+        Some(panel_lab::start(proxy.clone())?)
+    } else {
+        None
+    };
     let clipboard = ports.clipboard(&proxy, qa)?;
     if text && qa && !clipboard.as_ref().is_some_and(|c| c.png == png) {
         return Err(Error::other("clipboard not negotiated"));
@@ -867,10 +982,14 @@ fn main() -> io::Result<()> {
         windows: BTreeMap::new(),
         seat: Seat::default(),
         grab: None,
-        check: qa.then(|| check::Check::new(&args[0], demand)),
-        deadline: qa.then(|| {
+        session_zh: local_session.then(capture::session_chinese),
+        #[cfg(feature = "panel-lab")]
+        gate,
+        deadline: (qa || lab).then(|| {
             Instant::now()
-                + Duration::from_secs(if game_check::mode(&args[0]).is_some() {
+                + Duration::from_secs(if lab {
+                    120
+                } else if game.is_some() {
                     56
                 } else if cube.is_some_and(|(_, keys)| keys) {
                     26
@@ -878,6 +997,7 @@ fn main() -> io::Result<()> {
                     16
                 })
         }),
+        check,
         receipt,
         end: None,
         error: None,
@@ -887,7 +1007,17 @@ fn main() -> io::Result<()> {
         report.emit();
     }
     result.map_err(Error::other)?;
-    viewer.error.map_or(Ok(()), Err)
+    if let Some(e) = viewer.error {
+        return Err(e);
+    }
+    #[cfg(feature = "panel-lab")]
+    if let Some(gate) = viewer.gate {
+        gate.finish()?;
+        if viewer.end.is_none() {
+            return Err(Error::other("desktop lab did not finish"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

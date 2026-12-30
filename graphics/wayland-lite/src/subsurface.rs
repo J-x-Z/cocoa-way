@@ -22,7 +22,8 @@ const MAX_RETAINED: usize = MAX_FRAME_BYTES * 2;
 impl Provider {
     /// Enable wl_subcompositor v1 for controlled SHM clients before dispatch.
     /// Requires explicit role reporting. Tree roots must be unrotated.
-    /// Retains up to 128 MiB of source pixels; patches are disabled on capture.
+    /// Retains up to 128 MiB of source pixels. Incremental providers can
+    /// capture damage on stable, unprojected single-layer windows.
     pub fn enable_subsurfaces(&mut self) -> io::Result<()> {
         if self.dispatched || self.state.tree.is_some() || !self.state.report_toplevels {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -177,6 +178,22 @@ impl Tree {
 
     pub fn visible(&self, key: Key) -> bool {
         self.nodes.get(&key).is_some_and(|n| n.visible)
+    }
+
+    pub fn can_patch_root(&self, key: Key) -> bool {
+        let n = &self.nodes[&key];
+        // An unlinked child can still be in the last published image until
+        // finish_erases. A newly linked one may only exist in pending.
+        !n.child
+            && n.visible
+            && !n.dirty
+            && n.frame.is_some()
+            && n.view.is_none()
+            && n.cached.is_empty()
+            && n.pending.len() == 1
+            && n.layout.len() == 1
+            && n.layers.len() == 1
+            && !self.erases.contains(&key)
     }
 
     pub fn callbacks(&self, key: Key) -> usize {
@@ -366,6 +383,16 @@ impl State {
         callbacks: Vec<WlCallback>,
     ) {
         let tree = self.tree.as_mut().unwrap();
+        // Update the owned source before publishing. Commit input and callbacks
+        // normally, without marking the entire window for recomposition.
+        let (content, patch) = match content {
+            Some(Event::Attached(mut frame)) if frame.packed_damage => {
+                debug_assert!(tree.can_patch_root(key));
+                paint::patch_root(tree.node(key).frame.as_mut().unwrap(), &mut frame);
+                (None, Some(frame))
+            }
+            other => (other, None),
+        };
         let (root, retired) = tree.commit(key, content, view, callbacks);
         let retained = tree.retained();
         if retained > MAX_RETAINED {
@@ -375,6 +402,9 @@ impl State {
             && let Some(slot) = &mut self.capture.layers
         {
             slot.replace(retired, retained);
+        }
+        if let Some(frame) = patch {
+            (self.sink)(Event::Attached(frame));
         }
         if let Some(root) = root {
             self.publish_tree(root, false);

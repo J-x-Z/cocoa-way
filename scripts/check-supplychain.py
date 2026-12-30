@@ -60,10 +60,13 @@ def check_lock(lock, root=ROOT):
             require(re.fullmatch(r"[0-9a-f]{64}", package.get("checksum", "")),
                     f"Missing registry checksum: {package['name']}")
         else:
-            require(package["name"] in {"cocoa-way", "cocoa-way-core", "test-client", "smithay", "wayland-backend"},
+            require(package["name"] in {"cocoa-way", "cocoa-way-core", "cocoa-way-kernels", "test-client", "smithay", "wayland-backend"},
                     f"Unapproved path package: {package['name']}")
             if package["name"] == "cocoa-way-core":
                 require(not package.get("dependencies"), "Review new dependencies in the platform-free core")
+            if package["name"] == "cocoa-way-kernels":
+                require(package["version"] == "0.1.0" and sorted(package.get("dependencies", [])) == ["cc", "sha2"],
+                        "Review updates to the local graphics kernels")
             if package["name"] == "wayland-backend":
                 require(package["version"] == "0.3.11", "Re-review the local Wayland backend patch after version changes")
     client = tomllib.loads((root / "test-client/Cargo.toml").read_text())
@@ -94,6 +97,7 @@ def check_graph(metadata, policy, paths, root=ROOT):
     graph = reachable_graph(metadata)
     packages = {package["id"]: package for package in metadata["packages"]}
     local = {"cocoa-way": root.resolve(), "test-client": root.resolve() / "test-client",
+             "cocoa-way-kernels": root.resolve() / "native/graphics",
              "cocoa-way-core": root.resolve() / "graphics/core", "smithay": root.resolve() / "vendor/smithay",
              "wayland-backend": root.resolve() / "vendor/wayland-backend"}
     for identifier in graph:

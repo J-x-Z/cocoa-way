@@ -7,7 +7,7 @@ use crate::{
     menu::Menus,
 };
 use cocoa_way_core::{Key, Size};
-use cocoa_way_surface_metal::{MetalReceiver, Presentation};
+use cocoa_way_surface_metal::{MetalReceiver, Presentation, UploadRetry};
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use objc2_foundation::NSSize;
@@ -15,11 +15,80 @@ use objc2_metal::{MTLPixelFormat, MTLTexture};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    io::{self, Error, ErrorKind},
+    io::{self, Error},
     sync::Arc,
     time::{Duration, Instant},
 };
 use winit::{dpi::LogicalSize, event_loop::ActiveEventLoop, window::Window};
+
+// The GPU releases its source lease independently. Only small callback
+// records are kept here, in submission order, never a drawable or image.
+#[cfg(feature = "display-credit")]
+struct Sample {
+    receipt: Presentation,
+    offers: u64,
+    limit: Instant,
+}
+
+#[cfg(feature = "display-credit")]
+#[derive(Default)]
+struct Admission {
+    budget: cocoa_way_kernels::DisplayBudget,
+    pending: [Option<Sample>; 2],
+    nominal: Option<u64>,
+    single: bool,
+}
+
+#[cfg(feature = "display-credit")]
+impl Admission {
+    fn blocked(&self) -> bool {
+        self.single && self.pending[0].is_some()
+    }
+
+    fn drain(&mut self, now: Instant) {
+        while let Some(old) = &self.pending[0] {
+            let Some(time) = old.receipt.display_feedback() else {
+                if now >= old.limit {
+                    *self = Self::default();
+                }
+                break;
+            };
+            let ns = if time.is_finite() && time > 0.0 {
+                (time * 1e9) as u64
+            } else {
+                0
+            };
+            self.single = self
+                .budget
+                .observe(ns, old.offers, self.nominal.unwrap_or(0))
+                == 1;
+            self.pending[0] = self.pending[1].take();
+        }
+    }
+
+    fn submitted(&mut self, receipt: &Presentation, offers: u64, window: &Window) {
+        let now = Instant::now();
+        self.drain(now);
+        if self.pending[1].is_some() {
+            // The OS can recycle a drawable before delivering its notice.
+            // Do not extrapolate a cadence across incomplete feedback.
+            *self = Self::default();
+        }
+        self.nominal.get_or_insert_with(|| {
+            window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .and_then(|hz| 1_000_000_000_000u64.checked_div(u64::from(hz)))
+                .unwrap_or(0)
+        });
+        let next = usize::from(self.pending[0].is_some());
+        self.pending[next] = Some(Sample {
+            receipt: receipt.clone(),
+            offers,
+            limit: now + Duration::from_millis(125),
+        });
+    }
+}
 
 pub struct View {
     link: Source,
@@ -28,6 +97,9 @@ pub struct View {
     transition: Option<(u64, Instant)>,
     scale: f64,
     present_wait: bool,
+    // Never hold a source frame, GPU lease or drawable to wait for scanout.
+    #[cfg(feature = "display-credit")]
+    display: Admission,
     strict: bool,
     layer: Retained<CAMetalLayer>,
     gpu: MetalReceiver,
@@ -38,7 +110,9 @@ pub struct View {
     // same image after exposure or a geometry change gets a fresh budget.
     pub revision: u64,
     pub received: Option<std::rc::Rc<crate::receipt::Frame>>,
-    pending: Option<Update>,
+    pending: Option<(Update, UploadRetry)>,
+    #[cfg(feature = "late-latch")]
+    latch: cocoa_way_surface_metal::FrameLatch,
     dirty: bool,
     ready: bool,
     retry: Retry,
@@ -152,10 +226,14 @@ impl View {
             transition: None,
             scale: 0.,
             present_wait: false,
+            #[cfg(feature = "display-credit")]
+            display: Admission::default(),
             strict: check,
             size: Size { w: 0, h: 0 },
             received: None,
             pending: None,
+            #[cfg(feature = "late-latch")]
+            latch: Default::default(),
             menus: Menus::default(),
             revision: 0,
             dirty: false,
@@ -194,6 +272,10 @@ impl View {
         if (self.size, self.scale) == (size, scale) {
             return false;
         }
+        #[cfg(feature = "display-credit")]
+        {
+            self.display = Admission::default();
+        }
         self.size = size;
         self.scale = scale;
         if !size.valid() {
@@ -226,6 +308,10 @@ impl View {
                 self.retry.due = None;
             }
             self.dirty = true;
+            #[cfg(feature = "display-credit")]
+            if self.display.blocked() {
+                return;
+            }
             if !self.occluded && !self.present_wait && self.transition.is_none() {
                 self.link.request_frame();
             }
@@ -240,10 +326,16 @@ impl View {
     }
 
     pub fn hide(&mut self) -> io::Result<()> {
+        #[cfg(feature = "display-credit")]
+        {
+            self.display = Admission::default();
+        }
         self.window.set_visible(false);
+        #[cfg(feature = "late-latch")]
+        self.latch.clear();
         self.ready = false;
         self.dirty = false;
-        if let Some(old) = self.pending.take() {
+        if let Some((old, _)) = self.pending.take() {
             old.release(crate::metrics::Applied::Abandon)?;
         }
         Ok(())
@@ -264,12 +356,35 @@ impl View {
             self.menus
                 .place(root, c.surface, position, c.logical, || self.gpu.overlay())?;
         }
-        self.pending = Some(update);
+        #[cfg(feature = "late-latch")]
+        let mut update = update;
+        #[cfg(feature = "late-latch")]
+        if c.surface == root
+            && !self.strict
+            && let Some(rx) = update.received
+        {
+            let eligible = self.can_retain() && matches!(self.link, Source::Demand(_));
+            let image = update
+                .rx
+                .image(root)
+                .ok_or_else(|| Error::other("missing root"))?;
+            if self
+                .latch
+                .offer(&self.gpu, image, &mut update.damage, eligible)?
+            {
+                self.received = Some(crate::receipt::Frame::new(image.serial, rx, update.marker));
+                self.revision += 1;
+                update.release(crate::metrics::Applied::Deferred)?;
+                self.request();
+                return Ok(());
+            }
+        }
+        self.pending = Some((update, UploadRetry::default()));
         self.upload(root, proxy)
     }
 
     pub fn upload(&mut self, root: Key, proxy: &Proxy) -> io::Result<()> {
-        if let Some(frame) = self.pending.take() {
+        if let Some((frame, mut retry)) = self.pending.take() {
             let image = frame
                 .rx
                 .image(frame.commit.surface)
@@ -281,8 +396,8 @@ impl View {
                     .gpu(frame.commit.surface)
                     .ok_or_else(|| Error::other("no menu texture"))?
             };
-            match target.submit(image, &frame.damage) {
-                Ok(submission) => {
+            match target.poll_ordered(image, &frame.damage, &mut retry)? {
+                Some(submission) => {
                     // Retains, overlays and retries still draw the previous root texture.
                     if frame.commit.surface == root
                         && let Some(rx) = frame.received
@@ -298,16 +413,15 @@ impl View {
                     frame.release(crate::metrics::Applied::Upload(submission.uploaded_bytes))?;
                     self.request();
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                None => {
                     let wake = proxy.clone();
                     self.ready = false;
                     self.dirty = false;
-                    self.pending = Some(frame);
+                    self.pending = Some((frame, retry));
                     target.after_uploads(move || {
                         let _ = wake.send_event(Notice::Retry(root));
                     })?;
                 }
-                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -316,6 +430,10 @@ impl View {
     pub fn occlusion(&mut self, hidden: bool) {
         if self.occluded == hidden {
             return;
+        }
+        #[cfg(feature = "display-credit")]
+        {
+            self.display = Admission::default();
         }
         self.occluded = hidden;
         self.retry.due = None;
@@ -370,6 +488,16 @@ impl View {
     }
 
     pub fn retry_deadline(&mut self, key: Key, now: Instant) -> Option<Instant> {
+        // The drawable notice wakes the main loop. Read the actual receipt,
+        // not the serial (a redraw may present the same image twice).
+        #[cfg(feature = "display-credit")]
+        if self.dirty && !self.occluded && self.display.blocked() {
+            self.display.drain(now);
+            if self.display.blocked() {
+                return self.display.pending[0].as_ref().map(|old| old.limit);
+            }
+            self.request();
+        }
         if let Some((epoch, deadline)) = self.transition {
             if now < deadline {
                 return Some(deadline);
@@ -465,7 +593,20 @@ impl View {
                 return Err(Error::other("stale drawable extent"));
             }
         }
-        if !self.gpu.can_present() {
+        #[cfg(feature = "late-latch")]
+        let uploaded = match self.latch.poll(&mut self.gpu)? {
+            cocoa_way_surface_metal::LatchPoll::Ready => true,
+            cocoa_way_surface_metal::LatchPoll::GpuBusy => false,
+            cocoa_way_surface_metal::LatchPoll::AwaitUpdate => {
+                // Only the following image/unmap notice can resolve this.
+                // Do not request another drawable just to drop it again.
+                self.dirty = false;
+                return Ok(None);
+            }
+        };
+        #[cfg(not(feature = "late-latch"))]
+        let uploaded = true;
+        if !uploaded || !self.gpu.can_present() {
             // Do not immediately acquire and discard another drawable. The
             // command queue will wake us once; further uploads coalesce.
             self.present_wait = true;
@@ -479,6 +620,11 @@ impl View {
         let revision = self.revision;
         let retry = self.retry.last == Some(revision);
         let transition = self.applied != Some((self.size, self.scale));
+        let feedback = cfg!(feature = "display-credit")
+            && !self.strict
+            && !transition
+            && self.received.is_some()
+            && matches!(self.link, Source::Demand(_));
         let mut overlays = self.menus.overlays();
         let receipt = self.gpu.present_layers_with_notice(
             &drawable,
@@ -489,7 +635,7 @@ impl View {
                 if transition {
                     let _ = wake.send_event(Notice::ResizeReady(key, revision));
                 }
-                if ticket.is_some() || missing || retry {
+                if feedback || ticket.is_some() || missing || retry {
                     let _ = wake.send_event(Notice::Drawable(
                         key, serial, revision, time, ticket, extent,
                     ));
@@ -501,6 +647,11 @@ impl View {
             // transition frame. Coalesce newer extents until presentation.
             self.transition = Some((revision, Instant::now() + Duration::from_millis(125)));
         }
+        #[cfg(feature = "display-credit")]
+        if feedback {
+            self.display
+                .submitted(&receipt, self.latch.offered, &self.window);
+        }
         if retry && self.strict {
             println!(
                 "CW_VIEWER_RESUBMIT {} {} {revision}",
@@ -509,6 +660,30 @@ impl View {
         }
         self.dirty = false;
         Ok(Some(receipt))
+    }
+}
+
+#[cfg(feature = "late-latch")]
+impl Drop for View {
+    fn drop(&mut self) {
+        self.latch.clear();
+        let l = &self.latch;
+        if l.offered != 0 {
+            use std::io::Write;
+            let _ = writeln!(
+                io::stdout(),
+                "CW_LATCH offered={} incoming={} merged={} uploaded={} staged={} expired={} rebased={} abandoned={} plans={}",
+                l.offered,
+                l.incoming_bytes,
+                l.coalesced,
+                l.uploaded,
+                l.staged_bytes,
+                l.expired,
+                l.rebased,
+                l.abandoned,
+                cocoa_way_kernels::damage_calls()
+            );
+        }
     }
 }
 

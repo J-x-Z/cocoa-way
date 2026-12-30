@@ -53,7 +53,7 @@ enum WindowsMedia {
         try inspect(file).0
     }
 
-    private static func inspect(_ file: BundleFile) throws -> (String?, RawInstaller?) {
+    fileprivate static func inspect(_ file: BundleFile) throws -> (String?, RawInstaller?) {
         let size = try file.check()
         let disc = Disc(file: file, size: Int(size))
         if file.url.path.lowercased().hasSuffix(".raw") {
@@ -90,6 +90,18 @@ private let headerLimit = 64 * 1024
 private extension Array where Element == UInt8 {
     func le16(_ i: Int) -> Int { Int(self[i]) | Int(self[i + 1]) << 8 }
     func le32(_ i: Int) -> Int { le16(i) | le16(i + 2) << 16 }
+    func be16(_ i: Int) -> Int { Int(self[i]) << 8 | Int(self[i + 1]) }
+    func be32(_ i: Int) -> Int { be16(i) << 16 | be16(i + 2) }
+
+    func both16(_ i: Int) throws -> Int {
+        guard le16(i) == be16(i + 2) else { throw MediaIssue.invalid }
+        return le16(i)
+    }
+
+    func both32(_ i: Int) throws -> Int {
+        guard le32(i) == be32(i + 4) else { throw MediaIssue.invalid }
+        return le32(i)
+    }
 
     func ascii(_ range: Range<Int>) -> String {
         String(decoding: self[range].map { (97...122).contains($0) ? $0 - 32 : $0 }, as: UTF8.self)
@@ -299,6 +311,255 @@ private final class Disc {
         return try bootMachines(root: extent(primary, 156, directory: true), child: child) { file in
             try read(file.start, min(file.length, headerLimit)).efiMachine(fileSize: file.length)
         }
+    }
+}
+
+// The sole file grant is a descriptor inherited from the chooser. The argument
+// carries only its number and the version observed before queueing the request.
+struct SelectedMedia {
+    enum Mode: Sendable { case dataISO, installerOnce }
+
+    struct Grant: Sendable {
+        let mode: Mode
+        let token: String
+
+        // Standalone verbs cannot be combined with the saved installer, viewer
+        // or diagnostics. Validate before opening VM files can reuse a lost fd.
+        static func parse(_ args: [String]) throws -> Grant? {
+            let mode: Mode
+            switch args.first {
+            case "--run-data-iso-v1": mode = .dataISO
+            case "--run-installer-once-v1": mode = .installerOnce
+            default: return nil
+            }
+            guard args.count == 4 || (args.count == 5 &&
+                ["--linux-rosetta", "--windows-hvf", "--windows-tcg"].contains(args[3])),
+                  let token = args.last else { throw WorkerError("Invalid one-time media boot mode.") }
+            _ = try SelectedMedia.descriptor(token, mode: mode)
+            return Grant(mode: mode, token: token)
+        }
+    }
+
+    static let invalid = WorkerError("Choose a local, unlinked image suitable for the selected boot mode.")
+    static let changed = WorkerError("The selected image changed. Choose it again.")
+    let file: BundleFile
+    let mode: Mode
+    let rawInstaller: WindowsMedia.RawInstaller?
+    private let stamp: String
+
+    static func version(_ fd: Int32, mode: Mode = .dataISO) throws -> String {
+        var info = stat()
+        var volume = statfs()
+        let flags = fcntl(fd, F_GETFL)
+        guard fd >= 3, flags >= 0, flags & O_ACCMODE == O_RDONLY,
+              fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_flags & UInt32(SF_DATALESS) == 0,
+              fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+              (65536...(Int64(mode == .dataISO ? 8 : 32) << 30)).contains(info.st_size),
+              info.st_size % (mode == .dataISO ? 2048 : 512) == 0 else {
+            throw invalid
+        }
+        return "\(fd):\(UInt32(bitPattern: info.st_dev)):\(info.st_ino):\(info.st_size):" +
+            "\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):" +
+            "\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+    }
+
+    static func descriptor(_ token: String, mode: Mode = .dataISO) throws -> Int32 {
+        guard token.utf8.count <= 192, let number = token.split(separator: ":").first,
+              let fd = Int32(number), fd >= 3 else {
+            throw Self.invalid
+        }
+        guard try version(fd, mode: mode) == token, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw Self.changed }
+        return fd
+    }
+
+    init(grant: Grant, excluding disk: BundleFile, installer: String?, arch: String, windows: Bool) throws {
+        mode = grant.mode
+        let fd = try Self.descriptor(grant.token, mode: grant.mode)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard bytes.withUnsafeMutableBufferPointer({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0,
+              let path = bytes.withUnsafeBufferPointer({ String(validatingCString: $0.baseAddress!) }),
+              path.hasPrefix("/"), path != installer || grant.mode == .installerOnce,
+              path.lowercased().hasSuffix(".iso") ||
+                (grant.mode == .installerOnce && windows && path.lowercased().hasSuffix(".raw")) else {
+            throw Self.invalid
+        }
+        let selected = try BundleFile(selectedMedia: handle, path: path)
+        var system = stat(), media = stat()
+        guard fstat(disk.handle.fileDescriptor, &system) == 0, fstat(fd, &media) == 0,
+              system.st_dev != media.st_dev || system.st_ino != media.st_ino,
+              flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw Self.invalid }
+        let values = try selected.url.resourceValues(forKeys: [.isAliasFileKey, .isUbiquitousItemKey])
+        guard values.isAliasFile == false, values.isUbiquitousItem != true else { throw Self.invalid }
+        file = selected
+        stamp = grant.token
+        try Self.check(selected, stamp: grant.token, mode: grant.mode)
+        switch grant.mode {
+        case .dataISO:
+            rawInstaller = nil
+            try checkLayout()
+        case .installerOnce:
+            if path.lowercased().hasSuffix(".iso") {
+                guard try selected.check() % 2048 == 0 else { throw Self.invalid }
+                try selected.checkInstaller()
+            }
+            // The ordinary installer check rejects a known mismatch. A replacement
+            // must positively identify the target EFI loader, not just an ISO marker.
+            let (observed, raw) = try WindowsMedia.inspect(selected)
+            guard observed == arch else {
+                throw WorkerError("Choose a bootable installer with a matching EFI loader for this guest.")
+            }
+            try raw?.check(excluding: disk)
+            rawInstaller = raw
+        }
+        try check()
+    }
+
+    func check() throws {
+        try Self.check(file, stamp: stamp, mode: mode)
+    }
+
+    private static func check(_ file: BundleFile, stamp: String, mode: Mode) throws {
+        // VZ takes a URL. Check every component again, and bind the name to the
+        // same open file and version on both sides of attachment/configuration.
+        let named = open(file.url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_NOCTTY)
+        guard named >= 0 else { throw Self.changed }
+        defer { close(named) }
+        var info = stat(), other = stat()
+        let fd = file.handle.fileDescriptor
+        guard fstat(named, &other) == 0, fstat(fd, &info) == 0,
+              info.st_dev == other.st_dev, info.st_ino == other.st_ino,
+              try Self.version(fd, mode: mode) == stamp else { throw Self.changed }
+    }
+}
+
+// Unlike installer architecture detection, data media must positively match
+// a plain, non-bootable ISO 9660 layout. Both backends use the same pread budget.
+private extension SelectedMedia {
+    func checkLayout() throws {
+        do {
+            try Disc(file: file, size: Int(file.check())).dataLayout()
+        } catch {
+            throw WorkerError("Use a complete, non-bootable ISO 9660 data image, not an installer or hybrid disk.")
+        }
+    }
+}
+
+private extension Disc {
+    func dataLayout() throws {
+        // No boot sector, partition map, El Torito catalog or UDF bridge.
+        guard try read(0, 16 * block).allSatisfy({ $0 == 0 }),
+              try !read(size - 512, 8).elementsEqual("EFI PART".utf8) else { throw MediaIssue.invalid }
+        var volumes: [Bytes] = []
+        for lba in 16...18 {
+            let d = try read(lba * block, block)
+            guard d[1..<6].elementsEqual("CD001".utf8), d[6] == 1 else { throw MediaIssue.invalid }
+            switch (lba, d[0]) {
+            case (16, 1) where d[7] == 0: volumes.append(d)
+            case (17, 2) where d[88] == 37 && d[89] == 47 && [64, 67, 69].contains(d[90]):
+                volumes.append(d) // Joliet
+            case (17...18, 255):
+                let blocks = try volumes[0].both32(80)
+                let padding = size - blocks * block
+                guard (0...150 * block).contains(padding) else { throw MediaIssue.invalid }
+                if padding > 0 {
+                    guard try read(blocks * block, padding).allSatisfy({ $0 == 0 }) else { throw MediaIssue.invalid }
+                }
+                for sector in (lba + 1)..<min(32, size / block) {
+                    let id = try read(sector * block + 1, 5).ascii(0..<5)
+                    if ["BEA01", "NSR02", "NSR03", "CD001"].contains(id) { throw MediaIssue.invalid }
+                }
+                for volume in volumes {
+                    try dataTree(volume, first: lba + 1, blocks: blocks)
+                }
+                return
+            default: throw MediaIssue.invalid
+            }
+        }
+        throw MediaIssue.invalid
+    }
+
+    func dataTree(_ v: Bytes, first: Int, blocks: Int) throws {
+        guard try v.both32(80) == blocks, try v.both16(120) == 1, try v.both16(124) == 1,
+              try v.both16(128) == block, v[881] == 1, v[156] == 34,
+              v[188] == 1, v[189] == 0 else { throw MediaIssue.invalid }
+        let length = try v.both32(132)
+        guard (10...directoryLimit).contains(length) else { throw MediaIssue.invalid }
+        func table(_ lba: Int) throws -> Bytes {
+            guard lba >= first, length <= (blocks - lba) * block else { throw MediaIssue.invalid }
+            return try read(lba * block, length)
+        }
+        let little = try table(v.le32(140)), big = try table(v.be32(148))
+        if v.le32(144) != 0, try table(v.le32(144)) != little { throw MediaIssue.invalid }
+        if v.be32(152) != 0, try table(v.be32(152)) != big { throw MediaIssue.invalid }
+        var paths = [Int: (parent: Int, name: ArraySlice<UInt8>)]()
+        var order = [Int]()
+        var pos = 0
+        while pos < length {
+            let n = Int(little[pos])
+            let next = pos + 8 + n + n % 2
+            guard n > 0, next <= length, little[pos + 1] == 0, big[pos + 1] == 0,
+                  little[pos] == big[pos], little[pos + 8..<next] == big[pos + 8..<next],
+                  order.count < 4096 else { throw MediaIssue.invalid }
+            let sector = little.le32(pos + 2), parent = little.le16(pos + 6)
+            guard sector == big.be32(pos + 2), parent == big.be16(pos + 6),
+                  sector >= first, sector < blocks, paths[sector] == nil,
+                  parent >= 1, parent <= max(1, order.count) else { throw MediaIssue.invalid }
+            if pos == 0 && (n != 1 || little[8] != 0) { throw MediaIssue.invalid }
+            order.append(sector)
+            paths[sector] = (order[parent - 1], little[pos + 8..<pos + 8 + n])
+            pos = next
+        }
+
+        struct Directory: Equatable { let sector: Int; let bytes: Int }
+        func extent(_ bytes: Bytes, _ i: Int) throws -> Directory {
+            let sector = try bytes.both32(i + 2), count = try bytes.both32(i + 10)
+            guard bytes[i + 1] == 0, bytes[i + 25] & 0xfc == 0, bytes.le16(i + 26) == 0,
+                  try bytes.both16(i + 28) == 1, sector <= blocks, sector >= first || count == 0,
+                  count <= (blocks - sector) * block else { throw MediaIssue.invalid }
+            return Directory(sector: sector, bytes: count)
+        }
+        let root = try extent(v, 156)
+        guard root.sector == order.first, v[181] & 2 != 0 else { throw MediaIssue.invalid }
+        var pending = [(root, root)]
+        var seen = Set([root.sector])
+        while let (dir, parent) = pending.popLast() {
+            guard (block...directoryLimit).contains(dir.bytes), dir.bytes % block == 0 else {
+                throw MediaIssue.invalid
+            }
+            let bytes = try read(dir.sector * block, dir.bytes)
+            var i = 0, records = 0
+            while i < bytes.count {
+                let n = Int(bytes[i])
+                if n == 0 {
+                    let next = i + block - i % block
+                    guard records >= 2, bytes[i..<next].allSatisfy({ $0 == 0 }) else { throw MediaIssue.invalid }
+                    i = next
+                    continue
+                }
+                guard n >= 34, n % 2 == 0, n <= block - i % block, i + n <= bytes.count,
+                      bytes[i + 32] > 0, 33 + Int(bytes[i + 32]) <= n else { throw MediaIssue.invalid }
+                let child = try extent(bytes, i)
+                let isDir = bytes[i + 25] & 2 != 0
+                if records < 2 {
+                    guard isDir, bytes[i + 32] == 1, Int(bytes[i + 33]) == records,
+                          child == (records == 0 ? dir : parent) else { throw MediaIssue.invalid }
+                } else if isDir {
+                    let name = i + 33..<i + 33 + Int(bytes[i + 32])
+                    guard let path = paths[child.sector], path.parent == dir.sector, path.name == bytes[name],
+                          !(dir == root && ["EFI", "\0E\0F\0I"].contains(bytes.ascii(name))),
+                          seen.insert(child.sector).inserted else {
+                        throw MediaIssue.invalid
+                    }
+                    pending.append((child, dir))
+                }
+                records += 1
+                i += n
+            }
+            guard records >= 2 else { throw MediaIssue.invalid }
+        }
+        guard seen.count == paths.count else { throw MediaIssue.invalid }
     }
 }
 

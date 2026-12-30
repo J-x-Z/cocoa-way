@@ -13,16 +13,18 @@ import (
 )
 
 const (
-	version    = 1
-	frameLimit = 64 * 1024
+	version       = 1
+	frameLimit    = 64 * 1024
+	graphicsV1    = "graphics"
+	graphicsD3D12 = "graphics_d3d12"
 )
 
 type request struct {
-	id       uint32
-	v        uint32
-	method   string
-	appID    string
-	graphics bool
+	id          uint32
+	v           uint32
+	method      string
+	appID       string
+	diagnostics string
 }
 
 type response struct {
@@ -57,9 +59,13 @@ type session struct {
 	graphicsSnapshot *graphicsStatus
 }
 
-// Only flat, exact, non-duplicate keys are valid. In particular, do not let
-// encoding/json silently fold case or replace an earlier launch argument.
 func parse(line []byte) (request, bool) {
+	return parseFrame(line, graphicsV1)
+}
+
+// The transport chooses the only allowed selector, never the peer. Only flat,
+// exact, non-duplicate keys are valid, including for a one-shot exchange.
+func parseFrame(line []byte, selector string) (request, bool) {
 	var r request
 	if !utf8.Valid(line) || !json.Valid(line) {
 		return r, false
@@ -104,25 +110,27 @@ func parse(line []byte) (request, bool) {
 				r.appID = s
 			}
 		case "diagnostics":
-			if val != "graphics" {
+			if selector == "" || val != selector {
 				return request{}, false
 			}
-			r.graphics = true
+			r.diagnostics = selector
 		default:
 			return request{}, false
 		}
 	}
-	return r, r.v != 0 && r.id != 0 && r.method != "" && (!r.graphics || r.method == "status")
+	return r, r.v != 0 && r.id != 0 && r.method != "" && (r.diagnostics == "" || r.method == "status")
 }
 
 func (s *session) handle(line []byte) response {
 	r, valid := parse(line)
-	out := response{Version: version}
 	if !valid {
-		out.Error = "invalid_request"
-		return out
+		return response{Version: version, Error: "invalid_request"}
 	}
-	out.ID = r.id
+	return s.respond(r)
+}
+
+func (s *session) respond(r request) response {
+	out := response{Version: version, ID: r.id}
 	switch {
 	case r.v != version:
 		out.Error = "unsupported_version"
@@ -144,7 +152,7 @@ func (s *session) handle(line []byte) response {
 		out.Error = "hello_required"
 	case r.method == "status":
 		info := status{OS: runtime.GOOS, Arch: runtime.GOARCH}
-		if r.graphics {
+		if r.diagnostics != "" {
 			if s.graphics == nil {
 				out.Error = "diagnostics_unavailable"
 				break
@@ -206,7 +214,30 @@ func encodeResponse(reply response) []byte {
 // Only the Windows VirtIO transport has a readiness preamble. Never install
 // catalog or launch handlers here, even if the stdio agent supports them.
 func serveVirtioSerial(port io.ReadWriter, probe func() graphicsStatus) error {
-	const ready = "CW_WINDOWS_V1\n"
+	return serialSession(port, probe, "")
+}
+
+func runDiagnostics(port io.ReadWriter, probe func() graphicsStatus) error {
+	return serialSession(port, probe, graphicsV1)
+}
+
+func runD3D12Diagnostics(port io.ReadWriter, probe func() graphicsStatus) error {
+	return serialSession(port, probe, graphicsD3D12)
+}
+
+func serialSession(port io.ReadWriter, probe func() graphicsStatus, selector string) error {
+	ready := "CW_WINDOWS_V1\n"
+	if selector == graphicsD3D12 {
+		ready = "CW_WINDOWS_D3D12_V1\n"
+	}
+	var expected []request
+	if selector != "" {
+		expected = []request{
+			{v: 1, id: 1, method: "hello"},
+			{v: 1, id: 2, method: "status"},
+			{v: 1, id: 4, method: "status", diagnostics: selector},
+		}
+	}
 	n, err := io.WriteString(port, ready)
 	if err != nil {
 		return err
@@ -214,14 +245,21 @@ func serveVirtioSerial(port io.ReadWriter, probe func() graphicsStatus) error {
 	if n != len(ready) {
 		return io.ErrShortWrite
 	}
-	return serve(port, port, guest{graphics: probe})
+	return serveFrames(port, port, guest{graphics: probe}, expected)
 }
 
 func serve(in io.Reader, out io.Writer, g guest) error {
+	return serveFrames(in, out, g, nil)
+}
+
+func serveFrames(in io.Reader, out io.Writer, g guest, expected []request) error {
 	s := session{guest: g}
 	reader := bufio.NewReaderSize(in, frameLimit+2)
 	for {
 		line, err := reader.ReadSlice('\n')
+		if len(expected) != 0 && err != nil {
+			return io.ErrUnexpectedEOF
+		}
 		if err == io.EOF && len(line) == 0 {
 			return nil
 		}
@@ -238,6 +276,13 @@ func serve(in io.Reader, out io.Writer, g guest) error {
 		}
 		reply := response{Version: version}
 		switch {
+		case len(expected) != 0:
+			got, ok := parseFrame(line, expected[0].diagnostics)
+			if !ok || len(line) > frameLimit || got != expected[0] {
+				return errors.New("unexpected diagnostic request")
+			}
+			expected = expected[1:]
+			reply = s.respond(got)
 		case oversize || len(line) > frameLimit:
 			reply.Error = "frame_too_large"
 		case err == io.EOF:
@@ -245,8 +290,14 @@ func serve(in io.Reader, out io.Writer, g guest) error {
 		default:
 			reply = s.handle(line)
 		}
-		if _, writeErr := out.Write(encodeResponse(reply)); writeErr != nil {
+		frame := encodeResponse(reply)
+		if n, writeErr := out.Write(frame); writeErr != nil {
 			return writeErr
+		} else if n != len(frame) {
+			return io.ErrShortWrite
+		}
+		if expected != nil && len(expected) == 0 {
+			return nil
 		}
 		if err == io.EOF {
 			return nil

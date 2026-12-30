@@ -1,0 +1,74 @@
+// CWP1. A private port per viewer. The caller owns two disjoint local
+// snapshots: eight aligned words and one 24-byte (possibly unaligned) packet.
+#![no_std]
+
+fn get16(src:*u8)->u32 {
+    return (src[0] as u32) | ((src[1] as u32)<<8);
+}
+
+fn put16(dst:*u8, value:u32) {
+    dst[0]=value as u8;
+    dst[1]=(value>>8) as u8;
+}
+
+fn valid(active:u32, buttons:u32, lt:u32, rt:u32, lx:u32, ly:u32, rx:u32, ry:u32)->bool {
+    if active==0 {return (buttons|lt|rt|lx|ly|rx|ry)==0;}
+    if active!=1 || (buttons&0xf3ff)!=buttons || (buttons&3)==3 || (buttons&12)==12 ||
+       (lt|rt)>255 {return false;}
+    // Symmetric range: changing Y orientation must never overflow.
+    return (lx+32767)<=65534 && (ly+32767)<=65534 && (rx+32767)<=65534 && (ry+32767)<=65534;
+}
+
+fn axis(p:*u8)->u32 {
+    let n:u32=get16(p);
+    return (n^0x8000)-0x8000;
+}
+
+#[no_mangle]
+pub fn cw_pad_encode_v1(words:*u32, serial:u32, dst:*u8, len:u32)->u32 {
+    if len!=24 || serial==0 || (words as u64)==0 || ((words as u64)&3)!=0 ||
+       (dst as u64)==0 {return 0;}
+    if !valid(words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7]) {
+        return 0;
+    }
+    put16(dst,0x5743);
+    put16(dst+2,0x3150);
+    put16(dst+4,serial);
+    put16(dst+6,serial>>16);
+    put16(dst+8,words[1]);
+    dst[10]=words[2] as u8;
+    dst[11]=words[3] as u8;
+    put16(dst+12,words[4]);
+    put16(dst+14,words[5]);
+    put16(dst+16,words[6]);
+    put16(dst+18,words[7]);
+    put16(dst+20,words[0]);
+    put16(dst+22,0);
+    return 1;
+}
+
+#[no_mangle]
+pub fn cw_pad_decode_v1(src:*u8, len:u32, expected:u32, words:*u32)->u32 {
+    if len!=24 || expected==0 || (words as u64)==0 || ((words as u64)&3)!=0 ||
+       (src as u64)==0 {return 0;}
+    if get16(src)!=0x5743 || get16(src+2)!=0x3150 ||
+       (get16(src+4)|(get16(src+6)<<16))!=expected || get16(src+22)!=0 {return 0;}
+    let active:u32=get16(src+20);
+    let buttons:u32=get16(src+8);
+    let lt:u32=src[10] as u32;
+    let rt:u32=src[11] as u32;
+    let lx:u32=axis(src+12);
+    let ly:u32=axis(src+14);
+    let rx:u32=axis(src+16);
+    let ry:u32=axis(src+18);
+    if !valid(active,buttons,lt,rt,lx,ly,rx,ry) {return 0;}
+    words[0]=active;
+    words[1]=buttons;
+    words[2]=lt;
+    words[3]=rt;
+    words[4]=lx;
+    words[5]=ly;
+    words[6]=rx;
+    words[7]=ry;
+    return 1;
+}

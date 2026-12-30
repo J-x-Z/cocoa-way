@@ -1,0 +1,14 @@
+[package]
+name = "cocoa-way-kernels"
+version = "0.1.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+default = ["std"]
+std = ["dep:cc", "dep:sha2"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+sha2 = { version = "=0.10.9", optional = true }

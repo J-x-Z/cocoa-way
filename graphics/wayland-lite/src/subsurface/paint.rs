@@ -38,6 +38,33 @@ fn validate(f: &Frame) -> io::Result<()> {
     Ok(())
 }
 
+fn copy_root(dst: &mut [[u8; 4]], src: &[[u8; 4]], format: PixelFormat) {
+    if format == PixelFormat::Xrgb8888 {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = *s;
+            d[ALPHA] = 255;
+        }
+    } else {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = s.map(|b| b.min(s[ALPHA]));
+        }
+    }
+}
+
+pub(super) fn patch_root(root: &mut Frame, patch: &mut Frame) {
+    let d = patch.damage.expect("packed SHM capture");
+    let width = d.width as usize;
+    let dst = root.pixels.as_chunks_mut::<4>().0;
+    let src = patch.pixels.as_chunks_mut::<4>().0;
+    for (i, row) in src.chunks_exact_mut(width).enumerate() {
+        let start = (d.y as usize + i) * root.width as usize + d.x as usize;
+        let raw = &mut dst[start..start + width];
+        // Retain the original SHM values, normalize only the outgoing raster.
+        raw.copy_from_slice(row);
+        copy_root(row, raw, root.format);
+    }
+}
+
 pub(super) fn compose_into(
     root: &Frame,
     layers: &[Layer<'_>],
@@ -116,16 +143,7 @@ pub(super) fn compose_into(
             && y.src == 0
     }) {
         visible.next();
-        if root.format == PixelFormat::Xrgb8888 {
-            for (d, s) in dst.iter_mut().zip(base) {
-                *d = *s;
-                d[ALPHA] = 255;
-            }
-        } else {
-            for (d, s) in dst.iter_mut().zip(base) {
-                *d = s.map(|b| b.min(s[ALPHA]));
-            }
-        }
+        copy_root(dst, base, root.format);
     } else {
         dst.fill([0; 4]);
     }
@@ -272,6 +290,25 @@ mod tests {
             .copied()
             .map(u32::from_ne_bytes)
             .collect()
+    }
+
+    #[test]
+    fn xrgb_patch_keeps_raw_source_and_matches_full_composition() {
+        let mut root = frame(1, 2, &[1, 2, 3, 4]);
+        let mut patch = frame(1, 2, &[0x12000005, 6]);
+        patch.height = 2;
+        patch.packed_damage = true;
+        patch.damage = Some(Damage {
+            x: 0,
+            y: 1,
+            width: 2,
+            height: 1,
+        });
+        patch_root(&mut root, &mut patch);
+        assert_eq!(words(&root), [1, 2, 0x12000005, 6]);
+        let full = compose(&root, &[at(&root, 0, 0)]).unwrap();
+        assert_eq!(words(&patch), [0xff000005, 0xff000006]);
+        assert_eq!(patch.pixels, full.pixels[8..]);
     }
 
     #[test]

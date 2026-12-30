@@ -1,6 +1,6 @@
 //! Host-side independent pointer state and a bounded, ordered input lane.
 use crate::{Error, Key, Result, Size};
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 /// A host window observation, never a command to change the host desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

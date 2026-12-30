@@ -99,36 +99,12 @@ pub(super) struct Counters {
 impl Counters {
     pub(super) fn summary(self, phase: ViewerPhase) -> Option<serde_json::Value> {
         use serde_json::json;
-        let [
-            1,
-            done,
-            updates,
-            held,
-            uploads,
-            staged,
-            meta,
-            pixels,
-            sent,
-            accepted,
-            rejected,
-            n,
-            median,
-            p95,
-            p99,
-        ] = self.viewer_counters
-        else {
-            return None;
-        };
-        if !matches!(
-            (done, phase),
-            (0, ViewerPhase::Accepted) | (1, ViewerPhase::Released)
-        ) || held.checked_add(uploads)? > updates
-            || (uploads == 0 && staged != 0)
-            || accepted.checked_add(rejected)? > sent
-            || n > accepted.min(256)
-            || (n == 0 && p99 != 0)
-            || median > p95
-            || p95 > p99
+        let [1, done, updates, held, uploads, staged, meta, pixels, sent, accepted, rejected,
+             n, median, p95, p99] = self.viewer_counters else { return None };
+        if !matches!((done, phase), (0, ViewerPhase::Accepted) | (1, ViewerPhase::Released))
+            || held.checked_add(uploads)? > updates || (uploads == 0 && staged != 0)
+            || accepted.checked_add(rejected)? > sent || n > accepted.min(256)
+            || (n == 0 && p99 != 0) || median > p95 || p95 > p99
         {
             return None;
         }

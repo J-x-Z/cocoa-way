@@ -105,6 +105,67 @@ func TestGraphicsDeviceResults(t *testing.T) {
 	}
 }
 
+func TestGraphicsV1AdapterWire(t *testing.T) {
+	g := guest{graphics: func() graphicsStatus {
+		return graphicsStatus{Execution: "native", DXGI: true, D3D11: true, Enumeration: "complete",
+			Adapters: []graphicsAdapter{{Kind: "candidate", VendorID: 1, DeviceID: 2, DeviceTest: "11_1"}}}
+	}}
+	lines := exchange(t, g, greet+"\n"+graphicsQuery+"\n")
+	const want = `"graphics":{"execution":"native","dxgi":true,"d3d11":true,"compiler_47":false,"enumeration":"complete",` +
+		`"adapters":[{"index":0,"kind":"candidate","vendor_id":1,"device_id":2,"device_test":"11_1"}]}}}`
+	if len(lines) != 2 || !strings.HasSuffix(lines[1], want) {
+		t.Fatal(lines)
+	}
+}
+
+func TestD3D12DeviceResults(t *testing.T) {
+	for _, tc := range []struct {
+		hr     uint32
+		device bool
+		want   string
+		hex    string
+	}{
+		{0, true, "created", ""},
+		{0, false, "invalid_result", ""},
+		{1, false, "invalid_result", ""},
+		{1, true, "invalid_result", ""},
+		{0x80000000, false, "failed", "0x80000000"},
+		{0x887a0005, false, "failed", "0x887a0005"},
+	} {
+		a := graphicsAdapter{Kind: "candidate", DeviceTest: "failed", HRESULT: "0x887a0004"}
+		calls := 0
+		a.checkD3D12(true, true, func() (uint32, bool) {
+			calls++
+			return tc.hr, tc.device
+		})
+		if calls != 1 || a.D3D12Test != tc.want || a.D3D12HRESULT != tc.hex ||
+			a.DeviceTest != "failed" || a.HRESULT != "0x887a0004" {
+			t.Errorf("%+v: %d calls, %+v", tc, calls, a)
+		}
+	}
+}
+
+func TestD3D12Eligibility(t *testing.T) {
+	for _, kind := range []string{"candidate", "software", "remote", "basic", "excluded", "unknown", "descriptor_failed"} {
+		for _, mode := range []struct{ native, available bool }{{true, true}, {true, false}, {false, true}} {
+			a := graphicsAdapter{Kind: kind, DeviceTest: "not_tested"}
+			want := "not_tested"
+			if mode.native && mode.available && kind == "candidate" {
+				want = "created"
+			}
+			a.checkD3D12(mode.native, mode.available, func() (uint32, bool) {
+				if want == "not_tested" {
+					t.Fatalf("unexpected creation for %s %+v", kind, mode)
+				}
+				return 0, true
+			})
+			if a.D3D12Test != want || a.D3D12HRESULT != "" {
+				t.Errorf("%+v: %+v", mode, a)
+			}
+		}
+	}
+}
+
 func TestGraphicsEnumeration(t *testing.T) {
 	for _, tc := range []struct {
 		n         uint32

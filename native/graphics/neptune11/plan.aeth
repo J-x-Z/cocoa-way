@@ -1,0 +1,125 @@
+// Neptune wire v2, private ring snapshot only. No live SHM or COM pointers.
+#![no_std]
+
+struct Op {
+    begin:u32, end:u32, opcode:u32, self_lo:u32, self_hi:u32,
+    a:u32, b:u32, c:u32, d:u32, e:u32, f:u32, g:u32
+}
+
+// The preceding command need not leave even a 4-byte aligned address.
+fn word(p:*u8, at:u32)->u32 {
+    let q:*u8=p+at;
+    (q[0] as u32)|((q[1] as u32)<<8)|((q[2] as u32)<<16)|((q[3] as u32)<<24)
+}
+
+fn one(p:*u8, at:u32)->bool {
+    word(p,at)==1 && word(p,at+4)==0
+}
+
+// Stop *before* the first noncanonical command. Only the returned prefix
+// belongs to this decoder; all other records keep the stock error policy.
+#[no_mangle]
+pub fn cw_npt11_plan_v2(src:*u8, bytes:u32, ops:*Op)->u32 {
+    if bytes>16777216 {return 0;}
+    let mut i:u32=0;
+    let mut pos:u32=0;
+    while i<32 && bytes-pos>=24 {
+        let code:u32=word(src,pos);
+        let size:u32=word(src,pos+16);
+        if size>bytes-pos || word(src,pos+4)!=0 || word(src,pos+20)!=0 {return i;}
+        let mut lo:u32=word(src,pos+8);
+        let mut hi:u32=word(src,pos+12);
+        let mut a:u32=0;
+        let mut b:u32=0;
+        let mut c:u32=0;
+        let mut d:u32=0;
+        let mut e:u32=0;
+        let mut f:u32=0;
+        let mut g:u32=0;
+        if code==196610 {
+            // 00030002. Only fire-and-forget D3D11 rename uploads. A synchronous
+            // map pair, a D3D12 written range or a reply belongs to Neptune.
+            if size!=80 || (lo|hi)!=0 {return i;}
+            lo=word(src,pos+24);
+            hi=word(src,pos+28);
+            a=word(src,pos+32);
+            b=word(src,pos+36);
+            c=word(src,pos+40);
+            d=word(src,pos+44);
+            e=word(src,pos+64);
+            f=word(src,pos+72);
+            g=word(src,pos+76);
+            if (lo|hi)==0 || (a|b)==0 || d==0 || e==0 || word(src,pos+68)!=0 ||
+               (f!=6 && f!=10) || e>4294967295-g {return i;}
+            if (word(src,pos+48)|word(src,pos+52)|word(src,pos+56)|word(src,pos+60))!=0 {
+                return i;
+            }
+        } else if (lo|hi)==0 {
+            return i;
+        } else if code==4278209553 {
+            // ff004c11 IASetPrimitiveTopology
+            if size!=28 {return i;}
+            a=word(src,pos+24);
+        } else if code==4278209542 || code==4278209546 {
+            // ff004c06 Draw or ff004c0a IASetInputLayout (zero unbinds).
+            if size!=32 {return i;}
+            a=word(src,pos+24);
+            b=word(src,pos+28);
+        } else if code==4278209549 {
+            // ff004c0d DrawIndexedInstanced
+            if size!=44 {return i;}
+            a=word(src,pos+24);
+            b=word(src,pos+28);
+            c=word(src,pos+32);
+            d=word(src,pos+36);
+            e=word(src,pos+40);
+        } else if code==4278209541 {
+            // ff004c05 DrawIndexed. Keep BaseVertexLocation as raw INT bits.
+            if size!=36 {return i;}
+            a=word(src,pos+24);
+            b=word(src,pos+28);
+            c=word(src,pos+32);
+        } else if code==4278209548 {
+            // ff004c0c IASetIndexBuffer
+            if size!=40 {return i;}
+            a=word(src,pos+24);
+            b=word(src,pos+28);
+            c=word(src,pos+32);
+            d=word(src,pos+36);
+        } else {
+            // ff004c01 PS SRV, ff004c0b IA VB, ff005b04/08 VS/PS CB1.
+            let mut slots:u32=0;
+            if code==4278209537 {
+                if size!=48 {return i;}
+                slots=128;
+            } else if code==4278209547 {
+                if size!=72 {return i;}
+                slots=32;
+            } else if code==4278213380 || code==4278213384 {
+                if size!=72 && size!=64 {return i;}
+                slots=14;
+            } else {
+                return i;
+            }
+            a=word(src,pos+24);
+            if a>=slots || word(src,pos+28)!=1 || !one(src,pos+32) {return i;}
+            b=word(src,pos+40);
+            c=word(src,pos+44);
+            if size==72 {
+                if !one(src,pos+48) || !one(src,pos+60) {return i;}
+                d=word(src,pos+56);
+                e=word(src,pos+68);
+            } else if size==64 {
+                // Both CB1 range pointers are absent. UINT64_MAX is not NULL.
+                if (word(src,pos+48)|word(src,pos+52)|word(src,pos+56)|word(src,pos+60))!=0 {
+                    return i;
+                }
+            }
+        }
+        ops[i]=Op {begin:pos, end:pos+size, opcode:code, self_lo:lo, self_hi:hi,
+                   a:a, b:b, c:c, d:d, e:e, f:f, g:g};
+        pos+=size;
+        i+=1;
+    }
+    i
+}

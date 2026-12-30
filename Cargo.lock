@@ -177,6 +177,7 @@ dependencies = [
  "block2",
  "cc",
  "cocoa-way-core",
+ "cocoa-way-kernels",
  "libc",
  "log",
  "objc2",
@@ -186,6 +187,7 @@ dependencies = [
  "objc2-quartz-core",
  "pkg-config",
  "raw-window-handle",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -200,6 +202,14 @@ dependencies = [
 [[package]]
 name = "cocoa-way-core"
 version = "0.1.0"
+
+[[package]]
+name = "cocoa-way-kernels"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "sha2",
+]
 
 [[package]]
 name = "combine"

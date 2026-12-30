@@ -34,10 +34,7 @@ extern_protocol!(
     /// # Safety
     /// Implement the system delegate signature exactly, on the layer's main
     /// run loop. The update and link are borrowed for this callback only.
-    #[allow(
-        clippy::missing_safety_doc,
-        reason = "objc2 expands this trait at the macro span, not at the safety section above"
-    )]
+    #[allow(clippy::missing_safety_doc, reason = "objc2 expands this trait at the macro span, not at the safety section above")]
     unsafe trait CAMetalDisplayLinkDelegate {
         /// # Safety
         /// Both arguments must be live objects supplied by Core Animation.

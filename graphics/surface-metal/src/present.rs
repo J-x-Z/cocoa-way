@@ -162,6 +162,16 @@ impl Presentation {
         self.callbacks.drawable.get() == Some(&0.0)
     }
 
+    /// Presentation credit, not evidence of a positive display timestamp.
+    /// A drawable may signal before its command completion is delivered.
+    #[cfg(feature = "display-credit")]
+    pub fn display_feedback(&self) -> Option<f64> {
+        if self.command_status() == Some(MTLCommandBufferStatus::Error) {
+            return Some(0.0);
+        }
+        self.callbacks.drawable.get().copied()
+    }
+
     /// A failed command is terminal even if the drawable callback never runs.
     pub fn is_pending(&self) -> bool {
         match self.command_status() {
@@ -275,11 +285,13 @@ impl MetalReceiver {
 
     /// Check before acquiring a drawable. This cannot predict layer availability.
     pub fn can_present(&self) -> bool {
-        self.frame.is_some()
-            && self
-                .presenter
-                .as_ref()
-                .is_some_and(|p| p.in_flight.load(Ordering::Acquire) < p.limit)
+        self.frame.is_some() && self.has_present_credit()
+    }
+
+    pub(crate) fn has_present_credit(&self) -> bool {
+        self.presenter
+            .as_ref()
+            .is_some_and(|p| p.in_flight.load(Ordering::Acquire) < p.limit)
     }
 
     /// Configure a measurement before the first presentation, never mid-flight.
