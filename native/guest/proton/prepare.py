@@ -2,6 +2,7 @@
 """Build an offline library or paired Developer Preview on an external APFS volume, without booting it.
 
 Components are owner-supplied files, named by the basenames in components.json.
+For --topology, place vkd3d/build.py's two DLLs and notices/ at that root.
 No old runner or manifest is read. Pass the resulting session.pins (optionally
 wow64.pins) to Cargo at build time; selecting a directory is never authorization
 to run an arbitrary controller. To include interactive Linux app windows,
@@ -97,6 +98,28 @@ class Components:
         self.verified = {}
         self.engines = {}
         LIBC.fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+
+    def topology_notices(self, library):
+        # Legacy flat DLL inputs remain valid. Never import a build receipt or
+        # arbitrary siblings as guest content; only the approved notices travel.
+        root = self.root / "notices"
+        if not any(os.path.lexists(root / name) for name in ("vkd3d", "veneer")):
+            return
+        require(private_root(root) == self.root.stat().st_dev, "invalid VKD3D notices")
+        from renderer.build import read
+
+        names = """MODIFIED.txt dxbc/LICENSE dxil/LICENSE.MIT dxspv/LICENSE
+            dxspv/LICENSES/CC-BY-4.0.txt dxspv/LICENSES/MIT.txt glslang/LICENSE.txt
+            llvm-mingw/LICENSE.TXT spirv/LICENSE spirv/LICENSES/CC-BY-4.0.txt
+            spirv/LICENSES/MIT.txt spirv-tools/LICENSE veneer/LICENSE vkd3d/AUTHORS
+            vkd3d/COPYING vkd3d/LICENSE vulkan/LICENSE.md vulkan/LICENSES/Apache-2.0.txt
+            vulkan/LICENSES/MIT.txt""".split()
+        files = {name: read(root / name, limit=65536) for name in names}
+        sums = "".join(f"{sha(files[n])}  {n}\n" for n in sorted(files))
+        require(sha(sums.encode("ascii")) == "b148572748ca454d30b802eba683c6056a8211fe18cf606b13c6f4b3259f7cc2",
+                "incomplete or changed VKD3D notices")
+        for name, data in files.items():
+            write(library / "notices/vkd3d-proton" / name, data)
 
     def use_renderer(self, root, library):
         # A renderer/build.py --keep result binds the headers, implementation
@@ -367,6 +390,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
         product = Path(work) / "product"
         library = product / "Cocoa-Way Runtime" if args.preview_app else product
+        if args.topology:
+            components.topology_notices(library)
         if args.renderer_kit:
             components.use_renderer(args.renderer_kit, library)
         if headers:
