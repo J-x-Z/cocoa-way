@@ -1,0 +1,215 @@
+package main
+
+import (
+	"reflect"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func desktop() (config, []identity, []adapter) {
+	b, v := luid{3, 1}, luid{8, 1}
+	a := config{[]path{
+		{Source: source{b, 0, 2, 1}, Target: target{Adapter: b, ID: 54, Mode: 0, Available: 1}, Flags: 1},
+		{Source: source{v, 1, 1, 1}, Target: target{Adapter: v, ID: 64, Mode: 3, Available: 1}, Flags: 1},
+	}, []mode{
+		{Kind: 2, ID: 54, Adapter: b}, {Kind: 1, ID: 1, Adapter: v, Width: 1024, Height: 768, X: 1280, Y: 20},
+		{Kind: 1, ID: 0, Adapter: b, Width: 1280, Height: 800}, {Kind: 2, ID: 64, Adapter: v},
+	}}
+	names := []identity{{"screen1", "basic"}, {"screen2", `\\?\PCI#VEN_1AF4&DEV_1050&REV_01#4&1#DISPLAY`}}
+	cards := []adapter{
+		{LUID: b, Vendor: 0x1414, Device: 0x008c, Outputs: []output{{Name: "screen1", Attached: true}}},
+		{LUID: v, Vendor: 0x1af4, Device: 0x1050, Outputs: []output{{Name: "screen2", Attached: true, X: 1280, Y: 20}}},
+		{LUID: luid{11, 1}, Vendor: 0x1414, Device: 0x008c, Flags: 2},
+	}
+	return a, names, cards
+}
+
+func TestLayout(t *testing.T) {
+	if unsafe.Sizeof(path{}) != 72 || unsafe.Sizeof(mode{}) != 64 || unsafe.Offsetof(mode{}.X) != 28 || unsafe.Offsetof(path{}.Target) != 20 {
+		t.Fatal("CCD ABI")
+	}
+	if supplied|validate != 0x60 || supplied|apply != 0xa0 || activeOnly != 2 {
+		t.Fatal("unexpected flags")
+	}
+}
+
+func TestExactOptIn(t *testing.T) {
+	if self != `D:\MTEST.EXE` || flag != `D:\MTEST.QA` || !optedIn([]byte("CW-LAB03-NEPTUNE-CWNC1\r\n")) {
+		t.Fatal("unexpected disk contract")
+	}
+	for _, s := range []string{"", "CW-LAB03-NEPTUNE-CWNC1\n", "CW-LAB02-NEPTUNE-CWNC1\r\n", "\ufeff" + consent, consent + "\x00", consent + consent} {
+		if optedIn([]byte(s)) {
+			t.Fatal("accepted a different marker")
+		}
+	}
+}
+
+func TestKeepBoth(t *testing.T) {
+	c, ids, cards := desktop()
+	initial := c.copy()
+	v, err := identify(c, ids, cards)
+	if err != nil || v != 1 {
+		t.Fatal(v, err)
+	}
+	next, err := selectPlan(c, v, func(config) uint32 { return 0 })
+	if err != nil || !next.valid() || len(next.Paths) != 2 || next.Paths[0] != c.Paths[1] ||
+		next.Modes[1].X != 0 || next.Modes[1].Y != 0 || next.Modes[2].X != -1280 || next.Modes[2].Y != -20 ||
+		!reflect.DeepEqual(initial, c) {
+		t.Fatal("not a lossless translation", err)
+	}
+	if primaryVerified(next, next, ids, cards) {
+		t.Fatal("stale DXGI accepted")
+	}
+	cards[0], cards[1] = cards[1], cards[0]
+	ids[0], ids[1] = ids[1], ids[0]
+	cards[0].Outputs[0].X, cards[0].Outputs[0].Y = 0, 0
+	if !primaryVerified(next, next, ids, cards) {
+		t.Fatal("correct switched state rejected")
+	}
+	if primaryVerified(c, next, ids, cards) {
+		t.Fatal("accepted stale CCD")
+	}
+}
+
+func TestAmbiguousOrUnrestorable(t *testing.T) {
+	for i := range 9 {
+		c, ids, cards := desktop()
+		switch i {
+		case 0:
+			cards = append(cards, cards[1])
+		case 1:
+			ids[1].Device = `\\?\PCI#VEN_1AF4&DEV_10501#4&1#DISPLAY`
+		case 2:
+			cards[1].LUID = luid{19, 12}
+		case 3:
+			cards[1].Outputs[0].Name = "other"
+		case 4:
+			c.Paths[0].Source.Mode = ^uint32(0)
+		case 5:
+			c.Paths[0].Target.Available = 0
+		case 6:
+			c.Paths[1].Source = c.Paths[0].Source
+		case 7:
+			cards[1].Flags = 2
+		case 8:
+			cards[1].Outputs[0].Attached = false
+		}
+		if _, err := identify(c, ids, cards); err == nil {
+			t.Fatal("accepted unsafe desktop", i)
+		}
+	}
+	c, _, _ := desktop()
+	c.Modes[1].X = 10
+	if _, err := c.primary(1, false); err == nil {
+		t.Fatal("overlap")
+	}
+}
+
+func TestOnlySupportedFallback(t *testing.T) {
+	for _, tc := range []struct {
+		codes []uint32
+		paths int
+	}{
+		{[]uint32{5}, 0}, {[]uint32{0, 87}, 0}, {[]uint32{0, 5}, 0}, {[]uint32{0, 0}, 2},
+		{[]uint32{0, 1610, 0}, 1}, {[]uint32{0, 50, 0}, 1}, {[]uint32{0, 1610, 1610}, 0},
+	} {
+		c, _, _ := desktop()
+		n := 0
+		got, err := selectPlan(c, 1, func(config) uint32 { n++; return tc.codes[n-1] })
+		if n != len(tc.codes) || len(got.Paths) != tc.paths || (err == nil) != (tc.paths > 0) {
+			t.Fatal(tc, err)
+		}
+		if tc.paths == 1 && (!got.valid() || len(got.Modes) != 2 || got.Modes[1] != c.Modes[3] || got.Modes[0].X != 0) {
+			t.Fatal("single-mode indices")
+		}
+	}
+}
+
+func TestBoundedRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		initial, blocked, apiFailed, canRestore bool
+		validations, applies                    int
+		ok                                      bool
+	}{
+		{true, false, false, false, 0, 0, true},
+		{false, true, false, false, 3, 0, false},
+		{false, false, true, false, 3, 3, false},
+		{false, false, false, false, 3, 3, false},
+		{false, false, false, true, 1, 1, true},
+	} {
+		match := tc.initial
+		validations, applies := 0, 0
+		got := recoverDisplay(func() bool { return match }, func(step uint32) uint32 {
+			switch step {
+			case validate:
+				validations++
+				if tc.blocked {
+					return 5
+				}
+			case apply:
+				applies++
+				if tc.blocked || validations != applies {
+					t.Fatal("apply without validation")
+				}
+				if tc.apiFailed {
+					return 1610
+				}
+				match = tc.canRestore
+			default:
+				t.Fatal("unexpected step")
+			}
+			return 0
+		}, func(time.Duration) {})
+		if got != tc.ok || validations != tc.validations || applies != tc.applies {
+			t.Fatal(tc, validations, applies, got)
+		}
+	}
+}
+
+func TestGuardWaitEndsOnCrashOrDeadline(t *testing.T) {
+	done := make(chan workerExit, 1)
+	deadline := make(chan struct{})
+	done <- workerExit{code: 0xc0000005}
+	if r, ok := awaitExit(done, deadline, 0); !ok || r.code != 0xc0000005 {
+		t.Fatal("abnormal exit lost")
+	}
+	close(deadline)
+	if _, ok := awaitExit(done, deadline, 0); ok {
+		t.Fatal("never-reaped worker reported clean")
+	}
+	done <- workerExit{code: 2}
+	if r, ok := awaitExit(done, deadline, time.Second); !ok || r.code != 2 {
+		t.Fatal("exit during grace period lost")
+	}
+}
+
+func TestReadbackUsesActiveState(t *testing.T) {
+	c, _, _ := desktop()
+	d := c.copy()
+	d.Paths[0].Source.Mode = 1
+	d.Paths[1].Source.Mode = 2
+	d.Modes[1], d.Modes[2] = d.Modes[2], d.Modes[1]
+	if c.fingerprint() != d.fingerprint() {
+		t.Fatal("mode array order should not matter")
+	}
+	d.Modes[1].X++
+	if c.fingerprint() == d.fingerprint() {
+		t.Fatal("coordinate drift")
+	}
+}
+
+func TestR8Only(t *testing.T) {
+    want := map[string]executable{
+        "CWSCENE.EXE": {1824256, "fa28938a185adf022b9361de838817544a16a61c3f9ba29f7591b35bf8309756"},
+        "CW12X.DLL": {1004032, "97f779c3e04bd372ab81d0c6984a9dd6c64353fb8bf4f1b03d0c61d3c81c5940"},
+    }
+    if !reflect.DeepEqual(programs,want) || len(tests)!=1 || probeLimit!=50*time.Second ||
+        !reflect.DeepEqual(tests[0],trial{"CWSCENE.EXE","D:\\APPS\\CWSCENE.EXE","SCENE",[]string{"--neptune-window"}}) ||
+        resultsDir!="D:\\RESULTS" || consent!="CW-LAB03-NEPTUNE-CWNC1\r\n" {
+        t.Fatal("unexpected scene contract")
+    }
+    for _,v:=range []string{"SCENE12-R8","PLAY12","FTE","SCENE3D-X64","INPUT-KEYS","MATRIX"} {
+        if optedIn([]byte("CW-LAB03-NEPTUNE-"+v+"-V1\r\n")) { t.Fatal(v) }
+    }
+}

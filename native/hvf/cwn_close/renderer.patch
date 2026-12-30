@@ -1,0 +1,53 @@
+--- a/crates/bridgevm-hvf/src/venus_backend/renderer_init.rs
++++ b/crates/bridgevm-hvf/src/venus_backend/renderer_init.rs
+@@ -118,6 +118,15 @@
+     }
+ }
+
++// One inherited, privately paired render stream, never a guest-supplied path.
++extern "C" fn owned_server(_cookie: *mut c_void, version: u32) -> c_int {
++    unsafe extern "C" {
++        fn cwnc_take_renderer(version: u32) -> c_int;
++    }
++    // SAFETY: the launcher transfers a checked, uniquely owned stream or -1.
++    unsafe { cwnc_take_renderer(version) }
++}
++
+ /// Returns whether Neptune (capset 7) came up with the renderer.
+ pub(crate) fn init_renderer(shared: Arc<Mutex<VenusShared>>) -> Result<bool, String> {
+     // virglrenderer stores the callback cookie process-globally. Leak one Arc
+@@ -149,7 +158,7 @@
+         make_current,
+         get_drm_fd: None,
+         write_context_fence: Some(write_context_fence),
+-        get_server_fd: None,
++        get_server_fd: Some(owned_server),
+         get_egl_display: None,
+     }));
+     let mut flags = init_flags(renderer_cap_set(VIRTIO_GPU_CAPSET_NEPTUNE).1);
+@@ -159,12 +168,22 @@
+     if linux_venus() {
+         flags &= !VIRGL_RENDERER_USE_GUEST_VRAM;
+     }
+-    init_with_retry(flags, |flags| unsafe {
+-        virgl_renderer_init(cookie, flags, callbacks)
+-    })
++    // The owned connection cannot be consumed twice. A Venus-only retry
++    // would boot a machine that can never create the requested window.
++    if flags & VIRGL_RENDERER_NEPTUNE == 0 {
++        return Err("CWNC requires Neptune capset 7".into());
++    }
++    let ret = unsafe { virgl_renderer_init(cookie, flags, callbacks) };
++    if ret != 0 {
++        return Err(format!(
++            "CWNC virgl_renderer_init failed ret={ret}; resp_err={VIRTIO_GPU_RESP_ERR_UNSPEC:#x}",
++        ));
++    }
++    Ok(true)
+ }
+
++#[cfg(test)]
+ pub(super) fn init_with_retry(
+     mut flags: c_int,
+     mut init: impl FnMut(c_int) -> c_int,
+ ) -> Result<bool, String> {

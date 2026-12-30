@@ -1,0 +1,220 @@
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_thread.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_thread.rs
+@@ -61,6 +61,8 @@
+     fn tx_posted(&mut self) {}
+ }
+
++// Only the upstream service tests instantiate an agent in this build.
++#[cfg(test)]
+ impl HostService for AgentConsoleHarness {
+     fn take_inbound(&mut self, rx: &mut Vec<u8>) -> usize {
+         AgentConsoleHarness::take_inbound(self, rx)
+@@ -87,16 +89,12 @@
+ /// The virtio-console port a service talks through.
+ #[derive(Clone, Copy)]
+ pub enum Port {
+-    Agent,
+-    Clipboard,
+     GpuLab,
+ }
+
+ impl Port {
+     fn drain_into(self, platform: &mut VirtPlatform, out: &mut Vec<u8>) {
+         match self {
+-            Self::Agent => platform.virtio_console_agent_drain_inbound_into(out),
+-            Self::Clipboard => platform.virtio_console_clipboard_drain_into(out),
+             Self::GpuLab => platform.gpu_lab_drain(out),
+         }
+     }
+@@ -161,7 +159,7 @@
+             shared,
+             thread: Some(thread),
+             slot: Arc::clone(slot),
+-            port: Port::Agent,
++            port: Port::GpuLab,
+             desktop_seen: (0, 0),
+         }
+     }
+@@ -362,8 +360,6 @@
+     }
+     fn send(&mut self, bytes: &[u8]) {
+         match self.2 {
+-            Port::Agent => self.0.virtio_console_agent_send(bytes, &mut *self.1),
+-            Port::Clipboard => self.0.virtio_console_clipboard_send(bytes, &mut *self.1),
+             Port::GpuLab => self.0.gpu_lab_send(bytes, &mut *self.1),
+         }
+     }
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/cwn_console.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/cwn_console.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/cwn_console.rs
+@@ -0,0 +1,78 @@
++//! CWNC cold helper: no desktop agent, file control watcher or pasteboard.
++use super::{hv_vcpus_exit, HvVcpuT, EXIT_CANCELED};
++use bridgevm_hvf::platform_virt::VirtPlatform;
++use std::sync::{
++    atomic::{AtomicBool, Ordering},
++    Arc,
++};
++use std::time::{Duration, Instant};
++
++#[path = "agent_console/gpu_lab.rs"]
++mod gpu_lab;
++#[path = "agent_console/service_thread.rs"]
++mod service_thread;
++#[path = "agent_console/service_wake.rs"]
++mod service_wake;
++pub use gpu_lab::GpuLab;
++pub use service_thread::ServiceThread;
++pub use service_wake::ServiceWake;
++
++// Keep the upstream vCPU wake coalescing and platform-guarded unpark.
++// No agent inbound hook or file watcher is installed.
++mod ctl_wake {
++    use super::service_thread::ServiceSlot;
++    use super::{hv_vcpus_exit, AtomicBool, HvVcpuT, Ordering};
++
++    pub(super) fn request_wake(vcpu: HvVcpuT, fired: &AtomicBool) {
++        if fired
++            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
++            .is_ok()
++        {
++            // SAFETY: `vcpu` is the live vCPU0 handle; the call only asks it to leave hv_vcpu_run.
++            unsafe { hv_vcpus_exit(&vcpu, 1) };
++        }
++    }
++
++    pub(super) fn guest_replied(service: &ServiceSlot) {
++        service.unpark();
++    }
++}
++
++// Firmware and live resize share these request latches with exchange().
++// They are not guest commands or acknowledgements of a display change.
++mod desktop_switch {
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    static REQUESTED: AtomicU64 = AtomicU64::new(0);
++
++    pub fn request_desktop_mode((width, height): (u32, u32)) {
++        REQUESTED.store(
++            u64::from(width) << 32 | u64::from(height),
++            Ordering::Relaxed,
++        );
++    }
++
++    pub(super) fn requested_mode() -> u64 {
++        REQUESTED.load(Ordering::Relaxed)
++    }
++}
++
++mod desktop_scale {
++    use std::sync::atomic::{AtomicU32, Ordering};
++
++    pub const DESKTOP_SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
++    const PENDING: u32 = 1 << 31;
++    static REQUESTED: AtomicU32 = AtomicU32::new(0);
++
++    pub fn request_desktop_scale(percent: u32) {
++        debug_assert!(DESKTOP_SCALES.contains(&percent));
++        REQUESTED.store(percent | PENDING, Ordering::Relaxed);
++    }
++
++    pub(super) fn requested_scale() -> u32 {
++        REQUESTED.load(Ordering::Relaxed)
++    }
++}
++
++pub use desktop_scale::{request_desktop_scale, DESKTOP_SCALES};
++pub use desktop_switch::request_desktop_mode;
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/automation_tick.rs
+@@ -41,10 +41,7 @@
+             ) {
+                 true
+             } else {
+-                for service in [&mut automation.agent_console, &mut automation.clipboard]
+-                    .into_iter()
+-                    .flatten()
+-                {
++                if let Some(service) = &mut automation.agent_console {
+                     service.exchange(locked_platform, probe.guest_ram);
+                 }
+                 false
+@@ -80,13 +77,8 @@
+             .live_display_exporter
+             .export_due(locked_platform, std::time::Instant::now());
+         if let Some(due) = live_input.power_button_due() {
+-            let now = std::time::Instant::now();
+-            if crate::agent_console::LINUX_ANSWERED.load(std::sync::atomic::Ordering::Relaxed) {
+-                live_input.linux_answers(now);
+-            }
+-            // Look for that answer every second.
+-            let next = due.min(now + std::time::Duration::from_secs(1));
+-            probe.services.input_control_wake.wake_by(next);
++            // No QEMU agent in this profile. Keep the device deadline.
++            probe.services.input_control_wake.wake_by(due);
+         }
+         // On every tick: scripted input above also queues keys.
+         let followup = live_input.followup(locked_platform);
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
+@@ -88,7 +88,6 @@
+             .expect("CWNC requires a fresh session and fixed console layout");
+         probe.platform.lock().unwrap().enable_gpu_lab();
+         let agent_console = Some(wake.spawn_close(vcpu, close, probe.platform));
+-        let clipboard = None;
+         eprintln!("CWNC_PORT id=3 rx=8 tx=9 name=org.cocoaway.gpu.lab.v1");
+         services.input_control_wake.ensure_started(vcpu, &mut services.live_input);
+         // A finished NVMe flush completes at the next pre-run drain: run one now.
+@@ -118,7 +117,6 @@
+             live_display_exporter,
+             setup_input_host_wake,
+             agent_console,
+-            clipboard,
+         }
+     }
+ }
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+@@ -269,7 +269,6 @@
+     gpu_vblank_wake: vblank_wake::VblankWake,
+     input_control_wake: input_control_wake::InputControlWake,
+     agent_service_wake: agent_console::ServiceWake,
+-    agent_survives_battery: Arc<AtomicBool>,
+ }
+
+ impl ProbeServices {
+@@ -339,7 +338,6 @@
+             gpu_vblank_wake,
+             input_control_wake,
+             agent_service_wake,
+-            agent_survives_battery,
+         }
+     }
+ }
+@@ -389,8 +387,6 @@
+     /// Joined on drop, when the guest reboots or after the stop report:
+     /// always before the next generation's from_env.
+     agent_console: Option<ServiceThread>,
+-    /// A Linux guest's (spice_clipboard.rs).
+-    clipboard: Option<ServiceThread>,
+ }
+
+ impl BootGeneration {
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
+@@ -73,8 +73,12 @@
+         )+
+     };
+ }
++// The upstream service tests exercise the real agent harness. The cold
++// executable only needs the device exchange and its two wake directions.
++#[cfg_attr(test, path = "hvf_gic_boot_probe/agent_console.rs")]
++#[cfg_attr(not(test), path = "hvf_gic_boot_probe/cwn_console.rs")]
++mod agent_console;
+ probe_modules!(
+-    "hvf_gic_boot_probe/agent_console.rs" => agent_console,
+     "hvf_gic_boot_probe/suspend.rs" => suspend,
+     "hvf_gic_boot_probe/device_shape.rs" => device_shape,
+     "hvf_gic_boot_probe/ramfb_dump.rs" => ramfb_dump,

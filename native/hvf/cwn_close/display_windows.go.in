@@ -1,0 +1,238 @@
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const system32 = `C:\Windows\System32\`
+
+var (
+	user          = syscall.NewLazyDLL(system32 + "user32.dll")
+	getSizes      = user.NewProc("GetDisplayConfigBufferSizes")
+	queryConfig   = user.NewProc("QueryDisplayConfig")
+	getName       = user.NewProc("DisplayConfigGetDeviceInfo")
+	setConfig     = user.NewProc("SetDisplayConfig")
+	createFactory = syscall.NewLazyDLL(system32 + "dxgi.dll").NewProc("CreateDXGIFactory1")
+)
+
+type infoHeader struct {
+	Kind, Size uint32
+	Adapter    luid
+	ID         uint32
+}
+type monitorName struct {
+	Header                infoHeader
+	Flags, Technology     uint32
+	Manufacturer, Product uint16
+	Connector             uint32
+	Name                  [64]uint16
+	Path                  [128]uint16
+}
+
+func query() (config, error) {
+	for range 4 {
+		var n, m uint32
+		rc, _, _ := getSizes.Call(activeOnly, uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&m)))
+		if rc != 0 || n == 0 || m == 0 || n > 16 || m > 64 {
+			return config{}, fmt.Errorf("GetDisplayConfigBufferSizes rc=%d paths=%d modes=%d", rc, n, m)
+		}
+		c := config{make([]path, n), make([]mode, m)}
+		rc, _, _ = queryConfig.Call(activeOnly, uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&c.Paths[0])),
+			uintptr(unsafe.Pointer(&m)), uintptr(unsafe.Pointer(&c.Modes[0])), 0)
+		if rc == 122 {
+			continue
+		}
+		if rc != 0 || n == 0 || m == 0 {
+			return config{}, fmt.Errorf("QueryDisplayConfig rc=%d paths=%d modes=%d", rc, n, m)
+		}
+		c.Paths, c.Modes = c.Paths[:n], c.Modes[:m]
+		return c, nil
+	}
+	return config{}, fmt.Errorf("unstable display configuration")
+}
+
+func names(p path, log logger) identity {
+	var src struct {
+		H    infoHeader
+		Name [32]uint16
+	}
+	var gpu struct {
+		H    infoHeader
+		Name [128]uint16
+	}
+	var mon monitorName
+	src.H = infoHeader{1, uint32(unsafe.Sizeof(src)), p.Source.Adapter, p.Source.ID}
+	mon.Header = infoHeader{2, uint32(unsafe.Sizeof(mon)), p.Target.Adapter, p.Target.ID}
+	gpu.H = infoHeader{4, uint32(unsafe.Sizeof(gpu)), p.Source.Adapter, 0}
+	a, _, _ := getName.Call(uintptr(unsafe.Pointer(&src)))
+	b, _, _ := getName.Call(uintptr(unsafe.Pointer(&gpu)))
+	d, _, _ := getName.Call(uintptr(unsafe.Pointer(&mon)))
+	log("device gdi=%q adapter=%q monitor=%q monitorPath=%q rc=%d/%d/%d", syscall.UTF16ToString(src.Name[:]),
+		syscall.UTF16ToString(gpu.Name[:]), syscall.UTF16ToString(mon.Name[:]), syscall.UTF16ToString(mon.Path[:]), a, b, d)
+	if a != 0 || b != 0 {
+		return identity{}
+	}
+	return identity{syscall.UTF16ToString(src.Name[:]), syscall.UTF16ToString(gpu.Name[:])}
+}
+
+// IDXGIFactory1 -> IDXGIAdapter1 -> IDXGIOutput. Use a new factory after
+// every change: adapter enumeration order is a property of the snapshot.
+type com struct{ VTable *[13]uintptr }
+type adapterDesc struct {
+	Name                                [128]uint16
+	Vendor, Device, Subsystem, Revision uint32
+	Dedicated, System, Shared           uintptr
+	Adapter                             luid
+	Flags                               uint32
+}
+type outputDesc struct {
+	Name                     [32]uint16
+	Left, Top, Right, Bottom int32
+	Attached, Rotation       uint32
+	Monitor                  uintptr
+}
+
+func (p *com) release() { syscall.SyscallN(p.VTable[2], uintptr(unsafe.Pointer(p))) }
+
+func outputs(a *com) ([]output, error) {
+	var result []output
+	for i := 0; i < 16; i++ {
+		var obj *com
+		hr, _, _ := syscall.SyscallN(a.VTable[7], uintptr(unsafe.Pointer(a)), uintptr(i), uintptr(unsafe.Pointer(&obj)))
+		if uint32(hr) == 0x887a0002 {
+			return result, nil
+		}
+		if uint32(hr) != 0 || obj == nil {
+			return nil, fmt.Errorf("EnumOutputs hr=%08x", uint32(hr))
+		}
+		var d outputDesc
+		hr, _, _ = syscall.SyscallN(obj.VTable[7], uintptr(unsafe.Pointer(obj)), uintptr(unsafe.Pointer(&d)))
+		obj.release()
+		if uint32(hr) != 0 {
+			return nil, fmt.Errorf("GetDesc hr=%08x", uint32(hr))
+		}
+		result = append(result, output{syscall.UTF16ToString(d.Name[:]), d.Left, d.Top, d.Right, d.Bottom, d.Attached != 0})
+	}
+	return nil, fmt.Errorf("too many DXGI outputs")
+}
+
+func dxgi(log logger) ([]adapter, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	iid := syscall.GUID{Data1: 0x770aae78, Data2: 0xf26f, Data3: 0x4dba, Data4: [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
+	var factory *com
+	hr, _, _ := createFactory.Call(uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&factory)))
+	if uint32(hr) != 0 || factory == nil {
+		return nil, fmt.Errorf("CreateDXGIFactory1 hr=%08x", uint32(hr))
+	}
+	defer factory.release()
+	var cards []adapter
+	for i := 0; i < 16; i++ {
+		var card *com
+		hr, _, _ = syscall.SyscallN(factory.VTable[12], uintptr(unsafe.Pointer(factory)), uintptr(i), uintptr(unsafe.Pointer(&card)))
+		if uint32(hr) == 0x887a0002 {
+			return cards, nil
+		}
+		if uint32(hr) != 0 || card == nil {
+			return nil, fmt.Errorf("EnumAdapters1 hr=%08x", uint32(hr))
+		}
+		var d adapterDesc
+		hr, _, _ = syscall.SyscallN(card.VTable[10], uintptr(unsafe.Pointer(card)), uintptr(unsafe.Pointer(&d)))
+		if uint32(hr) != 0 {
+			card.release()
+			return nil, fmt.Errorf("GetDesc1 hr=%08x", uint32(hr))
+		}
+		o, err := outputs(card)
+		card.release()
+		if err != nil {
+			return nil, err
+		}
+		a := adapter{syscall.UTF16ToString(d.Name[:]), d.Adapter, d.Vendor, d.Device, d.Flags, o}
+		log("DXGI index=%d luid=%v %04x:%04x flags=%x name=%q outputs=%d %+v", i, a.LUID, a.Vendor, a.Device, a.Flags, a.Name, len(o), o)
+		cards = append(cards, a)
+	}
+	return nil, fmt.Errorf("too many adapters")
+}
+
+func describe(c config, phase string, log logger) []identity {
+	log("%s paths=%d modes=%d fingerprint=%s", phase, len(c.Paths), len(c.Modes), c.fingerprint())
+	ids := make([]identity, len(c.Paths))
+	for i, p := range c.Paths {
+		log("path=%d %+v", i, p)
+		if int(p.Source.Mode) < len(c.Modes) {
+			s := c.Modes[p.Source.Mode]
+			log("source=%d position=(%d,%d) size=%dx%d format=%d", i, s.X, s.Y, s.Width, s.Height, s.Format)
+		}
+		ids[i] = names(p, log)
+	}
+	return ids
+}
+
+func set(c config, step uint32, log logger) uint32 {
+	if !c.valid() || (step != validate && step != apply) {
+		return 87
+	}
+	input := c.copy()
+	rc, _, _ := setConfig.Call(uintptr(len(input.Paths)), uintptr(unsafe.Pointer(&input.Paths[0])),
+		uintptr(len(input.Modes)), uintptr(unsafe.Pointer(&input.Modes[0])), uintptr(supplied|step))
+	log("SetDisplayConfig flags=0x%x paths=%d fingerprint=%s rc=%d", supplied|step, len(input.Paths), c.fingerprint(), rc)
+	return uint32(rc)
+}
+
+func prepare(log logger) (config, config, error) {
+	c, err := query()
+	if err != nil {
+		return config{}, config{}, err
+	}
+	ids := describe(c, "original", log)
+	cards, err := dxgi(log)
+	if err != nil {
+		return config{}, config{}, err
+	}
+	v, err := identify(c, ids, cards)
+	if err != nil {
+		return config{}, config{}, err
+	}
+	plan, err := selectPlan(c, v, func(candidate config) uint32 { return set(candidate, validate, log) })
+	if err == nil {
+		log("plan paths=%d VirtIO=%v proposed=%s", len(plan.Paths), plan.Paths[0].Source.Adapter, plan.fingerprint())
+		for i, p := range plan.Paths {
+			s := plan.Modes[p.Source.Mode]
+			log("proposed priority=%d adapter=%v position=(%d,%d)", i, s.Adapter, s.X, s.Y)
+		}
+	}
+	return c, plan, err
+}
+
+func current(want config, log logger) bool {
+	got, err := query()
+	if err != nil {
+		log("readback error: %v", err)
+		return false
+	}
+	log("readback fingerprint=%s", got.fingerprint())
+	return want.valid() && want.fingerprint() == got.fingerprint()
+}
+
+func restored(original config, log logger) bool {
+	stable := func() bool {
+		if !current(original, log) {
+			return false
+		}
+		time.Sleep(300 * time.Millisecond)
+		return current(original, log)
+	}
+	if recoverDisplay(stable, func(step uint32) uint32 { return set(original, step, log) }, time.Sleep) {
+		log("restore verified twice")
+		return true
+	}
+	log("CRITICAL restore NOT verified")
+	if got, err := query(); err == nil {
+		describe(got, "restore-failed", log)
+	}
+	return false
+}
