@@ -1,0 +1,228 @@
+Cocoa-Way: 1080p indexed pass adaptation of D3D12Multithreading.
+The MIT License (MIT)
+
+Copyright (c) 2015 Microsoft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- Main.cpp
++++ Main.cpp
+@@ -16,5 +16,5 @@
+ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
+ {
+-    D3D12Multithreading sample(1280, 720, L"D3D12 Multithreading Sample");
++    D3D12Multithreading sample(1920, 1080, L"D3D12 Multithreading Sample");
+     return Win32Application::Run(&sample, hInstance, nCmdShow);
+ }
+--- D3D12Multithreading.cpp
++++ D3D12Multithreading.cpp
+@@ -54,4 +54,117 @@
+ 
+ // Load the rendering pipeline dependencies.
++#include "indexed_pass.h"
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan_core.h>
++#include <vector>
++
++// The first five interop methods as declared by the pinned vkd3d-proton provider.
++struct Interop8: IUnknown {
++    virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID,void**)=0;
++    virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT*,const char**)=0;
++    virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT*,const char**)=0;
++    virtual HRESULT STDMETHODCALLTYPE GetDeviceFeatures(const VkPhysicalDeviceFeatures2**)=0;
++    virtual HRESULT STDMETHODCALLTYPE GetVulkanHandles(VkInstance*,VkPhysicalDevice*,VkDevice*)=0;
++};
++static constexpr GUID iid_dxvk={0x39da4e09,0xbd1c,0x4198,{0x9f,0xae,0x86,0xbb,0xe3,0xbe,0x41,0xfd}};
++static UINT mdiCap(ID3D12Device *device) {
++    ComPtr<Interop8> view;
++    if (FAILED(device->QueryInterface(iid_dxvk,(void**)view.GetAddressOf()))) ExitProcess(120);
++    const VkPhysicalDeviceFeatures2 *f=nullptr;
++    if (FAILED(view->GetDeviceFeatures(&f)) || !f) ExitProcess(121);
++    if (!f->features.multiDrawIndirect) ExitProcess(122);
++    VkInstance inst; VkPhysicalDevice physical; VkDevice logical;
++    if (FAILED(view->GetVulkanHandles(&inst,&physical,&logical))) ExitProcess(123);
++    auto mod=GetModuleHandleW(L"winevulkan.dll");
++    if (!mod) ExitProcess(124);
++    auto get=(PFN_vkGetInstanceProcAddr)GetProcAddress(mod,"vkGetInstanceProcAddr");
++    if (!get) ExitProcess(125);
++    auto props=(PFN_vkGetPhysicalDeviceProperties)get(inst,"vkGetPhysicalDeviceProperties");
++    if (!props) ExitProcess(126);
++    VkPhysicalDeviceProperties p={};
++    props(physical,&p);
++    return p.limits.maxDrawIndirectCount;
++}
++static cw_indexed_pass *shadowPass[NumContexts], *scenePass[NumContexts];
++static UINT mdiCount[NumContexts], shadows[NumContexts], scenes[NumContexts];
++static bool useBatch, pairCheck;
++static UINT reqCap=16;
++static void setupMDI(ID3D12Device *device, const UINT8 *data, UINT sz) {
++    auto cmd=GetCommandLineW();
++    pairCheck=wcsstr(cmd,L"--cw-pair")!=nullptr;
++    useBatch=wcsstr(cmd,L"--cw-batch")!=nullptr;
++    if(wcsstr(cmd,L"--cw-wide"))reqCap=342;
++    if(wcsstr(cmd,L"--cw-state"))reqCap=1;
++    if(!useBatch && !pairCheck && !wcsstr(cmd,L"--cw-direct"))ExitProcess(118);
++    if(reqCap>1 && mdiCap(device)<reqCap) ExitProcess(127);
++    using namespace SampleAssets;
++    if(sz < IndexDataOffset+IndexDataSize || StandardIndexFormat!=DXGI_FORMAT_R32_UINT ||
++       VertexDataSize%StandardVertexStride || IndexDataSize%4 || IndexDataOffset%4) ExitProcess(128);
++    for (UINT i=0;i<NumContexts;i++) {
++        cw_mdi_draw a[_countof(Draws)];
++        uint32_t mat[_countof(Draws)],nil[_countof(Draws)]={};
++        UINT n=0;
++        for(UINT k=i;k<_countof(Draws);k+=NumContexts) {
++            auto &v=Draws[k];
++            if(v.DiffuseTextureIndex<0 || v.DiffuseTextureIndex+1>=_countof(Textures))ExitProcess(129);
++            mat[n]=v.DiffuseTextureIndex;
++            a[n++]={v.IndexCount,1,v.IndexStart,static_cast<int32_t>(v.VertexBase),0};
++        }
++        auto *ib=(const uint32_t *)(data+IndexDataOffset);
++        if (FAILED(CWCreateIndexedPass(device,a,nil,n,1,ib,IndexDataSize/4,
++                    VertexDataSize/StandardVertexStride,reqCap,&shadowPass[i])))ExitProcess(130);
++        if (FAILED(CWCreateIndexedPass(device,a,mat,n,_countof(Textures)-1,ib,IndexDataSize/4,
++                    VertexDataSize/StandardVertexStride,reqCap,&scenePass[i])))ExitProcess(131);
++        mdiCount[i]=n;
++    }
++}
++static void releaseMDI() {
++    for (UINT i=0;i<NumContexts;i++) {
++        CWReleaseIndexedPass(scenePass[i]);scenePass[i]=nullptr;
++        CWReleaseIndexedPass(shadowPass[i]);shadowPass[i]=nullptr;
++    }
++}
++static void compareFrame(ID3D12Device* dev, ID3D12CommandQueue *queue, ID3D12Resource *target,bool second) {
++    static std::vector<uint32_t> reference;
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp={};
++    D3D12_RESOURCE_DESC desc={}; target->GetDesc(&desc);
++    UINT64 bytes=0;
++    dev->GetCopyableFootprints(&desc,0,1,0,&fp,nullptr,nullptr,&bytes);
++    if(desc.Width!=1920 || desc.Height!=1080 || desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM ||
++       fp.Offset || fp.Footprint.RowPitch!=7680 || bytes!=1920*1080*4) ExitProcess(136);
++    ComPtr<ID3D12CommandAllocator> alloc;
++    ComPtr<ID3D12GraphicsCommandList> list;
++    ComPtr<ID3D12Resource> dst;
++    ComPtr<ID3D12Fence> fence;
++    ThrowIfFailed(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)));
++    ThrowIfFailed(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&list)));
++    auto heap=CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
++    auto buf=CD3DX12_RESOURCE_DESC::Buffer(bytes);
++    ThrowIfFailed(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buf,
++                              D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&dst)));
++    ThrowIfFailed(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
++    D3D12_RESOURCE_BARRIER barrier=CD3DX12_RESOURCE_BARRIER::Transition(target,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
++    list->ResourceBarrier(1,&barrier);
++    CD3DX12_TEXTURE_COPY_LOCATION to(dst.Get(),fp), from(target,0u);
++    list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
++    std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
++    list->ResourceBarrier(1,&barrier);ThrowIfFailed(list->Close());
++    ID3D12CommandList *q[]={list.Get()};queue->ExecuteCommandLists(1,q);
++    HANDLE h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
++    if (!h) ExitProcess(137);
++    ThrowIfFailed(queue->Signal(fence.Get(),1));ThrowIfFailed(fence->SetEventOnCompletion(1,h));
++    if(WaitForSingleObject(h,3000)!=WAIT_OBJECT_0 || fence->GetCompletedValue()!=1)ExitProcess(138);
++    CloseHandle(h);
++    uint32_t *map;D3D12_RANGE read={0,(SIZE_T)bytes},empty={};
++    ThrowIfFailed(dst->Map(0,&read,(void**)&map));
++    if(!second) {
++        size_t changed=0;
++        for(size_t i=0;i<bytes/4;i++)changed+=map[i]!=map[0];
++        if(changed<10000)ExitProcess(139);
++        reference.assign(map,map+bytes/4);
++    } else if(reference.size()*4!=bytes || memcmp(map,reference.data(),bytes))ExitProcess(140);
++    dst->Unmap(0,&empty);
++}
++static UINT sequence8;
+ void D3D12Multithreading::LoadPipeline()
+ {
+@@ -75,4 +188,6 @@
+     ComPtr<IDXGIFactory4> factory;
+     ThrowIfFailed(CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&factory)));
++
++
+ 
+     if (m_useWarpDevice)
+@@ -675,4 +790,5 @@
+     }
+ 
++    setupMDI(m_device.Get(),pAssetData,fileSize);
+     free(pAssetData);
+ 
+@@ -859,5 +975,5 @@
+ 
+     m_cpuTimer.Tick(NULL);
+-    float frameTime = static_cast<float>(m_timer.GetElapsedSeconds());
++    float frameTime = 1.0f/90.0f;
+     float frameChange = 2.0f * frameTime;
+ 
+@@ -871,5 +987,5 @@
+         m_camera.RotatePitch(-frameChange);
+ 
+-    if (m_keyboardInput.animate)
++    if (m_keyboardInput.animate && (!pairCheck || !(sequence8&1)))
+     {
+         for (int i = 0; i < NumLights; i++)
+@@ -896,4 +1012,5 @@
+     try
+     {
++        if(pairCheck) useBatch=(sequence8&1)!=0;
+         BeginFrame();
+ 
+@@ -928,4 +1045,12 @@
+ #endif
+ 
++        if(useBatch){
++            UINT calls=0;
++            for (UINT j=0;j<NumContexts;j++) { if(!scenes[j] || !shadows[j])ExitProcess(132);calls+=scenes[j]+shadows[j]; }
++            if(calls!=(reqCap==1 ? 2050 : reqCap==342 ? 157 : 252))ExitProcess(133);
++        }
++        if(pairCheck && (sequence8/2==9 || sequence8/2==96 || sequence8/2==202))
++            compareFrame(m_device.Get(),m_commandQueue.Get(),m_renderTargets[m_frameIndex].Get(),useBatch);
++        sequence8++;
+         m_cpuTimer.Tick(NULL);
+         if (m_titleCount == TitleThrottle)
+@@ -974,4 +1099,5 @@
+ void D3D12Multithreading::ReleaseD3DResources()
+ {
++    releaseMDI();
+     m_fence.Reset();
+     ResetComPtrArray(&m_renderTargets);
+@@ -1029,4 +1155,6 @@
+     }
+ 
++    if(sequence8!=480)ExitProcess(141);
++    releaseMDI();
+     // Close thread events and thread handles.
+     for (int i = 0; i < NumContexts; i++)
+@@ -1209,4 +1337,7 @@
+         PIXBeginEvent(pShadowCommandList, 0, L"Worker drawing shadow pass...");
+ 
++        if (useBatch) {
++            shadows[threadIndex]=CWRecordIndexedPass(shadowPass[threadIndex],pShadowCommandList,0,nullptr,0);
++        } else
+         for (int j = threadIndex; j < _countof(SampleAssets::Draws); j += NumContexts)
+         {
+@@ -1241,4 +1372,8 @@
+         const UINT cbvSrvDescriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+         const UINT nullSrvCount = 2;
++        if (useBatch) {
++            CD3DX12_GPU_DESCRIPTOR_HANDLE start(cbvSrvHeapStart,nullSrvCount,cbvSrvDescriptorSize);
++            scenes[threadIndex]=CWRecordIndexedPass(scenePass[threadIndex],pSceneCommandList,0,&start,cbvSrvDescriptorSize);
++        } else
+         for (int j = threadIndex; j < _countof(SampleAssets::Draws); j += NumContexts)
+         {

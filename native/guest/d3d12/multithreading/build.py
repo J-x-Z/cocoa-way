@@ -1,0 +1,192 @@
+"""Offline x64 MinGW build of Microsoft's D3D12Multithreading with Cocoa-Way indexed passes.
+
+python3 -IBS build.py --source FLAT_PORT --out NEW --prepare-only
+python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN \
+    --vulkan-include INCLUDE [--aether-root SDK]
+python3 -IBS build.py --source MIRROR --from-upstream --out NEW --prepare-only
+python3 -IBS build.py --source MIRROR --from-upstream --out NEW --tools LLVM_MINGW_BIN \
+    --vulkan-include INCLUDE --vkd3d-prefix HOST_PREFIX [--aether-root SDK]
+
+The default input is the pinned MinGW port including its two compiled shaders.
+Alternatively, stage the repositories in sources.json at MIRROR/<repository>/
+with their original relative paths and root LICENSEs, without converting line
+endings. This script never fetches them. --prepare-only retains src/ and does
+not run a compiler; upstream preparation stops at verified HLSL. A full upstream
+build uses the native/graphics/deps cw12 prefix to compile and check both CSOs.
+Run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
+Wine/vkd3d-proton provider. The Windows application is never run by this build.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+PINS = json.loads((HERE / "sources.json").read_bytes())
+UNITS = ("Main1080.cpp", "Batch1080.cpp", "Camera.cpp", "DXSample.cpp",
+         "FrameResource.cpp", "Win32Application.cpp")
+
+
+def verify(path, expected):
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(f"SHA256 mismatch: {path.name}")
+
+
+def patch(src, filename):
+    subprocess.run(["patch", "-s", "-f", "-F", "0", "-p0", "-i", HERE / filename],
+                   cwd=src, check=True)
+
+
+def mingw_headers(src):
+    # Recover MinGW's __uuidof declarations from the same MIDL interfaces
+    # used for the COM calls, retaining the header's original GUID spelling.
+    text = (src / "d3d12.h").read_text(encoding="ascii")
+    lines = ["#pragma once"]
+    for guid, name in re.findall(r'MIDL_INTERFACE\("([0-9a-fA-F-]+)"\)\s+(\w+)\s*:', text):
+        a, b, c, d, e = guid.split("-")
+        args = ",0x".join([a, b, c] + re.findall("..", d + e))
+        lines.append(f"__CRT_UUID_DECL({name},0x{args})")
+    for kind in ("CPU", "GPU"):
+        handle = f"D3D12_{kind}_DESCRIPTOR_HANDLE"
+        lines.extend([f"template<class Heap> inline {handle} {kind.lower()}Start(const Heap &heap){{",
+                      f"    {handle} ret={{}};",
+                      f"    heap->Get{kind}DescriptorHandleForHeapStart(&ret);",
+                      "    return ret;", "}"])
+    (src / "MS_abi.h").write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+    (src / "pix3.h").write_bytes(
+        b"// PIX instrumentation is not linked in this local MinGW build.\n#pragma once\n"
+        b"#define PIXBeginEvent(...) ((void)0)\n#define PIXEndEvent(...) ((void)0)\n"
+        b"#define PIXSetMarker(...) ((void)0)\n")
+
+
+def prepare(base, src, app, upstream):
+    paths = {}
+    generated = ("MS_abi.h", "pix3.h")
+    if upstream:
+        for repo, spec in PINS["upstream"].items():
+            paths[spec["license"]] = base / repo / "LICENSE"
+            for name in spec["files"]:
+                paths[name] = base / repo / spec["directory"] / name
+    for group, dest in (("source", src), ("runtime", app), ("licenses", app / "licenses")):
+        dest.mkdir()
+        for name, expected in PINS[group].items():
+            if upstream and (name in generated or name.endswith(".cso")):
+                continue
+            source = paths[name] if upstream else base / name
+            if source.is_symlink() or not source.is_file():
+                raise ValueError(f"expected regular input: {name}")
+            shutil.copyfile(source, dest / name)
+            if upstream:
+                expected = PINS["before_port"].get(name, expected)
+            verify(dest / name, expected)
+
+    if upstream:
+        patch(src, "mingw.patch")
+        mingw_headers(src)
+        for name in (*PINS["before_port"], *generated):
+            verify(src / name, PINS["source"][name])
+
+    # Apply only to the private snapshot. Both postimages must match exactly.
+    patch(src, "indexed-1080.patch")
+    for original, name in (("Main.cpp", "Main1080.cpp"),
+                           ("D3D12Multithreading.cpp", "Batch1080.cpp")):
+        (src / original).rename(src / name)
+        verify(src / name, PINS["patched"][name])
+
+
+def shaders(prefix, src, app):
+    prefix = prefix.resolve(strict=True)
+    compiler = src.parent / "compile-shaders"
+    subprocess.run(["cc", "-std=c11", "-O2", "-I", prefix / "include/vkd3d",
+                    HERE / "compile.c", prefix / "lib/libvkd3d-shader.a",
+                    prefix / "lib/libvkd3d-common.a", "-lm", "-o", compiler],
+                   cwd=src.parent, check=True)
+    with (src / "shaders.hlsl").open("rb") as stream:
+        subprocess.run([compiler], cwd=app, stdin=stream, check=True)
+    for name, pin in PINS["runtime"].items():
+        if name.endswith(".cso"):
+            verify(app / name, pin)
+
+
+def build(args, src, app):
+    tools = args.tools.resolve(strict=True)
+    vk = args.vulkan_include.resolve(strict=True)
+    if not (vk / "vulkan/vulkan_core.h").is_file():
+        raise ValueError("expected vulkan/vulkan_core.h below --vulkan-include")
+    cc = tools / "x86_64-w64-mingw32-clang"
+    cxx = tools / "x86_64-w64-mingw32-clang++"
+    rc = tools / "x86_64-w64-mingw32-windres"
+    for tool in (cc, cxx, rc):
+        if not tool.is_file() or not os.access(tool, os.X_OK):
+            raise ValueError(f"missing LLVM-MinGW tool: {tool.name}")
+    if args.from_upstream:
+        shaders(args.vkd3d_prefix, src, app)
+    full = src.parent / "full"
+    config = ["cmake", "-G", "Ninja", "-S", HERE.parent, "-B", full,
+              "-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64",
+              f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_RC_COMPILER={rc}",
+              "-DCMAKE_BUILD_TYPE=Release"]
+    if args.aether_root:
+        config.append(f"-DCW_AETHER_ROOT={args.aether_root.resolve(strict=True)}")
+    subprocess.run(config, cwd=src.parent, check=True)
+    subprocess.run(["cmake", "--build", full, "--target", "cocoa_way_dxgi", "--parallel", "2"],
+                   cwd=src.parent, check=True)
+    subprocess.run([cxx, "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-DNDEBUG",
+                    "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00", "-static",
+                    f"-I{src}", f"-I{HERE.parent}", "-idirafter", vk,
+                    "-Wno-ignored-qualifiers", "-Wno-microsoft", "-Wno-address-of-temporary",
+                    "-fms-extensions", "-mwindows", "-Wl,--no-insert-timestamp", *UNITS,
+                    full / "libcocoa_way_dxgi.a", "-ld3d12", "-ldxgi", "-ldxguid",
+                    "-ld3dcompiler", "-lshell32", "-lole32", "-luuid", "-luser32",
+                    "-o", app / "multithread.exe"], cwd=src, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--from-upstream", action="store_true")
+    parser.add_argument("--vkd3d-prefix", type=Path)
+    parser.add_argument("--tools", type=Path)
+    parser.add_argument("--vulkan-include", type=Path)
+    parser.add_argument("--aether-root", type=Path)
+    args = parser.parse_args()
+    if not args.prepare_only and not (args.tools and args.vulkan_include):
+        parser.error("building requires --tools and --vulkan-include")
+    if args.from_upstream and not args.prepare_only and not args.vkd3d_prefix:
+        parser.error("building from upstream requires --vkd3d-prefix")
+    if args.vkd3d_prefix and not args.from_upstream:
+        parser.error("--vkd3d-prefix requires --from-upstream")
+    out = args.out.absolute()
+    if os.path.lexists(out):
+        parser.error("--out must be a new directory")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".multithreading-") as name:
+        work = Path(name).resolve()
+        src, app = work / "src", work / "app"
+        os.environ.update(TMPDIR=str(work), TMP=str(work), TEMP=str(work),
+                          CMAKE_BUILD_PARALLEL_LEVEL="2", CCACHE_DISABLE="1")
+        prepare(args.source, src, app, args.from_upstream)
+        if args.prepare_only:
+            src.rename(app / "src")
+        else:
+            build(args, src, app)
+        app.rename(out)
+    print("prepared" if args.prepare_only else "built", out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"multithreading: {exc}")

@@ -1,0 +1,196 @@
+Cocoa-Way: MinGW adaptation of D3D12Multithreading.
+The MIT License (MIT)
+
+Copyright (c) 2015 Microsoft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- D3D12Multithreading.cpp
++++ D3D12Multithreading.cpp
+@@ -17,6 +17,5 @@
+ bool D3D12Multithreading::s_bIsEnhancedBarriersEnabled = false;
+ 
+-extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = 618; }
+-extern "C" { __declspec(dllexport) extern const char* D3D12SDKPath = u8".\\D3D12\\"; }
++// Use the existing system D3D12 provider, not an Agility SDK directory.
+ 
+ D3D12Multithreading::D3D12Multithreading(UINT width, UINT height, std::wstring name) :
+@@ -37,5 +36,7 @@
+     m_keyboardInput.animate = true;
+ 
+-    ThrowIfFailed(DXGIDeclareAdapterRemovalSupport());
++    auto declare = reinterpret_cast<HRESULT(WINAPI*)()>(GetProcAddress(
++        GetModuleHandleW(L"dxgi.dll"), "DXGIDeclareAdapterRemovalSupport"));
++    if (declare) ThrowIfFailed(declare());
+ }
+ 
+@@ -275,5 +276,5 @@
+ 
+     // Create render target views (RTVs).
+-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart());
++    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(cpuStart(m_rtvHeap));
+     for (UINT i = 0; i < FrameCount; i++)
+     {
+@@ -332,5 +333,5 @@
+ 
+         // Create the depth stencil view.
+-        m_device->CreateDepthStencilView(m_depthStencil.Get(), nullptr, m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
++        m_device->CreateDepthStencilView(m_depthStencil.Get(), nullptr, cpuStart(m_dsvHeap));
+     }
+ 
+@@ -530,5 +531,5 @@
+ 
+         // Get a handle to the start of the descriptor heap.
+-        CD3DX12_CPU_DESCRIPTOR_HANDLE cbvSrvHandle(m_cbvSrvHeap->GetCPUDescriptorHandleForHeapStart());
++        CD3DX12_CPU_DESCRIPTOR_HANDLE cbvSrvHandle(cpuStart(m_cbvSrvHeap));
+ 
+         {
+@@ -682,5 +683,5 @@
+ 
+         // Get a handle to the start of the descriptor heap.
+-        CD3DX12_CPU_DESCRIPTOR_HANDLE samplerHandle(m_samplerHeap->GetCPUDescriptorHandleForHeapStart());
++        CD3DX12_CPU_DESCRIPTOR_HANDLE samplerHandle(cpuStart(m_samplerHeap));
+ 
+         // Describe and create the wrapping sampler, which is used for 
+@@ -954,4 +955,6 @@
+         ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), m_fenceValue));
+         m_fenceValue++;
++        static UINT presents = 0;
++        if (++presents == 480) PostQuitMessage(0);
+     }
+     catch (HrException& e)
+@@ -1121,7 +1124,7 @@
+     // Clear the render target and depth stencil.
+     const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), m_frameIndex, m_rtvDescriptorSize);
++    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(cpuStart(m_rtvHeap), m_frameIndex, m_rtvDescriptorSize);
+     m_pCurrentFrameResource->m_commandLists[CommandListPre]->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+-    m_pCurrentFrameResource->m_commandLists[CommandListPre]->ClearDepthStencilView(m_dsvHeap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
++    m_pCurrentFrameResource->m_commandLists[CommandListPre]->ClearDepthStencilView(cpuStart(m_dsvHeap), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+ 
+     ThrowIfFailed(m_pCurrentFrameResource->m_commandLists[CommandListPre]->Close());
+@@ -1199,5 +1202,5 @@
+ 
+         // Set null SRVs for the diffuse/normal textures.
+-        pShadowCommandList->SetGraphicsRootDescriptorTable(0, m_cbvSrvHeap->GetGPUDescriptorHandleForHeapStart());
++        pShadowCommandList->SetGraphicsRootDescriptorTable(0, gpuStart(m_cbvSrvHeap));
+ 
+         // Distribute objects over threads by drawing only 1/NumContexts 
+@@ -1229,11 +1232,11 @@
+         // passes for this frame have been submitted.
+         SetCommonPipelineState(pSceneCommandList);
+-        CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), m_frameIndex, m_rtvDescriptorSize);
+-        CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
++        CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(cpuStart(m_rtvHeap), m_frameIndex, m_rtvDescriptorSize);
++        CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(cpuStart(m_dsvHeap));
+         m_pCurrentFrameResource->Bind(pSceneCommandList, TRUE, &rtvHandle, &dsvHandle);
+ 
+         PIXBeginEvent(pSceneCommandList, 0, L"Worker drawing scene pass...");
+ 
+-        D3D12_GPU_DESCRIPTOR_HANDLE cbvSrvHeapStart = m_cbvSrvHeap->GetGPUDescriptorHandleForHeapStart();
++        D3D12_GPU_DESCRIPTOR_HANDLE cbvSrvHeapStart = gpuStart(m_cbvSrvHeap);
+         const UINT cbvSrvDescriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+         const UINT nullSrvCount = 2;
+@@ -1271,5 +1274,5 @@
+     pCommandList->IASetVertexBuffers(0, 1, &m_vertexBufferView);
+     pCommandList->IASetIndexBuffer(&m_indexBufferView);
+-    pCommandList->SetGraphicsRootDescriptorTable(3, m_samplerHeap->GetGPUDescriptorHandleForHeapStart());
++    pCommandList->SetGraphicsRootDescriptorTable(3, gpuStart(m_samplerHeap));
+     pCommandList->OMSetStencilRef(0);
+ 
+--- DXSample.cpp
++++ DXSample.cpp
+@@ -73,5 +73,5 @@
+             // Check to see whether the adapter supports Direct3D 12, but don't create the
+             // actual device yet.
+-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device), nullptr)))
++            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+             {
+                 break;
+@@ -96,5 +96,5 @@
+             // Check to see whether the adapter supports Direct3D 12, but don't create the
+             // actual device yet.
+-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device), nullptr)))
++            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+             {
+                 break;
+--- DXSampleHelper.h
++++ DXSampleHelper.h
+@@ -12,4 +12,13 @@
+ #pragma once
+ #include <stdexcept>
++namespace Microsoft { namespace WRL { namespace Wrappers {
++struct FileHandle {
++    HANDLE file;
++    explicit FileHandle(HANDLE h):file(h) {}
++    ~FileHandle(){ if (file!=INVALID_HANDLE_VALUE) CloseHandle(file); }
++    HANDLE Get() const {return file;}
++    FileHandle(const FileHandle&)=delete;
++};
++}}}
+ 
+ // Note that while ComPtr is used to manage the lifetime of resources on the CPU,
+@@ -194,6 +203,7 @@
+ // Assigns the name of the variable as the name of the object.
+ // The indexed variant will include the index in the name of the object.
+-#define NAME_D3D12_OBJECT(x) SetName((x).Get(), L#x)
+-#define NAME_D3D12_OBJECT_INDEXED(x, n) SetNameIndexed((x)[n].Get(), L#x, n)
++#define WIDENAME_HERE(s) L##s
++#define NAME_D3D12_OBJECT(x) SetName((x).Get(), WIDENAME_HERE(#x))
++#define NAME_D3D12_OBJECT_INDEXED(x, n) SetNameIndexed((x)[n].Get(), WIDENAME_HERE(#x), n)
+ 
+ inline UINT CalculateConstantBufferByteSize(UINT byteSize)
+--- FrameResource.cpp
++++ FrameResource.cpp
+@@ -97,5 +97,5 @@
+     // it based on the frame resource index.
+     const UINT dsvDescriptorSize = pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+-    CD3DX12_CPU_DESCRIPTOR_HANDLE depthHandle(pDsvHeap->GetCPUDescriptorHandleForHeapStart(), 1 + frameResourceIndex, dsvDescriptorSize); // + 1 for the shadow map.
++    CD3DX12_CPU_DESCRIPTOR_HANDLE depthHandle(cpuStart(pDsvHeap), 1 + frameResourceIndex, dsvDescriptorSize); // + 1 for the shadow map.
+ 
+     // Describe and create the shadow depth view and cache the CPU 
+@@ -114,6 +114,6 @@
+     const UINT textureCount = _countof(SampleAssets::Textures);    // Diffuse + normal textures near the start of the heap.  Ideally, track descriptor heap contents/offsets at a higher level.
+     const UINT cbvSrvDescriptorSize = pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    CD3DX12_CPU_DESCRIPTOR_HANDLE cbvSrvCpuHandle(pCbvSrvHeap->GetCPUDescriptorHandleForHeapStart());
+-    CD3DX12_GPU_DESCRIPTOR_HANDLE cbvSrvGpuHandle(pCbvSrvHeap->GetGPUDescriptorHandleForHeapStart());
++    CD3DX12_CPU_DESCRIPTOR_HANDLE cbvSrvCpuHandle(cpuStart(pCbvSrvHeap));
++    CD3DX12_GPU_DESCRIPTOR_HANDLE cbvSrvGpuHandle(gpuStart(pCbvSrvHeap));
+     m_nullSrvHandle = cbvSrvGpuHandle;
+     cbvSrvCpuHandle.Offset(nullSrvCount + textureCount + (frameResourceIndex * FrameCount), cbvSrvDescriptorSize);
+--- shaders.hlsl
++++ shaders.hlsl
+@@ -129,5 +129,5 @@
+ 
+     // What weighted fraction of the 4 samples are nearer to the light than this pixel?
+-    float4 vShadowTests = select(vShadowDepths >= vLightSpaceDepth, 1.0f, 0.0f);
++    float4 vShadowTests = (float4)(vShadowDepths >= vLightSpaceDepth);
+     return dot(vBilinearWeights, vShadowTests);
+ }
+--- stdafx.h
++++ stdafx.h
+@@ -23,6 +23,7 @@
+ 
+ #include <d3d12.h>
++#include "MS_abi.h"
+ #include <dxgi1_6.h>
+-#include <D3Dcompiler.h>
++#include <d3dcompiler.h>
+ #include <DirectXMath.h>
+ #include "d3dx12.h"
