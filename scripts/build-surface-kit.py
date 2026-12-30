@@ -28,7 +28,7 @@ def panel_app(guest, release, choices):
         raise ValueError("Expected an ARM64 Linux guest bridge.")
     fields = (b"--capabilities", b'"panel_app":', b'"panel_check":')
     if choices:
-        fields += (b'"panel_choices":', b'"panel_clipboard":', b'"panel_decorations":')
+        fields += (b'"panel_choices":', b'"panel_clipboard":', b'"panel_clipboard_check":', b'"panel_decorations":')
     if not all(field in binary for field in fields):
         raise ValueError("Expected a panel bridge with app, check and offer capabilities.")
     # Only the OUT_DIR referenced by *this* executable's Cargo dep-info counts.
@@ -145,7 +145,8 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
     app_info = panel_app(guest, bridge["PROBE"] / bridge["ARCH"] / "release", choices)
     if choices:
         app_info.update(offer="cocoa-way-bridge offer /absolute/first /absolute/second", max_choices=8,
-                        manual_clipboard=dict(option="--clipboard", default=False, formats=["utf8", "png"]))
+                        manual_clipboard=dict(option="--clipboard", default=False, formats=["utf8", "png"],
+                                              check="cocoa-way-bridge check --clipboard /absolute/program"))
 
     def run(*args):
         subprocess.run(args, cwd=ROOT, check=True, env=dict(os.environ, TMPDIR=str(folder)),

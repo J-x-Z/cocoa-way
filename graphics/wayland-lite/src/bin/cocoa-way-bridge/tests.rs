@@ -226,8 +226,34 @@ fn panel_check_never_runs_a_program_or_accepts_arguments() {
 }
 
 #[test]
+fn panel_check_clipboard_is_opt_in_and_has_no_program_arguments() {
+    let parse =
+        |s: &str| check_options(&s.split_whitespace().map(OsString::from).collect::<Vec<_>>());
+    for bad in [
+        "--clipboard --clipboard",
+        "--clipboard --layout",
+        "--clipboard --paced",
+        "--clipboard relative",
+        "--clipboard /app arg",
+        "/app --clipboard",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    if !APPLICATION_KIT {
+        assert!(parse("--clipboard").is_err());
+        return;
+    }
+    assert_eq!(parse("--clipboard").unwrap(), (Layout::Us, true));
+    for args in ["--layout fr --clipboard", "--clipboard --layout fr"] {
+        let mut check: Vec<_> = args.split_whitespace().map(OsString::from).collect();
+        check.push(std::env::current_exe().unwrap().into_os_string());
+        assert_eq!(check_options(&check).unwrap(), (Layout::Fr, true));
+    }
+}
+
+#[test]
 fn panel_layout_is_a_single_guest_option_before_the_program() {
-    assert_eq!(check_layout(&[]).unwrap(), Layout::Us);
+    assert_eq!(check_options(&[]).unwrap(), (Layout::Us, false));
     for layout in Layout::ALL {
         let name = layout.name();
         let options = args(&format!(
@@ -241,11 +267,11 @@ fn panel_layout_is_a_single_guest_option_before_the_program() {
         assert!(!options.device.text() && !options.device.png());
         assert_eq!(options.args, ["--layout", "xy"]);
         let mut check = vec!["--layout".into(), name.into()];
-        assert_eq!(check_layout(&check).unwrap(), layout);
+        assert_eq!(check_options(&check).unwrap(), (layout, false));
         check.push(std::env::current_exe().unwrap().into_os_string());
-        assert_eq!(check_layout(&check).unwrap(), layout);
+        assert_eq!(check_options(&check).unwrap(), (layout, false));
         check.push("--flag".into());
-        assert!(check_layout(&check).is_err());
+        assert!(check_options(&check).is_err());
     }
     for bad in [
         "app --layout",
@@ -259,8 +285,8 @@ fn panel_layout_is_a_single_guest_option_before_the_program() {
     ] {
         assert!(args(bad).is_err(), "{bad}");
     }
-    assert!(check_layout(&["--layout".into(), "us,fr".into()]).is_err());
-    assert!(check_layout(&["--layout".into(), "de".into(), "/".into()]).is_err());
+    assert!(check_options(&["--layout".into(), "us,fr".into()]).is_err());
+    assert!(check_options(&["--layout".into(), "de".into(), "/".into()]).is_err());
 }
 
 #[cfg(all(target_os = "linux", feature = "panel-keymap"))]
@@ -379,7 +405,7 @@ fn panel_clipboard_is_explicit_and_panel_only() {
     assert_eq!(
         panel_capabilities(),
         format!(
-            r#","panel_clipboard":{0},"panel_decorations":{0}"#,
+            r#","panel_clipboard":{0},"panel_decorations":{0},"panel_clipboard_check":{0}"#,
             cfg!(target_os = "linux")
         )
     );
@@ -438,7 +464,10 @@ fn panel_clipboard_missing_port_hint_survives_offer_redaction() {
     let missing = || io::Error::new(ErrorKind::NotFound, "private details");
     let hint = offer_error(port_error(Device::PanelClipboard, missing()));
     assert_eq!(hint.kind(), ErrorKind::NotFound);
-    assert!(hint.to_string().contains("Start + Manual Clipboard"));
+    assert!(
+        hint.to_string()
+            .contains("Manual Clipboard in App Windows Startup Options")
+    );
     assert!(!hint.to_string().contains("private details"));
     assert_eq!(
         offer_error(port_error(Device::Panel, missing())).to_string(),

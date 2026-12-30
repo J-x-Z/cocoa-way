@@ -177,9 +177,9 @@ fn panel_capabilities() -> &'static str {
     if !APPLICATION_KIT {
         ""
     } else if cfg!(target_os = "linux") {
-        r#","panel_clipboard":true,"panel_decorations":true"#
+        r#","panel_clipboard":true,"panel_decorations":true,"panel_clipboard_check":true"#
     } else {
-        r#","panel_clipboard":false,"panel_decorations":false"#
+        r#","panel_clipboard":false,"panel_decorations":false,"panel_clipboard_check":false"#
     }
 }
 
@@ -572,26 +572,33 @@ fn panel_program(program: &std::path::Path) -> io::Result<()> {
     }
     if !program
         .metadata()
-        .map_err(stage("Linux application"))?
+        .map_err(stage("cannot find or inspect the Linux application"))?
         .is_file()
     {
-        return Err(invalid("expected a Linux executable file"));
+        return Err(invalid(
+            "the Linux application must be a regular executable file",
+        ));
     }
-    access(program, Access::EXEC_OK)
-        .map_err(|e| stage("cannot execute Linux application")(e.into()))
+    access(program, Access::EXEC_OK).map_err(|e| {
+        stage("cannot execute the Linux application; check execute permission and noexec mounts")(
+            e.into(),
+        )
+    })
 }
 
-fn check_layout(args: &[OsString]) -> io::Result<Layout> {
-    let (layout, args) = match args {
-        [flag, value, rest @ ..] if flag == "--layout" => (Layout::parse(value)?, rest),
-        _ => (Layout::Us, args),
-    };
-    match args {
-        [] => (),
-        [program] => panel_program(program.as_ref())?,
-        _ => return Err(invalid(USAGE)),
+fn check_options(args: &[OsString]) -> io::Result<(Layout, bool)> {
+    let mut args = args.iter().cloned().peekable();
+    let mut flags = PanelFlags::default();
+    while flags.consume(&mut args)? {}
+    if let Some(program) = args.next() {
+        if args.next().is_some() || program.as_encoded_bytes().starts_with(b"-") {
+            return Err(invalid(
+                "check accepts panel options followed by at most one absolute program path and no arguments",
+            ));
+        }
+        panel_program(program.as_ref())?;
     }
-    Ok(layout)
+    Ok((flags.layout.unwrap_or(Layout::Us), flags.clipboard))
 }
 
 fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
@@ -599,13 +606,14 @@ fn check_panel(args: &[OsString]) -> io::Result<ExitCode> {
     if !matches!(args, [program] if program == "/bin/bash") {
         return Err(invalid(USAGE));
     }
-    let layout = check_layout(args)?;
     unprivileged()?;
+    let (layout, clipboard) = check_options(args)?;
     Keymap::Panel(layout).open()?;
     #[cfg(target_os = "linux")]
-    virtio::check_panel()?;
+    virtio::check_panel(clipboard)?;
+    let count = if clipboard { "five" } else { "four" };
     println!(
-        "Local {} keymap and four VirtIO port permissions OK. No VM connection or app started.",
+        "Local {} keymap and {count} VirtIO port permissions OK. No VM connection or app started.",
         layout.name().to_ascii_uppercase()
     );
     Ok(ExitCode::SUCCESS)
@@ -628,7 +636,7 @@ fn port_error(device: Device, error: io::Error) -> io::Error {
         io::Error::new(
             error.kind(),
             ClipboardHint(
-                "--clipboard requires five VirtIO ports: choose Start + Manual Clipboard on the Mac for this boot and check Linux read/write access to org.cocoaway.surface.clipboard.v1",
+                "--clipboard requires five VirtIO ports: enable Manual Clipboard in App Windows Startup Options on the Mac for this boot and check Linux read/write access to org.cocoaway.surface.clipboard.v1",
             ),
         )
     } else {
@@ -811,7 +819,8 @@ fn main() -> ExitCode {
                         "App and offer: supporting Wayland apps can use the native title bar (xdg-decoration v1)."
                     );
                     println!(
-                        "For this boot only, choose Start + Manual Clipboard on the Mac, then use:\n  \
+                        "For this boot only, enable Manual Clipboard in App Windows Startup Options on the Mac, then use:\n  \
+                         cocoa-way-bridge check --clipboard [--layout us|gb|de|fr] [/absolute/program] (five local permissions only; no ports opened)\n  \
                          cocoa-way-bridge app --clipboard [--layout us|gb|de|fr] [--paced] /absolute/program [args...]\n  \
                          cocoa-way-bridge offer --clipboard [--layout us|gb|de|fr] /absolute/program [...]\n\
                          Focused window only: Cmd+Shift+C/V for text, add Option for PNG. Not compatible with --window-state or --paired-motion."

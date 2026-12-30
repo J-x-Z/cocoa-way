@@ -47,10 +47,10 @@ impl Device {
             .and_then(|meta| self.verify(meta))
             .and_then(|_| access(&path, Access::READ_OK | Access::WRITE_OK).map_err(io::Error::from))
             .map_err(|err| {
-                let hint = if err.kind() == ErrorKind::PermissionDenied {
-                    "; your Linux user needs read/write access to the named VirtIO ports, not root access"
-                } else {
-                    ""
+                let hint = match err.kind() {
+                    ErrorKind::PermissionDenied => "; your Linux user needs read/write access to this port; do not run the bridge as root",
+                    ErrorKind::NotFound => "; sysfs lists this port but its device node is missing; check devtmpfs and udev in Linux",
+                    _ => "",
                 };
                 io::Error::new(err.kind(), format!("{lane} ({}): {err}{hint}", path.display()))
             })
@@ -105,26 +105,54 @@ fn discover<R: Read>(
             return Err(invalid("too many VirtIO port entries"));
         }
         let node = entry?;
-        let name = match read(&node, "name") {
-            Ok(file) => attribute(file)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue, // Unnamed console.
-            Err(e) => return Err(e),
+        let attribute_error = |field: &str, error: io::Error| {
+            let node = node
+                .to_str()
+                .filter(|n| valid_node(n))
+                .unwrap_or("<invalid>");
+            io::Error::new(
+                error.kind(),
+                format!("cannot read /sys/class/virtio-ports/{node}/{field}: {error}"),
+            )
         };
+        let name = match read(&node, "name") {
+            Ok(file) => attribute(file),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue, // Unnamed console.
+            Err(e) => Err(e),
+        }
+        .map_err(|err| attribute_error("name", err))?;
         let Some(slot) = names.iter().position(|n| n.as_bytes() == name) else {
             continue;
         };
-        let dev = attribute(read(&node, "dev")?)?;
         let node = node
-            .into_string()
-            .ok()
+            .to_str()
             .filter(|n| valid_node(n))
             .ok_or_else(|| invalid("invalid VirtIO port node"))?;
+        let dev = read(OsStr::new(node), "dev")
+            .and_then(attribute)
+            .map_err(|err| attribute_error("dev", err))?;
         if ports[slot].is_some() || ports.iter().flatten().any(|p: &Device| p.dev == dev) {
-            return Err(invalid("duplicate VirtIO port name or device"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "duplicate VirtIO port name or device: {} (/dev/{node})",
+                    names[slot]
+                ),
+            ));
         }
-        ports[slot] = Some(Device { node, dev });
+        ports[slot] = Some(Device {
+            node: node.to_owned(),
+            dev,
+        });
     }
-    let missing = |i: usize| io::Error::new(ErrorKind::NotFound, NAMES[i]);
+    let missing = |i: usize| {
+        let hint = if i == 4 {
+            "; enable Manual Clipboard on the Mac for this boot"
+        } else {
+            ""
+        };
+        io::Error::new(ErrorKind::NotFound, format!("missing {}{hint}", NAMES[i]))
+    };
     let [control, input, graphics, cursor, clipboard] = ports;
     Ok((
         [
@@ -147,6 +175,18 @@ fn discover<R: Read>(
     ))
 }
 
+fn class_error(err: io::Error) -> io::Error {
+    let hint = if err.kind() == ErrorKind::NotFound {
+        "; check that Linux has sysfs mounted and the VirtIO console driver (virtio_console) available"
+    } else {
+        ""
+    };
+    io::Error::new(
+        err.kind(),
+        format!("cannot inspect /sys/class/virtio-ports: {err}{hint}"),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn devices(pointer: bool, text: bool) -> io::Result<Ports<Device>> {
     use rustix::process::{getegid, geteuid, getgid, getuid};
@@ -157,7 +197,7 @@ fn devices(pointer: bool, text: bool) -> io::Result<Ports<Device>> {
     }
     let class = Path::new("/sys/class/virtio-ports");
     let entries = fs::read_dir(class)
-        .map_err(super::stage("VirtIO console (/sys/class/virtio-ports)"))?
+        .map_err(class_error)?
         .map(|entry| entry.map(|e| e.file_name()));
     let ports = discover(pointer, text, entries, |node, field| {
         fs::File::open(class.join(node).join(field))
@@ -180,8 +220,8 @@ fn devices(pointer: bool, text: bool) -> io::Result<Ports<Device>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn check_panel() -> io::Result<()> {
-    devices(true, false).map(drop)
+pub(super) fn check_panel(clipboard: bool) -> io::Result<()> {
+    devices(true, clipboard).map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -254,6 +294,34 @@ mod tests {
                 .node,
             "vport0p91"
         );
+    }
+
+    #[test]
+    fn clipboard_check_distinguishes_driver_missing_lane_and_device_alias() {
+        let e = class_error(ErrorKind::NotFound.into());
+        assert!(e.to_string().contains("virtio_console"));
+        assert!(
+            !class_error(ErrorKind::PermissionDenied.into())
+                .to_string()
+                .contains("virtio_console")
+        );
+        let entries = std::iter::once(Ok(OsString::from("vport0p5")));
+        let read = |_: &OsStr, _: &str| -> io::Result<&'static [u8]> {
+            Err(ErrorKind::PermissionDenied.into())
+        };
+        let err = discover(true, true, entries, read).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("/vport0p5/name"));
+        let mut rows = PORTS.to_vec();
+        rows.push(("vport0p5", "org.cocoaway.surface.clipboard.v10", "240:5"));
+        let err = scan_options(true, true, &rows).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains(NAMES[4]));
+        rows.push(("vport0p6", NAMES[4], "240:2"));
+        let err = scan_options(true, true, &rows).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("/dev/vport0p6"));
+        assert!(scan_options(true, false, &rows).is_ok());
     }
 
     #[test]
