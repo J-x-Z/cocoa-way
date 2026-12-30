@@ -127,6 +127,12 @@ impl Viewer {
         }
         let origin = menus.geometry(target).map(|g| g.0);
         self.send_focus(target, true)?;
+        if let WindowEvent::ModifiersChanged(modifiers) = event {
+            return self
+                .seat
+                .controls
+                .reconcile_modifiers(*modifiers, |packet| self.input.input(target, packet));
+        }
         let hit = self.seat.controls.has_hit();
         if let Some(mut packet) = self
             .seat

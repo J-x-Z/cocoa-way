@@ -129,6 +129,70 @@ impl Controls {
         })
     }
 
+    /// AppKit can report flags on an ordinary key or mouse event without
+    /// sending flagsChanged (e.g. remote input). Winit delivers
+    /// those flags first. Restore only missing edges, not held key repeats.
+    pub fn reconcile_modifiers(
+        &mut self,
+        modifiers: winit::event::Modifiers,
+        mut emit: impl FnMut(Outgoing) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use winit::keyboard::{KeyCode::*, ModifiersKeyState};
+        if !self.focused {
+            return Ok(());
+        }
+        let flags = modifiers.state();
+        let pairs = [
+            (
+                flags.shift_key(),
+                ShiftLeft,
+                ShiftRight,
+                modifiers.rshift_state(),
+            ),
+            (
+                flags.control_key(),
+                ControlLeft,
+                ControlRight,
+                modifiers.rcontrol_state(),
+            ),
+            (flags.alt_key(), AltLeft, AltRight, modifiers.ralt_state()),
+            (
+                flags.super_key(),
+                SuperLeft,
+                SuperRight,
+                modifiers.rsuper_state(),
+            ),
+        ];
+        // A single snapshot can replace one chord with another. Never
+        // transiently hold both, and preserve physical sides when known.
+        for (active, left, right, _) in pairs {
+            if !active {
+                for key in [left, right] {
+                    if let Some(edge) = self.key(key.into(), ElementState::Released, false) {
+                        emit(edge)?;
+                    }
+                }
+            }
+        }
+        for (active, left, right, side) in pairs {
+            if active
+                && ![left, right].into_iter().any(|k| {
+                    map_key(k.into()).is_some_and(|code| self.keys.contains(&(code as u16)))
+                })
+            {
+                let key = if side == ModifiersKeyState::Pressed {
+                    right
+                } else {
+                    left
+                };
+                if let Some(edge) = self.key(key.into(), ElementState::Pressed, false) {
+                    emit(edge)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn translate(
         &mut self,
         event: &WindowEvent,
@@ -390,6 +454,54 @@ mod tests {
         c.focus(false).unwrap();
         c.focus(true).unwrap();
         assert!(c.clipboard_format().is_none());
+    }
+
+    #[test]
+    fn flags_only_chords_arrive_before_keys_and_release_on_replacement() {
+        use winit::keyboard::ModifiersState as M;
+        let mut c = Controls::default();
+        let sync = |c: &mut Controls, flags: M| {
+            let mut sent = Vec::new();
+            c.reconcile_modifiers(flags.into(), |out| {
+                let Event::Key {
+                    code,
+                    down,
+                    repeat: false,
+                } = out.event
+                else {
+                    panic!()
+                };
+                sent.push((code, down, out.masks.unwrap()[0]));
+                Ok(())
+            })
+            .unwrap();
+            sent
+        };
+        assert!(sync(&mut c, M::SHIFT).is_empty());
+        c.focus(true).unwrap();
+        assert_eq!(sync(&mut c, M::SHIFT), [(42, true, 1)]);
+        assert_eq!(
+            c.key(KeyCode::KeyA.into(), Pressed, false).unwrap().masks,
+            Some([1, 0, 0, 0])
+        );
+        assert!(sync(&mut c, M::SHIFT).is_empty());
+        assert_eq!(sync(&mut c, M::CONTROL), [(42, false, 0), (29, true, 4)]);
+        assert_eq!(sync(&mut c, M::empty()), [(29, false, 0)]);
+        assert!(
+            c.key(KeyCode::ControlLeft.into(), Released, false)
+                .is_none()
+        );
+        // A real right-side edge must not also synthesize a left Ctrl/Alt.
+        c.key(KeyCode::AltRight.into(), Pressed, false).unwrap();
+        assert!(sync(&mut c, M::ALT).is_empty());
+        assert_eq!(
+            sync(&mut c, M::SHIFT | M::SUPER),
+            [(100, false, 0), (42, true, 1), (125, true, 65)]
+        );
+        assert!(matches!(c.clipboard_format(), Some(Format::Text)));
+        c.focus(false);
+        assert!(sync(&mut c, M::empty()).is_empty());
+        assert_eq!(c.focus(true).unwrap().masks, Some([0; 4]));
     }
 
     #[test]
