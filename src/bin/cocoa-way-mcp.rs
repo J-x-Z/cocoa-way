@@ -1611,6 +1611,7 @@ mod tests {
             let viewer = &plan["profiles"][0]["viewer"];
             assert_eq!(viewer["default"], false);
             assert_eq!(viewer["source_only"], true);
+            assert!(viewer["preview_build"].as_str().unwrap().contains("--surface-kit-sha256"));
             assert_eq!(viewer["with_catalog"], false);
             assert_eq!(viewer["requires_local_confirmation"], true);
             assert_eq!(viewer["mcp_can_approve"], false);

@@ -301,7 +301,8 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                 },
                 "viewer":{
                     "default":false, "source_only":true, "with_catalog":false,
-                    "panel":"Build the source kit with --panel. In its Virtual Machines page choose Start + App Windows on an installed ARM64 Linux VM.",
+                    "panel":"Check limits.surface_viewer in Virtual Machines. In a paired Developer Preview or the standalone --panel kit, choose Start + App Windows on an installed ARM64 Linux VM.",
+                    "preview_build":"For a local build append --surface-kit DIR --surface-kit-sha256 KIT_JSON_SHA256 to native/guest/proton/prepare.py --preview-app with its other required inputs.",
                     "panel_guest":"./cocoa-way-bridge app /absolute/program",
                     "panel_animation":"Optional in Linux: ./cocoa-way-bridge app --paced /absolute/program for continuous animation. Omit --paced for typing and browsing.",
                     "panel_motion":"Optional: ./cocoa-way-bridge app --paired-motion /absolute/program on a matching kit. If the focused app asks for lock, F8 captures and Esc releases. Unmatched events use regular motion.",

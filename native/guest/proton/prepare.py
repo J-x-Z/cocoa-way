@@ -4,7 +4,9 @@
 Components are owner-supplied files, named by the basenames in components.json.
 No old runner or manifest is read. Pass the resulting session.pins (optionally
 wow64.pins) to Cargo at build time; selecting a directory is never authorization
-to run an arbitrary controller.
+to run an arbitrary controller. To include interactive Linux app windows,
+build scripts/build-surface-kit.py and pass --surface-kit and the approved
+--surface-kit-sha256 of its kit.json together with --preview-app.
 """
 
 import argparse
@@ -280,7 +282,7 @@ def build_controller(kit, spec, sources, count, dx12, wow):
     return exe.read_bytes()
 
 
-def preview(work, library, cache, wow):
+def preview(work, library, cache, wow, surface):
     """Build a private, movable folder, never a public release or global installation."""
     root = HERE.parents[2]
     target = cache / "preview"
@@ -297,7 +299,7 @@ def preview(work, library, cache, wow):
                    env=env, cwd=root, check=True, timeout=1800)
     app = library.parent / "Cocoa-Way.app"
     subprocess.run([sys.executable, "-IBS", "scripts/supplychain-bundle.py", "--cargo-release",
-                    target / "release", app], cwd=root, env=env, check=True, timeout=600)
+                    target / "release", *surface, app], cwd=root, env=env, check=True, timeout=600)
     # Use a private empty home: an existing selection would hide a packaging error.
     home = work / "check"
     home.mkdir(mode=0o700)
@@ -321,6 +323,8 @@ def main():
     parser.add_argument("--arch-sha256", help="approved SHA-256 of your provision.py arch.json")
     parser.add_argument("--preview-app", action="store_true",
                         help="also build the bound Cocoa-Way.app beside Cocoa-Way Runtime")
+    parser.add_argument("--surface-kit", type=Path, help="trusted interactive ARM64 Linux app window kit")
+    parser.add_argument("--surface-kit-sha256", help="approved SHA-256 of the kit.json from build-surface-kit.py")
     parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
     renderer = parser.add_mutually_exclusive_group()
     renderer.add_argument("--renderer-kit", type=Path,
@@ -344,6 +348,19 @@ def main():
     dst = args.destination
     require(dst.name not in ("", ".", "..") and not os.path.lexists(dst), "choose a new destination")
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
+    require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
+            "supply both the surface kit and its receipt digest")
+    surface = []
+    if args.surface_kit is not None:
+        require(args.preview_app, "a surface kit requires --preview-app")
+        require(private_root(args.surface_kit) == dst.parent.stat().st_dev,
+                "keep the surface kit on the same external volume")
+        # Fail before staging a VM disk. The bundle verifier checks again on
+        # the copied files and probes the signed helper before publication.
+        import runpy
+        bundle = runpy.run_path(str(HERE.parents[2] / "scripts/supplychain-bundle.py"))
+        bundle["load_surface_kit"](args.surface_kit, args.surface_kit_sha256)
+        surface = ["--surface-kit", args.surface_kit, "--surface-kit-sha256", args.surface_kit_sha256]
     components = Components(args.components)
     if args.arch_kit:
         components.use_arch(args.arch_kit, args.arch_sha256)
@@ -371,7 +388,7 @@ def main():
         if args.include_wow64:
             components.generation(library, True, False)
         if args.preview_app:
-            preview(Path(work), library, cache, args.include_wow64)
+            preview(Path(work), library, cache, args.include_wow64, surface)
         budget(product)
         rename = LIBC.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
@@ -379,7 +396,8 @@ def main():
             raise OSError(ctypes.get_errno(), "exclusive library publication failed")
     runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
     print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
-                      "wow64": "wow64.pins" if args.include_wow64 else None}))
+                      "wow64": "wow64.pins" if args.include_wow64 else None,
+                      "surface_kit_sha256": args.surface_kit_sha256}))
 
 
 if __name__ == "__main__":
