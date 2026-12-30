@@ -1,6 +1,7 @@
 """Tiny external fixtures only. No HVF, host UI, guest input or real installation media."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
+import fcntl
 import hashlib
 import io
 import json
@@ -8,11 +9,13 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import winarm_lab as w
 from winarm_lab import supervise
+from toolmedia import coast, record
 
 
 class PersistentLab(unittest.TestCase):
@@ -57,15 +60,19 @@ class PersistentLab(unittest.TestCase):
         self.stop_reason = "host stop requested (SIGTERM)"
         self.returncode = 0
 
-    def fake_run(self, helper, run, env, seconds, lock):
+    def fake_run(self, helper, run, env, seconds, lock, view=None):
         self.assertEqual(helper, self.lab / "Contents" / w.HELPER)
         with self.assertRaises(BlockingIOError):
             w.status(self.lab)
         self.assertEqual(env["BRIDGEVM_TPM_STATE_DIR"], str(self.lab / "tpm"))
         self.assertEqual(env["BRIDGEVM_AARCH64_UEFI_VARS_WRITABLE"], "1")
         self.assertEqual(env["BRIDGEVM_EXIT_ON_RESET"], "1")
-        self.assertTrue(all(k not in env for k in ("BRIDGEVM_INPUT_CONTROL", "BRIDGEVM_VIRTIO_NET",
-                                                    "BRIDGEVM_DATA_DISKS", "DYLD_INSERT_LIBRARIES")))
+        if seconds is None:
+            self.assertEqual(env["BRIDGEVM_INPUT_CONTROL"], str(run / "input.ctl"))
+        else:
+            self.assertNotIn("BRIDGEVM_INPUT_CONTROL", env)
+        self.assertTrue(all(k not in env for k in ("BRIDGEVM_VIRTIO_NET", "BRIDGEVM_DATA_DISKS",
+                                                    "DYLD_INSERT_LIBRARIES")))
         disk = self.lab / "system.raw"
         variables = self.lab / "vars.fd"
         self.assertEqual(env["BRIDGEVM_AARCH64_UEFI_VARS"], str(variables))
@@ -95,7 +102,10 @@ class PersistentLab(unittest.TestCase):
             self.assertEqual(variables.read_bytes()[-1:], b"x")
             subject = "NVMe disk"
             attached = [f"NVMe raw disk attached: {disk} ({w.DISK_BYTES} bytes, write_back=true)"]
-            if getattr(self, "tools", None):
+            if env.get("BRIDGEVM_NVME_DISK2_WRITABLE") == "1":
+                self.assertEqual(env["BRIDGEVM_NVME_DISK2"], str(run / coast.IMAGE))
+                attached.append(f"NVMe target namespace (NSID 2) attached: {run / coast.IMAGE} (write_back=true)")
+            elif getattr(self, "tools", None):
                 self.assertEqual(env["BRIDGEVM_NVME_DISK2"], str(self.tools))
                 self.assertEqual(env["BRIDGEVM_NVME_DISK2_WRITABLE"], "0")
                 value = "true" if getattr(self, "bad_writeback", False) else "false"
@@ -103,12 +113,15 @@ class PersistentLab(unittest.TestCase):
             else:
                 self.assertNotIn("BRIDGEVM_NVME_DISK2", env)
         self.events.append(run.name)
-        (run / "engine.log").write_text("\n".join(attached + [
+        report = attached + [
             "TPM2 TIS backend: libtpms, power-cycled before boot",
             "=== EDK2 boot probe (with Apple hv_gic) ===", f"stop: {self.stop_reason}",
             f"host media: UEFI vars written back: {variables} (4096 bytes)",
             f"host media: {subject} written back: {disk} ({w.DISK_BYTES} bytes)",
-            "TPM2 TIS command summary: commands=3 success=2 errors=1 backend_failures=0 startup=1"]))
+            "TPM2 TIS command summary: commands=3 success=2 errors=1 backend_failures=0 startup=1"]
+        if (run / coast.IMAGE).exists():
+            report.insert(-1, f"host media: NVMe target namespace (NSID 2) written back: {run / coast.IMAGE} (16777216 bytes)")
+        (run / "engine.log").write_text("\n".join(report))
         (run / "serial.log").write_bytes(self.serial)
         (run / "display.fb").write_bytes(struct.pack("<6IQ36x", 0x42564642, 1, 1, 1, 4, 0x34325258, 2))
         return self.returncode
@@ -118,6 +131,37 @@ class PersistentLab(unittest.TestCase):
     def boot(self, phase="installer"):
         with redirect_stdout(io.StringIO()):
             return w.boot(self.lab, phase, self.media if phase == "installer" else None, 30)
+
+    def test_create_rolls_back_partial_writes_and_interruption(self):
+        for target, exc in ((w.shutil, OSError), (json, KeyboardInterrupt)):
+            operation = "copyfileobj" if target is w.shutil else "dump"
+            with patch.object(target, operation, side_effect=exc), self.assertRaises(exc):
+                w.create(self.lab, self.bundle)
+            self.assertFalse(self.lab.exists())
+            self.assertEqual(w.template().read_bytes(), b"\xff" * 4096)
+            self.assertEqual(w.CODE.read_bytes(), b"code.fd")
+        self.assertEqual(w.create(self.lab, self.bundle)["kind"], w.KIND)
+
+    def test_create_preserves_ambiguous_tree(self):
+        for mode in ("extra", "swapped", "busy"):
+            lab = w.TARGET / ("winarm-" + mode)
+            disk = lab / "system.raw"
+            def interrupt(_):
+                if mode == "extra":
+                    (lab / "runs/user").write_bytes(b"keep")
+                elif mode == "swapped":
+                    disk.rename(w.TARGET / "moved")
+                    disk.write_bytes(b"keep")
+                else:
+                    held = disk.open("rb")
+                    self.addCleanup(held.close)
+                    fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                raise OSError("fixture")
+            with patch.object(w, "snapshot", side_effect=interrupt), self.assertRaisesRegex(OSError, "fixture"):
+                w.create(lab, self.bundle)
+            self.assertTrue(disk.exists() and (lab / "code.fd").exists())
+        self.assertEqual((w.TARGET / "winarm-extra/runs/user").read_bytes(), b"keep")
+        self.assertEqual((w.TARGET / "winarm-swapped/system.raw").read_bytes(), b"keep")
 
     def test_local_mode_pairing(self):
         w.create(self.lab, self.bundle)
@@ -221,6 +265,152 @@ class PersistentLab(unittest.TestCase):
         for before, after in ((b"starting", b"loading"), (b"11111111-", b"11111112-"),
                               (b"0x82000", b"0x82001"), (b"efi\r", b"efi.old\r")):
             self.assertFalse(w.manager_started(uart.replace(before, after), esp))
+
+    def test_record_staging_failure_never_removes_foreign_content(self):
+        run = self.lab / "runs/000001"
+        run.parent.mkdir(parents=True)
+        def prepare(work, source, *, opener, **kwargs):
+            copied = w.copy_new(source, work / coast.IMAGE, opener=opener)
+            return {"owner": {"device": copied.st_dev, "inode": copied.st_ino}, "bytes": copied.st_size}
+
+        with patch.object(record, "prepare", side_effect=prepare), patch.object(os, "link", side_effect=OSError("full")):
+            with self.assertRaisesRegex(OSError, "full"):
+                record.attach(run, self.media)
+        self.assertFalse(run.exists())
+        self.assertFalse(list(w.TARGET.glob("coast-record-*")))
+
+        def mixed(work, source, **kwargs):
+            info = prepare(work, source, **kwargs)
+            (work / "foreign").write_bytes(b"keep")
+            return info
+
+        with patch.object(record, "prepare", side_effect=mixed), self.assertRaisesRegex(ValueError, "unexpected"):
+            record.attach(run, self.media)
+        self.assertFalse(run.exists())
+        self.assertEqual(next(w.TARGET.glob("coast-record-*/foreign")).read_bytes(), b"keep")
+        self.assertEqual(self.media.read_bytes(), b"installer")
+
+    def recorded_run(self):
+        # Exercise the real attach/boot receipt and results path with sparse
+        # files and in-memory mcopy responses. No external executable is used.
+        self.source = w.TARGET / "winarm-coast-tools-qa/coast.raw"
+        self.source.parent.mkdir()
+        with self.source.open("xb") as out:
+            out.truncate(16 << 20)
+        self.source.chmod(0o400)
+        tool = w.TARGET / "mtools"
+        tool.write_bytes(b"fixture")
+        console = w.TARGET / "fake/WindowsConsole"
+        console.parent.mkdir()
+        console.touch()
+        payload = b"fixture-pe"
+        self.files = {"BIN/ARM64.EXE": payload, "BIN/X64.EXE": payload}
+        lines = ["arch=ARM64"] + [tag + "=0" for tag, *_ in record.CASES] + ["done"]
+        self.files["QA.LOG"] = "\n".join(lines).encode()
+
+        def mcopy(work, op, *args, data=None):
+            self.assertEqual(op, "mcopy")
+            if data is not None:
+                self.files["QA.CMD"] = data
+            else:
+                return self.files.get(args[0][3:], b"fixture")
+
+        for stub in (patch.dict(w.COAST_PINS, coast16=w.digest(self.source)),
+                     patch.object(w, "OPTIMIZED_HELPER", w.PINS[w.HELPER]),
+                     patch.object(w, "boot_files", return_value={"complete": True}),
+                     patch.object(w, "local_input", return_value=nullcontext()),
+                     patch.object(record, "MTOOLS_SHA", w.digest(tool)),
+                     patch.multiple(coast, MTOOLS=tool, mtools=mcopy,
+                                    PES={k: (k, 0, coast.sha(payload)) for k in ("ARM", "X64")})):
+            stub.start()
+            self.addCleanup(stub.stop)
+        w.create(self.lab, self.bundle)
+        self.stop_reason = "PSCI 0x84000008 (system off)"
+        deploy = SimpleNamespace(verified=lambda: (self.media, w.installer_identity(self.media)))
+        with redirect_stdout(io.StringIO()), patch.dict("sys.modules", deploy_media=deploy):
+            w.boot(self.lab, "installer", None, 2700, deploy=True)
+            with patch.object(w.shutil, "copyfileobj", lambda src, out, size: out.truncate(16 << 20)):
+                w.boot(self.lab, "system", None, None, console=console, qa=True, record=True)
+        return self.lab / "runs/000002/coast.raw"
+
+    def test_record_export_reclaims_only_owned_copy_and_rechecks_cached_logs(self):
+        disk = self.recorded_run()
+        receipt = disk.parent / "receipt.json"
+        original = receipt.read_bytes()
+        board = w.snapshot(self.lab)
+        source = w.coast_identity(self.source)
+        with w.locked(self.lab), self.assertRaises(BlockingIOError):
+            record.results(self.lab, 2)
+        with disk.open("rb") as held, self.assertRaises(BlockingIOError):
+            fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            record.results(self.lab, 2)
+        self.assertTrue(disk.exists())
+        result = record.results(self.lab, 2)
+        self.assertTrue(result["reclaimed"])
+        self.assertFalse(disk.exists())
+        self.assertEqual(w.snapshot(self.lab), board)
+        self.assertEqual(w.coast_identity(self.source), source)
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(record.results(self.lab, 2), result)
+        (Path(result["directory"]) / "QA.LOG").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "log changed"):
+            record.results(self.lab, 2)
+
+    def test_record_export_rejects_identical_replacement(self):
+        disk = self.recorded_run()
+        disk.rename(w.TARGET / "moved")
+        with disk.open("xb") as out:
+            out.truncate(16 << 20)
+        with self.assertRaisesRegex(ValueError, "copy changed"):
+            record.results(self.lab, 2)
+        self.assertTrue(disk.exists())
+
+    def test_record_export_rechecks_after_publication(self):
+        disk = self.recorded_run()
+        write = w.write_json
+        def swap(path, data):
+            write(path, data)
+            if path.name == "coast-export.json":
+                disk.rename(w.TARGET / "moved")
+                disk.write_bytes(b"keep")
+        with patch.object(w, "write_json", side_effect=swap), self.assertRaisesRegex(ValueError, "copy changed"):
+            record.results(self.lab, 2)
+        self.assertEqual(disk.read_bytes(), b"keep")
+
+    def test_legacy_record_stays_extractable_but_is_never_deleted(self):
+        disk = self.recorded_run()
+        receipt = disk.parent / "receipt.json"
+        saved = w.read_json(receipt)
+        for key in ("owner", "after_stamp"):
+            del saved["recording"][key]
+        receipt.write_text(json.dumps(saved))
+        result = record.results(self.lab, 2)
+        self.assertFalse(result["reclaimed"])
+        self.assertTrue(disk.exists() and (Path(result["directory"]) / "results.json").is_file())
+
+    def test_record_export_keeps_empty_stdout(self):
+        disk = self.recorded_run()
+        self.files["AHW.LOG"] = b""
+        self.assertFalse(record.results(self.lab, 2)["reclaimed"])
+        self.assertTrue(disk.exists())
+
+    def test_record_export_requires_complete_success_and_no_foreign_files(self):
+        disk = self.recorded_run()
+        original = self.files["QA.LOG"]
+        self.files["QA.LOG"] = b"incomplete"
+        with self.assertRaisesRegex(ValueError, "incomplete batch"):
+            record.results(self.lab, 2)
+        self.files["QA.LOG"] = original.replace(b"AHW=0", b"AHW=7")
+        self.assertFalse(record.results(self.lab, 2)["reclaimed"])
+        self.files["QA.LOG"] = original
+        self.assertFalse(record.results(self.lab, 2)["reclaimed"])
+        self.assertTrue(disk.exists())
+
+    def test_record_export_write_failure_keeps_copy(self):
+        disk = self.recorded_run()
+        with patch.object(w, "write_json", side_effect=OSError("full")), self.assertRaises(OSError):
+            record.results(self.lab, 2)
+        self.assertTrue(disk.exists())
 
     def test_recording_is_never_the_source_or_headless(self):
         disk = w.TARGET / "winarm-coast-tools-qa/coast.raw"

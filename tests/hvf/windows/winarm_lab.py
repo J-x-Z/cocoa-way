@@ -175,9 +175,9 @@ def preflight(bundle):
                 host_only=True, disk_bytes=DISK_BYTES)
 
 
-def seed_vars(path, records):
+def seed_vars(path, records, *, opener=None):
     # Pinned 0x48-byte FV header and 28-byte variable-store header.
-    with path.open("r+b") as out:
+    with open(path, "r+b", opener=opener) as out:
         out.seek(0x64)
         require(0 < len(records) <= 0x40000 - 0x64 and out.read(len(records)) == b"\xff" * len(records),
                 "not an empty template")
@@ -189,8 +189,8 @@ def seed_vars(path, records):
         require(out.read(len(records)) == records, "Secure Boot policy write did not persist")
 
 
-def write_json(path, data):
-    with path.open("x", encoding="utf-8") as out:
+def write_json(path, data, *, opener=None):
+    with open(path, "x", encoding="utf-8", opener=opener) as out:
         os.fchmod(out.fileno(), 0o600)
         json.dump(data, out, indent=2)
         out.write("\n")
@@ -239,12 +239,78 @@ def snapshot(lab):
                 tpm_dir=tpm_dir.st_ino, tpm=tpm)
 
 
-def copy_new(src, dst, mode=0o600):
-    with src.open("rb") as source, dst.open("xb") as out:
+def copy_new(src, dst, mode=0o600, *, opener=None):
+    with src.open("rb") as source, open(dst, "xb", opener=opener) as out:
         os.fchmod(out.fileno(), mode)
         shutil.copyfileobj(source, out, 1 << 20)
         out.flush()
         os.fsync(out.fileno())
+        return os.fstat(out.fileno())
+
+
+@contextmanager
+def new_private_tree(root):
+    # Hold the actual new objects through commit, including partially written files.
+    # Never rediscover ownership from a post-failure directory listing.
+    require(root.parent == TARGET, "expected a new private target directory")
+    with ExitStack() as stack:
+        owned = {}
+
+        def hold(fd):
+            stack.callback(os.close, fd)
+            return fd
+
+        parent = hold(os.open(TARGET, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW))
+
+        def mkdir(path):
+            base = parent if path == root else owned[path.parent]
+            os.mkdir(path.name, 0o700, dir_fd=base)
+            owned[path] = hold(os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=base))
+            require(os.path.samestat(os.fstat(owned[path]), node(path, 0o700, directory=True)),
+                    "new directory changed")
+
+        def opener(name, flags):
+            path = Path(name)
+            if path == root / "vars.fd":
+                if not flags & os.O_CREAT:
+                    return os.dup(owned[path])  # Seed only our copy, never a replacement.
+                flags = (flags & ~os.O_WRONLY) | os.O_RDWR
+            require(flags & os.O_EXCL and flags & os.O_CREAT and path not in owned, "expected a new file")
+            fd = hold(os.open(path.name, flags | NOFOLLOW, 0o600, dir_fd=owned[path.parent]))
+            owned[path] = fd
+            return os.dup(fd)
+
+        def verify():
+            for path, fd in owned.items():
+                info = os.fstat(fd)
+                directory = stat.S_ISDIR(info.st_mode)
+                require(os.path.samestat(node(path, directory=directory), info), "new lab changed")
+                if directory:
+                    children = {child.name for child in owned if child.parent == path}
+                    require(set(os.listdir(fd)) == children, "unexpected lab contents")
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        mkdir(root)
+        try:
+            yield mkdir, opener, verify
+        except BaseException:
+            try:
+                # Check the entire set before touching anything. The duplicated lock
+                # descriptor stays open until rollback has finished.
+                verify()
+                for path, fd in reversed(owned.items()):
+                    base = parent if path == root else owned[path.parent]
+                    current = os.stat(path.name, dir_fd=base, follow_symlinks=False)
+                    require(os.path.samestat(current, os.fstat(fd)), "lab entry replaced")
+                    if stat.S_ISDIR(current.st_mode):
+                        os.rmdir(path.name, dir_fd=base)
+                    else:
+                        require(current.st_nlink == 1, "lab file linked elsewhere")
+                        os.unlink(path.name, dir_fd=base)
+            except (OSError, ValueError):
+                pass  # Preserve ambiguous state and propagate the original failure.
+            raise
 
 
 def create(lab, bundle):
@@ -253,30 +319,30 @@ def create(lab, bundle):
     require(not os.path.lexists(lab), "never reuse, reset or overwrite an existing lab")
     pins = preflight(bundle)["pins"]
     require(shutil.disk_usage(TARGET).free > DISK_BYTES + (12 << 30), "insufficient external headroom")
-    lab.mkdir(mode=0o700)
-    (lab / ".lock").touch(mode=0o600, exist_ok=False)
-    with locked(lab) as fd:
+    with new_private_tree(lab) as (mkdir, opener, verify), open(lab / ".lock", "xb", opener=opener) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for name in ("tpm", "runs", "Contents", "Contents/Resources", "Contents/Frameworks"):
-            (lab / name).mkdir(mode=0o700)
+            mkdir(lab / name)
         local = lab / "Contents"
         for name in (HELPER, TPMS):
-            copy_new(bundle / name, local / name, 0o700 if name == HELPER else 0o600)
+            copy_new(bundle / name, local / name, 0o700 if name == HELPER else 0o600, opener=opener)
             pinned(local / name, name, expected=pins[name])
-        copy_new(CODE, lab / "code.fd")
+        copy_new(CODE, lab / "code.fd", opener=opener)
         pinned(lab / "code.fd", "code.fd")
-        copy_new(template(), lab / "vars.fd")
+        copy_new(template(), lab / "vars.fd", opener=opener)
         require(digest(lab / "vars.fd") == PINS["template"], "template changed")
-        seed_vars(lab / "vars.fd", policy_records(POLICY.read_bytes()))
-        with (lab / "system.raw").open("xb") as disk:
+        seed_vars(lab / "vars.fd", policy_records(POLICY.read_bytes()), opener=opener)
+        with open(lab / "system.raw", "xb", opener=opener) as disk:
             os.fchmod(disk.fileno(), 0o600)
             disk.truncate(DISK_BYTES)
             os.fsync(disk.fileno())
         initial = snapshot(lab)
         require(initial["allocated"] < DISK_BYTES, "external filesystem did not create a sparse disk")
-        manifest = dict(kind=KIND, path=str(lab), root=lab.stat().st_ino, lock=os.fstat(fd).st_ino,
+        manifest = dict(kind=KIND, path=str(lab), root=lab.stat().st_ino, lock=os.fstat(lock.fileno()).st_ino,
                         pins=pins, revision=REV, volume=volume, initial=initial, secure_boot_policy_seeded=True,
                         secure_boot_enabled=None, tpm_state_encrypted=False)
-        write_json(lab / "manifest.json", manifest)
+        write_json(lab / "manifest.json", manifest, opener=opener)
+        verify()
         return manifest
 
 
@@ -745,7 +811,9 @@ def boot(lab, phase, media, seconds, *, console=None, coast=False, deploy=False,
                     code = supervise(helper, run, env, seconds, fd, view)
             receipt.update(evidence(lab, run, phase, code, attached, install_media=media, record=recording))
             if recording:
-                receipt["recording"]["after_sha256"] = digest(attached)
+                recording["after_stamp"] = stamp(node(attached, 0o600))
+                recording["after_sha256"] = digest(attached)
+                require(stamp(node(attached, 0o600)) == recording["after_stamp"], "recording changed")
             after = receipt["after"] = snapshot(lab)
             if deploy:
                 receipt["boot_files"] = boot_files(lab)
