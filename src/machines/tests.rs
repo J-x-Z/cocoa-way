@@ -577,6 +577,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Draft, Limits) {
         Draft {
             provider: Provider::Linux,
             translation: Translation::Native,
+            offline: false,
             name: "Linux".into(),
             cpus: 2,
             memory_mib: 2048,
@@ -787,26 +788,74 @@ fn failed_trash_or_invalid_index_never_erase_data() {
 #[test]
 fn event_stream_is_bounded_and_commands_are_state_checked() {
     let mut source = &b"{\"state\":\"running\",\"console\":true}\n{\"state\":\"paused\"}\n"[..];
-    let initial = worker::read_event(&mut source, Boot::Disk, "arm64").unwrap().unwrap();
+    let initial = worker::read_event(&mut source, Boot::Disk, "arm64", false).unwrap().unwrap();
     assert!(initial.console);
     assert!(!initial.shutdown_requested);
     assert_eq!(
-        worker::read_event(&mut source, Boot::Disk, "arm64").unwrap().unwrap().state,
+        worker::read_event(&mut source, Boot::Disk, "arm64", false).unwrap().unwrap().state,
         State::Paused
     );
-    assert!(worker::read_event(&mut source, Boot::Disk, "arm64").unwrap().is_none());
+    assert!(worker::read_event(&mut source, Boot::Disk, "arm64", false).unwrap().is_none());
     for bytes in [
         b"{\"state\":\"bogus\"}\n".to_vec(),
         b"{}".to_vec(),
         vec![b' '; 16 * 1024],
     ] {
-        assert!(worker::read_event(&mut bytes.as_slice(), Boot::Disk, "arm64").is_err());
+        assert!(worker::read_event(&mut bytes.as_slice(), Boot::Disk, "arm64", false).is_err());
     }
     assert!(Op::Pause.wire(State::Paused).is_err());
     assert!(Op::Resume.wire(State::Running).is_err());
     assert!(Op::Shutdown.wire(State::Stopped).is_err());
     assert_eq!(Op::Force.wire(State::Stopping).unwrap(), "force");
     assert_eq!(Op::Hide.wire(State::Running).unwrap(), "hide");
+}
+
+#[test]
+fn offline_linux_stays_with_the_registration_and_requires_a_matching_helper() {
+    let (root, index, mut draft, mut limits) = fixture();
+    let helper = Helper(index.clone());
+    draft.offline = true;
+    assert!(library::create(&index, draft.clone(), &limits, prepare).is_err());
+    limits.linux_offline = true;
+    let entry = library::create(&index, draft, &limits, prepare).unwrap();
+    assert!(entry.offline);
+    let original = fs::read(entry.bundle.join("machine.json")).unwrap();
+    let dest = root.path().join("move.cwvm");
+    fs::rename(&entry.bundle, &dest).unwrap();
+    Library::edit(&index, |s| s.register(&dest, Some(&entry))).unwrap();
+    let moved = Library::load(&index).unwrap().entries.remove(0);
+    assert!(moved.offline);
+    assert_eq!(fs::read(dest.join("machine.json")).unwrap(), original);
+    assert!(Library::edit(&index, |s| s.set_offline(&entry, false)).is_err());
+    for boot in [Boot::Installer, Boot::Disk, Boot::Viewer, Boot::GuestTools] {
+        let mut spec = moved.clone();
+        spec.spec.arch = "arm64".into();
+        spec.spec.translation = Translation::Rosetta;
+        let cmd = helper.run_command(&spec, boot, &limits, None).unwrap();
+        let args: Vec<_> = cmd.get_args().skip(3).collect();
+        assert_eq!(args[0], "--linux-rosetta");
+        assert_eq!(args[1], "--linux-offline-v1");
+    }
+    limits.linux_offline = false;
+    assert!(helper.run_command(&moved, Boot::Disk, &limits, None).is_err());
+    Library::edit(&index, |s| s.set_offline(&moved, false)).unwrap();
+    assert!(Library::edit(&index, |s| s.set_offline(&moved, false)).is_err());
+    let shared = Library::load(&index).unwrap().entries.remove(0);
+    assert!(!shared.offline);
+    assert_eq!(helper.run_command(&shared, Boot::Disk, &limits, None).unwrap().get_args().len(), 3);
+    assert_eq!(fs::read(dest.join("machine.json")).unwrap(), original);
+}
+
+#[test]
+fn offline_linux_acknowledges_the_live_network_mode_only() {
+    let read = |line: &str, offline| worker::read_event(&mut line.as_bytes(), Boot::Disk, "arm64", offline);
+    let ack = "{\"state\":\"running\",\"linux_offline\":true}\n";
+    assert!(read(ack, true).is_ok());
+    assert!(read(ack, false).is_err());
+    assert!(read("{\"state\":\"running\"}\n", true).is_err());
+    assert!(read("{\"state\":\"paused\",\"linux_offline\":false}\n", true).is_err());
+    assert!(read("{\"state\":\"stopped\"}\n", true).is_ok());
+    assert!(read("{\"state\":\"stopped\",\"linux_offline\":true}\n", true).is_err());
 }
 
 #[test]
@@ -948,7 +997,7 @@ fn installer_once_requires_consent_matching_disk_and_a_distinct_worker_verb() {
 
 #[test]
 fn installer_once_does_not_accept_an_unconfirmed_or_mixed_session() {
-    let read = |mode, line: &str| worker::read_event(&mut line.as_bytes(), mode, "arm64");
+    let read = |mode, line: &str| worker::read_event(&mut line.as_bytes(), mode, "arm64", false);
     let live = "{\"state\":\"running\",\"installer_once\":true}\n";
     assert!(read(Boot::InstallerOnce, live).unwrap().unwrap().installer_once);
     for other in [Boot::Disk, Boot::Installer, Boot::DataIso] {
@@ -965,7 +1014,7 @@ fn installer_once_does_not_accept_an_unconfirmed_or_mixed_session() {
 
 #[test]
 fn data_iso_requires_explicit_live_worker_acknowledgement() {
-    let read = |mode, line: &str| worker::read_event(&mut line.as_bytes(), mode, "arm64");
+    let read = |mode, line: &str| worker::read_event(&mut line.as_bytes(), mode, "arm64", false);
     let live = "{\"state\":\"running\",\"data_iso_attached\":true}\n";
     assert!(read(Boot::DataIso, live).unwrap().unwrap().data_iso_attached);
     assert!(read(Boot::Disk, live).is_err());
@@ -999,7 +1048,7 @@ fn windows_report_requires_explicit_arm_disk_boot_and_lasts_one_session() {
     assert_eq!(fs::read(index).unwrap(), before);
     let read = |boot, arch: &str, payload: &str| {
         let line = format!("{{\"state\":\"running\",\"windows_graphics\":{payload}}}\n");
-        let e = worker::read_event(&mut line.as_bytes(), boot, arch).unwrap().unwrap();
+        let e = worker::read_event(&mut line.as_bytes(), boot, arch, false).unwrap().unwrap();
         assert_eq!(e.state, State::Running);
         assert!(e.viewer.is_none() && e.guest_catalog.is_none());
         e.windows_graphics
@@ -1046,7 +1095,7 @@ fn windows_report_requires_explicit_arm_disk_boot_and_lasts_one_session() {
 
 fn viewer_event(fields: &str) -> worker::Event {
     let line = format!(r#"{{"state":"running","console":true,{fields}}}"#) + "\n";
-    let event = worker::read_event(&mut line.as_bytes(), Boot::Viewer, "arm64").unwrap().unwrap();
+    let event = worker::read_event(&mut line.as_bytes(), Boot::Viewer, "arm64", false).unwrap().unwrap();
     assert_eq!(event.state, State::Running);
     assert!(event.console);
     assert!(event.guest_catalog.is_none());
@@ -1085,7 +1134,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
     assert_eq!(owner.serial, 0);
     for boot in [Boot::Disk, Boot::Installer, Boot::GuestTools] {
         let line = format!("{{\"state\":\"running\",{OFFER}}}\n");
-        let event = worker::read_event(&mut line.as_bytes(), boot, "arm64").unwrap().unwrap();
+        let event = worker::read_event(&mut line.as_bytes(), boot, "arm64", false).unwrap().unwrap();
         assert!(event.viewer.is_none());
         assert!(viewer::Viewer::initial(boot).is_none());
     }
@@ -1094,7 +1143,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
         r#""state":"running","shutdown_requested":true"#,
     ] {
         let line = format!("{{{state},{OFFER}}}\n");
-        let event = worker::read_event(&mut line.as_bytes(), Boot::Viewer, "arm64").unwrap().unwrap();
+        let event = worker::read_event(&mut line.as_bytes(), Boot::Viewer, "arm64", false).unwrap().unwrap();
         assert!(event.viewer.is_none());
     }
     let waiting = viewer_event(r#""viewer_phase":"waiting","viewer_round":37,"message":"Could not pause""#);
@@ -1111,7 +1160,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
     }
     let mut failed = br#"{"state":"failed","viewer_notice":true,"message":"Boot failure"}
 "#.as_slice();
-    let event = worker::read_event(&mut failed, Boot::Viewer, "arm64").unwrap().unwrap();
+    let event = worker::read_event(&mut failed, Boot::Viewer, "arm64", false).unwrap().unwrap();
     assert_eq!(event.message.as_deref(), Some("Boot failure"));
 }
 
@@ -1414,7 +1463,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
 fn catalog_event(payload: &str, arch: Option<&str>) -> worker::Event {
     let line = format!("{{\"state\":\"running\",\"console\":true,\"guest_catalog\":{payload}}}\n");
     let boot = if arch.is_some() { Boot::GuestTools } else { Boot::Disk };
-    let event = worker::read_event(&mut line.as_bytes(), boot, arch.unwrap_or("arm64")).unwrap().unwrap();
+    let event = worker::read_event(&mut line.as_bytes(), boot, arch.unwrap_or("arm64"), false).unwrap().unwrap();
     assert_eq!(event.state, State::Running);
     assert!(event.console);
     event
@@ -1464,9 +1513,9 @@ fn guest_catalog_rejects_wrong_sources_and_bad_data_without_losing_vm_events() {
     let mut line = format!(r#"{{"state":"running","guest_catalog":{valid}}}"#).into_bytes();
     line.resize(16 * 1024 - 1, b' ');
     line.push(b'\n');
-    assert!(worker::read_event(&mut line.as_slice(), Boot::GuestTools, "arm64").unwrap().unwrap().guest_catalog.is_some());
+    assert!(worker::read_event(&mut line.as_slice(), Boot::GuestTools, "arm64", false).unwrap().unwrap().guest_catalog.is_some());
     line.insert(0, b' ');
-    assert!(worker::read_event(&mut line.as_slice(), Boot::GuestTools, "arm64").is_err());
+    assert!(worker::read_event(&mut line.as_slice(), Boot::GuestTools, "arm64", false).is_err());
 }
 
 #[test]
@@ -1510,7 +1559,7 @@ fn guest_catalog_survives_transient_events_but_not_exit_or_a_new_generation() {
 {"state":"resuming","guest_catalog":{"phase":"ready"}}
 {"state":"running","shutdown_requested":true}
 "#.as_slice();
-    while let Some(event) = worker::read_event(&mut events, Boot::GuestTools, "arm64").unwrap() {
+    while let Some(event) = worker::read_event(&mut events, Boot::GuestTools, "arm64", false).unwrap() {
         GuestCatalog::update(slot, event.state, event.guest_catalog);
     }
     assert!(matches!(view.guest_catalog(source),
@@ -1615,6 +1664,7 @@ fn install_external_linux() {
     };
     send(Request::Create(Draft {
         provider: Provider::Linux,
+        offline: std::env::var_os("CW_QA_OFFLINE").is_some_and(|v| v == "1"),
         translation: match std::env::var("CW_QA_TRANSLATION").as_deref() {
             Ok("rosetta") => Translation::Rosetta,
             Err(std::env::VarError::NotPresent) | Ok("native") => Translation::Native,
@@ -1719,7 +1769,7 @@ fn shutdown_request_remains_distinct_from_a_stopped_machine() {
 "#
     .as_slice();
     for (visible, requested) in [(false, true), (true, true), (false, false)] {
-        let event = worker::read_event(&mut source, Boot::Disk, "arm64").unwrap().unwrap();
+        let event = worker::read_event(&mut source, Boot::Disk, "arm64", false).unwrap().unwrap();
         let row = Row {
             entry: entry.clone(),
             state: event.state,
@@ -1815,6 +1865,8 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
     assert_eq!(data["machines"][0]["installer_once_available"], false);
     assert_eq!(data["limits"]["installer_once"], false);
     assert_eq!(data["limits"]["data_iso"], false);
+    assert_eq!(data["limits"]["linux_offline"], false);
+    assert_eq!(data["machines"][0]["network_mode"], "nat");
     assert_eq!(data["machines"][0]["provider"], "linux");
     assert_eq!(data["machines"][0]["provider_available"], true);
     assert_eq!(data["machines"][0]["translation"], "native");

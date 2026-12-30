@@ -294,6 +294,11 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                 "provider":"linux","arch":if profile=="linux" { "host-native" } else { "arm64" },
                 "backend":"Virtualization.framework", "media":"EFI Linux ISO",
                 "translation":if profile=="linux" { "native" } else { "rosetta" },
+                "network_policy":{
+                    "default":"nat", "choices":["nat","offline"], "mcp_can_change":false,
+                    "panel":"Check limits.linux_offline. Choose offline at creation or switch while stopped. Verify machines[].network_mode before starting.",
+                    "scope":"Local registration only. Offline means no virtual NIC. Shared NAT follows macOS networking and is not a VPN bypass. Recheck after removing and registering a VM again."
+                },
                 "viewer":{
                     "default":false, "source_only":true, "with_catalog":false,
                     "panel":"Build the source kit with --panel. In its Virtual Machines page choose Start + App Windows on an installed ARM64 Linux VM.",

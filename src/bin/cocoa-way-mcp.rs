@@ -1604,6 +1604,10 @@ mod tests {
         assert!(vm["profiles"][0].get("viewer").is_none());
         for profile in ["linux", "linux-rosetta"] {
             let plan = query("cocoa_way_machine_plan", json!({"profile":profile})).unwrap();
+            let net = &plan["profiles"][0]["network_policy"];
+            assert_eq!(net["default"], "nat");
+            assert_eq!(net["mcp_can_change"], false);
+            assert!(query("cocoa_way_machine_plan", json!({"profile": profile, "offline": true})).is_err());
             let viewer = &plan["profiles"][0]["viewer"];
             assert_eq!(viewer["default"], false);
             assert_eq!(viewer["source_only"], true);

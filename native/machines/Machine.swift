@@ -133,6 +133,7 @@ struct SurfaceOptions {
 struct Machine {
     let name: String
     let configuration: VZVirtualMachineConfiguration
+    let linuxOffline: Bool
     let preparedInodes: [UInt64]
     let restoreImage: BundleFile?
     let selectedMedia: SelectedMedia?
@@ -143,8 +144,12 @@ struct Machine {
     private let files: [BundleFile]
 
     init(bundle: String, id: String, host: Host, prepare: Bool, installer: Bool,
-         macOS: Bool = false, translation: String = "native", guestTools: Bool = false,
+         macOS: Bool = false, translation: String = "native", linuxOffline: Bool = false,
+         guestTools: Bool = false,
          viewer: SurfaceOptions? = nil, selection: SelectedMedia.Grant? = nil) async throws {
+        guard !linuxOffline || (!prepare && !macOS) else {
+            throw WorkerError("Offline mode requires a Linux run.")
+        }
         guard selection == nil || (!prepare && !installer && !macOS && !guestTools && viewer == nil) else {
             throw WorkerError("Invalid one-time media boot mode.")
         }
@@ -245,9 +250,13 @@ struct Machine {
         config.cpuCount = spec.cpus
         config.memorySize = spec.memory
         config.storageDevices = storage
-        let network = VZVirtioNetworkDeviceConfiguration()
-        network.attachment = VZNATNetworkDeviceAttachment()
-        config.networkDevices = [network]
+        if linuxOffline {
+            config.networkDevices = []
+        } else {
+            let network = VZVirtioNetworkDeviceConfiguration()
+            network.attachment = VZNATNetworkDeviceAttachment()
+            config.networkDevices = [network]
+        }
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         let catalog = guestTools && viewer != nil ? try GuestPort.channel() : nil
         if let catalog {
@@ -281,6 +290,10 @@ struct Machine {
         }
         held.append(efi)
         try config.validate()
+        guard !linuxOffline || config.networkDevices.isEmpty else {
+            throw WorkerError("Offline Linux requires a VM without network devices.")
+        }
+        self.linuxOffline = linuxOffline
         // VZ takes file URLs, not descriptors. Recheck the named objects after attachment.
         for file in held { try file.check() }
         try selectedMedia?.check()

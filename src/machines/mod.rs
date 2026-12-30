@@ -566,6 +566,7 @@ impl View {
     pub fn supports(&self, entry: &Entry) -> bool {
         self.limits.as_ref().is_some_and(|limits|
             limits.supports(entry.spec.provider, entry.spec.translation)
+            && (!entry.offline || limits.linux_offline)
             && (entry.spec.provider == Provider::WindowsTcg || entry.spec.arch == limits.arch))
     }
 
@@ -661,6 +662,7 @@ impl View {
                     };
                     let mut machine = json!({"name":spec.name,"state":state,"arch":spec.arch,"cpus":spec.cpus,
                     "provider":spec.provider, "translation":spec.translation,
+                    "network_mode":if spec.provider.windows() || r.entry.offline { "offline" } else { "nat" },
                     "provider_available":self.limits.as_ref().map(|_| self.supports(&r.entry)),
                     "memory_mib":spec.memory_mib,"disk_gib":spec.disk_gib,
                     "allocated_bytes":r.allocated,"installer_attached":r.installer,
@@ -726,6 +728,7 @@ pub(crate) enum Request {
     Refresh,
     Create(Draft),
     Register(PathBuf, Option<Entry>),
+    SetOffline(Entry, bool),
     Forget(Entry),
     Trash(Entry),
     Start(Entry, Boot),
@@ -933,10 +936,16 @@ impl Owner {
         }) {
             return Err(invalid("The machine state changed. Reload and try again."));
         }
-        let limits = if matches!(boot, Boot::DataIso | Boot::InstallerOnce) {
+        let limits = if entry.offline || matches!(boot, Boot::DataIso | Boot::InstallerOnce) {
             // The helper can be replaced while the chooser is open. Probe before
             // handing off the file; the versioned verb also closes the stale-CLI gap.
             let current = self.helper.probe()?;
+            if entry.offline && !current.linux_offline {
+                if let Some(cached) = self.view.limits.as_mut() {
+                    cached.linux_offline = false;
+                }
+                return Err(invalid("This VM helper does not support offline Linux."));
+            }
             if boot == Boot::InstallerOnce && !current.installer_once {
                 if let Some(cached) = self.view.limits.as_mut() {
                     cached.installer_once = false;
@@ -1088,6 +1097,13 @@ impl Owner {
                 Library::edit(&self.index, |catalog| {
                     catalog.register(&path, previous.as_ref())
                 })?;
+            }
+            Request::SetOffline(entry, offline) => {
+                self.idle(&entry)?;
+                if offline && !self.limits()?.linux_offline {
+                    return Err(invalid("This VM helper does not support offline Linux."));
+                }
+                Library::edit(&self.index, |catalog| catalog.set_offline(&entry, offline))?;
             }
             Request::Forget(entry) => {
                 self.idle(&entry)?;

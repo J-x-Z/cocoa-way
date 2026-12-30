@@ -739,6 +739,8 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
 #[test]
 fn local_guides_validate_arity_before_any_socket_request() {
     assert!(local("machines", &[]).unwrap().is_none());
+    let linux = local("machine-plan", &["linux".into()]).unwrap().unwrap();
+    assert_eq!(linux["profiles"][0]["network_policy"]["choices"], serde_json::json!(["nat","offline"]));
     assert!(local("app-inspect", &[]).is_err());
     let tcg = local("machine-plan", &["windows-tcg".into()]).unwrap().unwrap();
     assert_eq!(tcg["profiles"][0]["data_iso"]["mcp_can_attach"], false);

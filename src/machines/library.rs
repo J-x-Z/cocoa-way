@@ -76,6 +76,7 @@ impl Provider {
 pub(crate) struct Draft {
     pub provider: Provider,
     pub translation: Translation,
+    pub offline: bool,
     pub name: String,
     pub cpus: u32,
     pub memory_mib: u64,
@@ -169,6 +170,9 @@ pub(crate) struct Entry {
     pub spec: Spec,
     pub bundle: PathBuf,
     seal: String,
+    // Host preference, not a change to the registered image or machine.json.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
     // Authority to trash is local to this catalog and not portable.
     owned_inodes: Option<[u64; 2]>,
 }
@@ -350,6 +354,7 @@ impl Entry {
                 spec,
                 bundle: folder,
                 seal,
+                offline: false,
                 owned_inodes,
             },
             disk.blocks().saturating_mul(512),
@@ -461,6 +466,7 @@ impl Library {
         for (i, e) in shelf.entries.iter().enumerate() {
             e.spec.validate()?;
             if !e.bundle.is_absolute()
+                || (e.offline && e.spec.provider != Provider::Linux)
                 || e.seal.len() != 64
                 || shelf.entries[..i]
                     .iter()
@@ -497,6 +503,17 @@ impl Library {
 
     pub fn current(&self, expected: &Entry) -> io::Result<&Entry> {
         self.position(expected).map(|i| &self.entries[i])
+    }
+
+    pub fn set_offline(&mut self, expected: &Entry, offline: bool) -> io::Result<()> {
+        let i = self.position(expected)?;
+        if expected.spec.provider != Provider::Linux {
+            return Err(invalid("Only Linux machines support this network setting."));
+        }
+        let _lease = expected.lock()?;
+        expected.verify()?;
+        self.entries[i].offline = offline;
+        Ok(())
     }
 
     pub fn remove(&mut self, expected: &Entry) -> io::Result<Entry> {
@@ -545,6 +562,7 @@ impl Library {
                     found.owned_inodes = old.owned_inodes;
                 }
             }
+            found.offline = old.offline;
             self.remove(old)?;
         }
         self.insert(found)
@@ -618,6 +636,9 @@ pub(super) fn create(
         installer: Some(draft.installer.clone()),
     };
     spec.check_host(limits)?;
+    if draft.offline && (spec.provider != Provider::Linux || !limits.linux_offline) {
+        return Err(invalid("This VM helper does not support offline Linux."));
+    }
     installer(&draft.installer, spec.provider)?;
     check_space(
         crate::diagnostics::filesystem_available_bytes(&folder),
@@ -641,7 +662,8 @@ pub(super) fn create(
     pending.created[1] = Some(identity);
     pending.created[2] = Some(efi);
     let dir = pending.directory.metadata()?;
-    let (entry, _) = Entry::read(&bundle, true)?;
+    let (mut entry, _) = Entry::read(&bundle, true)?;
+    entry.offline = draft.offline;
     if entry.spec != spec
         || entry.owned_inodes != Some([dir.ino(), disk.metadata()?.ino()])
         || !(0..FILES.len()).all(|i| pending.matches(i, dir.dev()))

@@ -9,13 +9,26 @@ enum Entry {
         #else
         let raw = Array(CommandLine.arguments.dropFirst())
         #endif
+        // Remove only the Linux run modifier, not any of the one-time media
+        // arguments. The original grant parser still checks the complete token.
+        var launch = raw
+        let offlineFlag = "--linux-offline-v1"
+        let offlineIndex = raw.firstIndex(of: offlineFlag)
+        if let offlineIndex {
+            guard raw.lastIndex(of: offlineFlag) == offlineIndex,
+                  offlineIndex == 3 || (offlineIndex == 4 && raw[3] == "--linux-rosetta") else {
+                ProtocolIO.report("failed", "Invalid Linux offline option position.")
+                dispatchMain()
+            }
+            launch.remove(at: offlineIndex)
+        }
         let selection: SelectedMedia.Grant?
-        do { selection = try SelectedMedia.Grant.parse(raw) }
+        do { selection = try SelectedMedia.Grant.parse(launch) }
         catch {
             ProtocolIO.report("failed", error.localizedDescription)
             dispatchMain()
         }
-        let args = selection != nil ? Array(raw.dropLast()) : raw
+        let args = selection != nil ? Array(launch.dropLast()) : launch
         let prepare = args.first == "--prepare"
         let run = args.first == "--run" || selection != nil
         let installer = run && args.count > 3 && args.last == "--installer"
@@ -34,11 +47,13 @@ enum Entry {
         let diagnostics = run && prefix.last == "--windows-diagnostics"
         let options = Array(prefix.dropLast(installer || tools || diagnostics ? 1 : 0))
         let providers = ["--linux-rosetta", "--macos", "--windows-hvf", "--windows-tcg"]
+        let linux = options.isEmpty || options == ["--linux-rosetta"]
         guard args == ["--probe"] || ((prepare || run) && args.count >= 3 &&
             (options.isEmpty || (options.count == 1 && providers.contains(options[0]))) &&
+            (offlineIndex == nil || (run && linux && offlineIndex == 3 + options.count)) &&
             (!diagnostics || options == ["--windows-hvf"]) &&
-            (!(tools || viewer != nil) || options.isEmpty || options == ["--linux-rosetta"])) else {
-            ProtocolIO.report("failed", "Usage: cocoa-way-vm --probe | (--prepare | --run) ABS_BUNDLE ID [--linux-rosetta | --macos | --windows-hvf | --windows-tcg] [--installer | --guest-tools (Linux run only) | --windows-diagnostics (--windows-hvf disk run only)]" + kitUsage)
+            (!(tools || viewer != nil) || linux)) else {
+            ProtocolIO.report("failed", "Usage: cocoa-way-vm --probe | (--prepare | --run) ABS_BUNDLE ID [--linux-rosetta | --macos | --windows-hvf | --windows-tcg] [--linux-offline-v1 (Linux run only)] [--installer | --guest-tools (Linux run only) | --windows-diagnostics (--windows-hvf disk run only)]" + kitUsage)
             dispatchMain()
         }
         // A QEMU session owns its own QMP loop and the parent pipe.
@@ -59,6 +74,7 @@ enum Entry {
                                                 prepare: prepare, installer: installer,
                                                 macOS: options.first == "--macos",
                                                 translation: options.first == "--linux-rosetta" ? "rosetta" : "native",
+                                                linuxOffline: offlineIndex != nil,
                                                 guestTools: tools, viewer: viewer, selection: selection)
                 if prepare {
                     ProtocolIO.report("prepared", preparedInodes: machine.preparedInodes)

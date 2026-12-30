@@ -35,6 +35,7 @@ enum ProtocolIO {
         switch vz {
         case .success(let host):
             event["vz"] = ["available": true]
+            event["linux_offline"] = true
             event["min_cpus"] = host.minCPUs
             event["max_cpus"] = host.maxCPUs
             event["min_memory_mib"] = host.minMiB
@@ -79,7 +80,7 @@ enum ProtocolIO {
                        viewerCounters: [UInt64]? = nil,
                        viewerNotice: Bool = false, viewerRetryRound: UInt64? = nil,
                        windowsGraphics: String? = nil, windowsD3D12: String? = nil,
-                       media: SelectedMedia.Mode? = nil) {
+                       media: SelectedMedia.Mode? = nil, linuxOffline: Bool = false) {
         let terminal = ["prepared", "stopped", "failed"].contains(state)
         send(terminal: terminal) {
             var event: [String: Any] = ["state": state, "console": console]
@@ -93,6 +94,7 @@ enum ProtocolIO {
                 if let windowsD3D12 { event["windows_d3d12"] = windowsD3D12 }
             }
             if !terminal && state != "starting" {
+                if linuxOffline { event["linux_offline"] = true }
                 if media == .dataISO { event["data_iso_attached"] = true }
                 if media == .installerOnce { event["installer_once"] = true }
             }

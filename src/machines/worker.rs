@@ -49,6 +49,8 @@ pub(crate) struct Limits {
     #[serde(default)]
     pub data_iso: bool,
     #[serde(default)]
+    pub linux_offline: bool,
+    #[serde(default)]
     pub installer_once: bool,
 }
 
@@ -231,6 +233,8 @@ pub(super) struct Event {
     #[serde(default)]
     pub data_iso_attached: bool,
     #[serde(default)]
+    pub linux_offline: bool,
+    #[serde(default)]
     pub installer_once: bool,
     #[serde(default)]
     pub console: bool,
@@ -339,6 +343,12 @@ impl Helper {
             .arg(entry.spec.id.to_string())
             .env("COCOA_WAY_VM_STORAGE", &storage);
         select(&mut cmd, entry.spec.provider, entry.spec.translation);
+        if entry.offline {
+            if entry.spec.provider != Provider::Linux || !limits.linux_offline {
+                return Err(invalid("This VM helper does not support offline Linux."));
+            }
+            cmd.arg("--linux-offline-v1");
+        }
         match boot {
             Boot::Disk | Boot::DataIso | Boot::InstallerOnce => {}
             Boot::Installer => { cmd.arg("--installer"); }
@@ -371,6 +381,7 @@ impl Helper {
     ) -> io::Result<Process> {
         let mut cmd = self.run_command(entry, boot, limits, media.as_ref())?;
         let guest_arch = entry.spec.arch.clone();
+        let offline = entry.offline;
         let mut proc = Process(
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -387,7 +398,7 @@ impl Helper {
             .name("cw-vm-events".into())
             .spawn(move || {
                 loop {
-                    match read_event(&mut reader, boot, &guest_arch) {
+                    match read_event(&mut reader, boot, &guest_arch, offline) {
                         Ok(Some(event)) => {
                             if !report(Some(Ok(event))) {
                                 return;
@@ -411,7 +422,9 @@ impl Helper {
     }
 }
 
-pub(super) fn read_event(reader: &mut impl BufRead, boot: Boot, guest_arch: &str) -> io::Result<Option<Event>> {
+pub(super) fn read_event(
+    reader: &mut impl BufRead, boot: Boot, guest_arch: &str, offline: bool,
+) -> io::Result<Option<Event>> {
     let mut line = Vec::new();
     if reader.take(16 * 1024).read_until(b'\n', &mut line)? == 0 {
         return Ok(None);
@@ -424,6 +437,9 @@ pub(super) fn read_event(reader: &mut impl BufRead, boot: Boot, guest_arch: &str
     let mut event: Event = serde_json::from_slice(&line).map_err(invalid)?;
     let live = matches!(event.state,
         State::Running | State::Paused | State::Pausing | State::Resuming | State::Stopping);
+    if event.linux_offline != (offline && live) || (offline && event.state == State::Installing) {
+        return Err(invalid("The VM helper did not confirm the Linux network mode."));
+    }
     if event.installer_once != (boot == Boot::InstallerOnce && live)
         || (boot == Boot::InstallerOnce && event.state == State::Installing) {
         return Err(invalid("The VM helper did not confirm one-time installer mode."));

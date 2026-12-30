@@ -790,13 +790,14 @@ impl Cards<'_> {
         self.label(
             &body,
             &format!(
-                "{}  {}   ·   {} vCPU   ·   {} MiB RAM   ·   {} GiB {}",
+                "{}  {}   ·   {} vCPU   ·   {} MiB RAM   ·   {} GiB {}   ·   {}",
                 spec.provider.label(spec.translation),
                 spec.arch,
                 spec.cpus,
                 spec.memory_mib,
                 spec.disk_gib,
-                tr("Disk")
+                tr("Disk"),
+                tr(network_label(spec.provider, entry.offline))
             ),
             TextStyle::Body,
         );
@@ -820,7 +821,9 @@ impl Cards<'_> {
             TextStyle::Caption,
         );
         if let Some(limits) = &view.limits {
-            if !row.active() && !view.supports(entry) {
+            if !row.active() && entry.offline && !limits.linux_offline {
+                self.label(&body, &tr(OFFLINE_UNAVAILABLE), TextStyle::Body);
+            } else if !row.active() && !view.supports(entry) {
                 self.label(&body, &unavailable(limits, spec.provider, spec.translation), TextStyle::Body);
             }
         }
@@ -894,10 +897,11 @@ impl Cards<'_> {
             self.viewer(&body, row, phase, !view.working, media);
         }
         let mut items = actions(row, view);
-        // Keep disk boot choices together, separate from removal actions.
+        // Keep disk boot choices together, separate from settings and removal.
         if items.len() > 3 && entry.spec.provider != Provider::MacOS
             && let Some(index) = items.iter().position(|(_, action)| {
-                matches!(action, Action::Confirm(_, _, _, Request::Forget(_)))
+                matches!(action, Action::Send(Request::SetOffline(..))
+                    | Action::Confirm(_, _, _, Request::SetOffline(..) | Request::Forget(_)))
             })
         {
             let maintenance = items.split_off(index);
@@ -1011,6 +1015,44 @@ fn show_guest_apps(source: (ProfileId, u64)) {
     }
 }
 
+const OFFLINE_UNAVAILABLE: &str =
+    "Offline mode needs a newer VM helper. Update Cocoa-Way or explicitly restore shared NAT.";
+const OFFLINE_SCOPE: &str =
+    "Offline mode is saved only in this list. Removing and re-adding the machine restores shared NAT.";
+const RESTORE_NAT: &str = "Restore Shared NAT";
+const RESTORE_NAT_TITLE: &str = "Restore shared NAT?";
+const RESTORE_NAT_NOTICE: &str =
+    "From the next start, the guest can use this Mac's network connection.";
+
+fn network_label(provider: Provider, offline: bool) -> &'static str {
+    if provider.windows() || (provider == Provider::Linux && offline) {
+        "Network: Offline"
+    } else {
+        "Network: Shared NAT"
+    }
+}
+
+fn offline_available(provider: Provider, host: Option<&machines::Limits>) -> bool {
+    provider == Provider::Linux && host.is_some_and(|limits| limits.linux_offline)
+}
+
+fn network_action(entry: &Entry, view: &machines::View) -> Option<(&'static str, Action)> {
+    if entry.spec.provider != Provider::Linux || view.working {
+        return None;
+    }
+    // Older helpers cannot boot offline, but a local preference can still be cleared.
+    if entry.offline {
+        return Some(("Restore Shared NAT…", Action::Confirm(
+            RESTORE_NAT_TITLE,
+            format!("{}\n{}", entry.spec.name, tr(RESTORE_NAT_NOTICE)),
+            RESTORE_NAT,
+            Request::SetOffline(entry.clone(), false),
+        )));
+    }
+    (offline_available(entry.spec.provider, view.limits.as_ref()) && view.supports(entry))
+        .then(|| ("Use Offline Mode", Action::Send(Request::SetOffline(entry.clone(), true))))
+}
+
 fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
     let entry = &row.entry;
     let name = &entry.spec.name;
@@ -1086,14 +1128,18 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                 items.push(("Boot from Another Installer…", Action::InstallerOnce(entry.clone())));
             }
         }
+        if row.allocated.is_some() && matches!(row.state, State::Stopped | State::Failed) {
+            items.extend(network_action(entry, view));
+        }
+        let mut notice = format!("{name}\n{}", tr("The machine and its disks will stay on this Mac."));
+        if entry.offline {
+            notice.push_str(&format!("\n{}", tr(OFFLINE_SCOPE)));
+        }
         items.push((
             "Remove from List",
             Action::Confirm(
                 "Remove from List",
-                format!(
-                    "{name}\n{}",
-                    tr("The machine and its disks will stay on this Mac.")
-                ),
+                notice,
                 "Remove from List",
                 Request::Forget(entry.clone()),
             ),
@@ -1944,6 +1990,7 @@ pub(super) fn create() {
     edit_setup(Draft {
         provider,
         translation,
+        offline: false,
         name: default_name,
         cpus: 2u32.clamp(host.min_cpus, host.max_cpus),
         memory_mib: 4096u64.clamp(host.min_memory_mib, host.max_memory_mib),
@@ -1959,7 +2006,26 @@ fn edit_setup(mut draft: Draft) {
     let translation = draft.translation;
     let label = provider.label(translation);
     let arch = provider.guest_arch(machines::architecture());
-    let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 448., 180.)) };
+    let can_choose = offline_available(provider, machines::snapshot().limits.as_ref());
+    // A retry can outlive the helper that originally offered offline mode.
+    if draft.offline && !can_choose {
+        let warning = format!("{}\n\n{}", tr(OFFLINE_UNAVAILABLE), tr(RESTORE_NAT_NOTICE));
+        if !confirm(RESTORE_NAT_TITLE, &warning, RESTORE_NAT) {
+            return;
+        }
+        draft.offline = false;
+    }
+    let height = if can_choose { 216. } else { 180. };
+    let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 448., height)) };
+    let network = can_choose.then(|| {
+        add_popup(
+            &view,
+            rect(0., 182., 448., 30.),
+            &[&tr(network_label(provider, false)), &tr(network_label(provider, true))],
+            usize::from(draft.offline),
+            mtm,
+        )
+    });
     let image = add_label(&view, "", rect(0., 158., 448., 18.), mtm, TextStyle::Body);
     let location = add_label(&view, "", rect(0., 136., 448., 18.), mtm, TextStyle::Body);
     add_label(
@@ -1985,11 +2051,14 @@ fn edit_setup(mut draft: Draft) {
     let ram = field(1., "RAM (MiB)", &draft.memory_mib.to_string());
     let disk = field(2., &format!("{} (GiB)", tr("Disk")), &draft.disk_gib.to_string());
     let alert = unsafe { NSAlert::new(mtm) };
-    let mut info = format!(
-        "{label}   ·   {arch}   ·   {}\n{}",
-        if provider.windows() { tr("Offline") } else { "NAT".into() },
-        tr("The disk grows as needed. No host folders are shared.")
-    );
+    let mut info = format!("{label}   ·   {arch}");
+    if network.is_none() {
+        info.push_str(&format!("   ·   {}", tr(network_label(provider, draft.offline))));
+    }
+    info.push_str(&format!("\n{}", tr("The disk grows as needed. No host folders are shared.")));
+    if network.is_some() {
+        info.push_str(&format!("\n{}", tr(OFFLINE_SCOPE)));
+    }
     if provider.windows() {
         info.push_str(&format!("\n\n{}", tr("Experimental. No TPM 2.0 or Secure Boot. This backend does not meet Windows 11 requirements.")));
     } else if translation == Translation::Rosetta {
@@ -2033,6 +2102,22 @@ fn edit_setup(mut draft: Draft) {
             }
             _ => return,
         }
+        if let Some(popup) = &network {
+            let offline = match popup_index(popup) {
+                0 => false,
+                1 => true,
+                _ => return,
+            };
+            if draft.offline && !offline
+                && !confirm(RESTORE_NAT_TITLE, &tr(RESTORE_NAT_NOTICE), RESTORE_NAT)
+            {
+                unsafe {
+                    let _: () = msg_send![&**popup, selectItemAtIndex: 1isize];
+                }
+                continue;
+            }
+            draft.offline = offline;
+        }
         // A modal loop can outlive the page and the host capabilities it showed.
         let result = checked_setup(
             &machines::snapshot(),
@@ -2072,6 +2157,9 @@ fn checked_setup(
     })?;
     if !host.supports(draft.provider, draft.translation) {
         return Err(unavailable(host, draft.provider, draft.translation));
+    }
+    if draft.offline && !offline_available(draft.provider, Some(host)) {
+        return Err(OFFLINE_UNAVAILABLE.into());
     }
     let name = name.trim();
     check_name(name, registered_names(view))?;
@@ -2152,6 +2240,7 @@ mod setup_tests {
         let draft = Draft {
             provider: Provider::Linux,
             translation: Translation::Native,
+            offline: false,
             name: "Linux".into(),
             cpus: 2,
             memory_mib: 4096,
@@ -2171,6 +2260,53 @@ mod setup_tests {
         assert!(check_name("a\nb", std::iter::empty()).is_err());
         assert!(check_name(&"机".repeat(60), std::iter::empty()).is_ok());
         assert!(check_name(&"机".repeat(61), std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn linux_offline_setup_rechecks_helper_without_downgrading_retry() {
+        let (mut view, mut draft) = linux_setup();
+        let fields = ["2", "4096", "32"];
+        assert!(!checked_setup(&view, &draft, "Linux", fields).unwrap().offline);
+        view.limits.as_mut().unwrap().linux_offline = true;
+        draft.offline = true;
+        let submitted = checked_setup(&view, &draft, "Linux", fields).unwrap();
+        LAST_SETUP.set(Some(submitted));
+        view.error = Some("retry".into());
+        view.limits.as_mut().unwrap().linux_offline = false;
+        let retry = recoverable_setup(&view).unwrap();
+        LAST_SETUP.set(None);
+        assert!(retry.offline);
+        assert_eq!(checked_setup(&view, &retry, "Linux", fields).unwrap_err(), OFFLINE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn linux_network_requires_confirmation_to_restore_nat_even_on_old_helpers() {
+        let (mut view, _) = linux_setup();
+        let mut entry: Entry = serde_json::from_value(serde_json::json!({
+            "spec": {"version":1, "id":"00112233445566778899aabbccddeeff", "name":"Linux",
+                     "arch":"arm64", "cpus":2, "memory_mib":4096, "disk_gib":32},
+            "bundle":"/machines/linux", "seal":"test"
+        })).unwrap();
+        assert!(network_action(&entry, &view).is_none());
+        view.limits.as_mut().unwrap().linux_offline = true;
+        assert!(matches!(network_action(&entry, &view),
+            Some((_, Action::Send(Request::SetOffline(old, true)))) if old == entry));
+        entry.offline = true;
+        view.limits.as_mut().unwrap().linux_offline = false;
+        assert!(!view.supports(&entry));
+        assert!(matches!(network_action(&entry, &view),
+            Some((_, Action::Confirm(_, _, _, Request::SetOffline(old, false)))) if old == entry));
+        view.working = true;
+        assert!(network_action(&entry, &view).is_none());
+        view.working = false;
+        view.limits.as_mut().unwrap().linux_offline = true;
+        entry.offline = false;
+        for provider in [Provider::MacOS, Provider::WindowsHvf, Provider::WindowsTcg] {
+            entry.spec.provider = provider;
+            assert!(!offline_available(provider, view.limits.as_ref()));
+            assert!(network_action(&entry, &view).is_none());
+            assert_eq!(network_label(provider, false) == "Network: Offline", provider.windows());
+        }
     }
 
     #[test]

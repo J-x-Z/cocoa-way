@@ -266,7 +266,7 @@ final class Worker: NSObject, NSWindowDelegate, NSApplicationDelegate, @preconcu
                           viewerOffer: offer, viewerPhase: phase, viewerRound: round,
                           viewerCounters: counters,
                           viewerNotice: viewerNotice, viewerRetryRound: retry,
-                          media: machine?.selectedMedia?.mode)
+                          media: machine?.selectedMedia?.mode, linuxOffline: machine?.linuxOffline == true)
     }
 
     func command(_ command: String) {
