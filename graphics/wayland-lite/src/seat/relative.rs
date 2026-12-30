@@ -95,6 +95,13 @@ impl Pointers {
         for (_, device) in &self.0 {
             device.relative_motion((micros >> 32) as u32, micros as u32, x, y, ux, uy);
         }
+        // SDL3 consumes relative deltas on wl_pointer.frame. Close each
+        // subscribed parent once, after all of its children have received them.
+        for (i, (pointer, _)) in self.0.iter().enumerate() {
+            if !self.0[..i].iter().any(|(parent, _)| parent == pointer) {
+                super::frame(pointer);
+            }
+        }
     }
 }
 

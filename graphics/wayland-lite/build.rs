@@ -1,63 +1,9 @@
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
-
-// Run 303 verifies the original src/ files at their original paths. Project the
-// library into Cargo's private output, never edit those inputs or the binary.
-// Once that pin is retired, move current/pointers.rs back into seat/relative.rs.
-fn library(src: &Path, out: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(out)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let dest = out.join(entry.file_name());
-        if path == Path::new("src/bin") {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            library(&path, &dest)?;
-        } else if path == Path::new("src/lib.rs") {
-            let source = fs::read_to_string(path)?;
-            let (docs, body) = source
-                .split_once("#![forbid(unsafe_code)]")
-                .expect("library header");
-            let docs = docs
-                .lines()
-                .map(|line| line.strip_prefix("//!").expect("crate docs"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(out.join("crate.md"), docs)?;
-            fs::write(dest, body)?;
-        } else if path == Path::new("src/seat/relative.rs") {
-            let source = fs::read_to_string(path)?;
-            let (before, rest) = source
-                .split_once("\nimpl Pointers {\n")
-                .expect("pointer impl");
-            let (old, after) = rest.split_once("\n}\n").expect("end of pointer impl");
-            assert!(old.contains("fn motion(") && !after.contains("impl Pointers {"));
-            let pointers = include_str!("current/pointers.rs").trim_end();
-            fs::write(dest, format!("{before}\n{pointers}\n{after}"))?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            fs::copy(path, dest)?;
-        }
-    }
-    Ok(())
-}
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=current/pointers.rs");
     println!("cargo:rerun-if-changed=current/panel-us.xkb");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let provider = out.join("provider");
-    if provider.exists() {
-        // A removed module must not survive in an incremental build.
-        fs::remove_dir_all(&provider).expect("clear generated provider sources");
-    }
-    library(Path::new("src"), &provider).expect("assemble Wayland provider");
     if env::var_os("CARGO_FEATURE_PANEL_KEYMAP").is_none()
         || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
     {
