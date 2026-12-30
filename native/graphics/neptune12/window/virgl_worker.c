@@ -1,6 +1,10 @@
 /* Keep virgl's actual worker record, spawn attributes and sole reaper. */
 #include "virgl_child.h"
 #ifdef CWN_TRACK_EXIT
+/* The broker supplies the actual executable. An absent path must fail the
+ * owner's identity check, never fall back to the virgl build prefix. */
+#undef RENDER_SERVER_EXEC_PATH
+#define RENDER_SERVER_EXEC_PATH ""
 struct render_worker;
 static void cwn_child_reaped(struct render_worker *, bool);
 #endif

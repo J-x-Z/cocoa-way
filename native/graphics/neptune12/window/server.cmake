@@ -13,7 +13,16 @@ function(cw_neptune_add_server)
         message(FATAL_ERROR "The private Neptune server requires CW_NEPTUNE_BORROW_RT=OFF (stock vkd3d)")
     endif()
     set(CW_NEPTUNE_MVK_DIR "" CACHE PATH "Local directory with the private renderer's libMoltenVK.dylib")
-    foreach(root IN ITEMS CW_VIRGL_BUILD_DIR CW_VKD3D_LIBRARY_DIR CW_NEPTUNE_MVK_DIR)
+    set(CW_NEPTUNE_CW12_DIR "" CACHE PATH "Directory with the private CW12 adapter")
+    set(CW_NEPTUNE_DXMT_DIR "" CACHE PATH "Directory with the matching DXMT backend")
+    set(roots CW_VIRGL_BUILD_DIR CW_VKD3D_LIBRARY_DIR CW_NEPTUNE_MVK_DIR)
+    if(CW_NEPTUNE_CW12_DIR OR CW_NEPTUNE_DXMT_DIR)
+        if(NOT CW_NPT_START_GATE OR NOT CW_NEPTUNE_CW12_DIR OR NOT CW_NEPTUNE_DXMT_DIR)
+            message(FATAL_ERROR "Both adapter libraries require the private start-gated host")
+        endif()
+        list(APPEND roots CW_NEPTUNE_CW12_DIR CW_NEPTUNE_DXMT_DIR)
+    endif()
+    foreach(root IN LISTS roots)
         if(NOT IS_ABSOLUTE "${${root}}" OR NOT IS_DIRECTORY "${${root}}" OR
            "${${root}}" MATCHES "[;$\r\n]")
             message(FATAL_ERROR "${root} must name one existing local directory")
@@ -57,7 +66,32 @@ function(cw_neptune_add_server)
     set_target_properties(cocoa_way_neptune_server PROPERTIES
         OUTPUT_NAME cocoa-way-neptune-server LINKER_LANGUAGE C
         BUILD_RPATH "${CW_NEPTUNE_MVK_DIR};${CW_VIRGL_BUILD_DIR}/src"
+        BUILD_WITH_INSTALL_RPATH "${CW_NPT_START_GATE}"
         INSTALL_RPATH "@executable_path/../Frameworks")
+    if(CW_NPT_START_GATE)
+        # Developer kit only: do not put optional guest tools into a normal install.
+        install(TARGETS cocoa_way_neptune_server cocoa_way_neptune_sponsor
+            DESTINATION MacOS COMPONENT NeptuneWindow EXCLUDE_FROM_ALL)
+        set(drivers "${mvk}")
+        if(CW_NEPTUNE_CW12_DIR)
+            list(APPEND drivers "${CW_NEPTUNE_CW12_DIR}/libcw12.dylib"
+                                "${CW_NEPTUNE_DXMT_DIR}/libdxmt-native.dylib")
+            # Reject a mismatched private kit before install. The controller
+            # also authenticates the installed bytes before opening a board.
+            set(expected
+                e21bceade8d0638bb2bc041f3166fbd54da19fa0958d8bbaff584afd7958d542
+                faaded70381f093d76a2bb96b27c8bf67030779778b3fd9e1e08c4889b9aac05
+                088e417ab59cfafe60b1a91f2d243fcc7f6886eef0eec462b9d07809f6ef6f84)
+            foreach(driver pin IN ZIP_LISTS drivers expected)
+                file(SHA256 "${driver}" actual)
+                if(NOT actual STREQUAL pin)
+                    message(FATAL_ERROR "Unexpected Neptune driver: ${driver}")
+                endif()
+            endforeach()
+        endif()
+        install(FILES ${drivers} DESTINATION Frameworks PERMISSIONS OWNER_READ OWNER_EXECUTE
+                COMPONENT NeptuneWindow EXCLUDE_FROM_ALL)
+    endif()
     target_link_libraries(cocoa_way_neptune_server PRIVATE
         cocoa_way_neptune_owner cocoa_way_neptune_entry
         cocoa_way_neptune_virgl cocoa_way_neptune_child
