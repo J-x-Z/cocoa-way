@@ -363,6 +363,9 @@ def publish(directory, files):
             check(0 < size < 160 << 20, "invalid packed kit size")
             output.seek(0)
             digest = hashlib.file_digest(output, "sha256").hexdigest()
+            pins = json.loads((Path(__file__).resolve().parent.parent / "components.json").read_bytes())
+            check([size, digest] == pins["assets"]["runtime/guest-inputs/Ready/" + NAME],
+                  "packed UMU kit does not match components.json")
             os.fchmod(fd, 0o400)
             os.fsync(fd)
         os.link(tmp, NAME, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)

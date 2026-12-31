@@ -2,6 +2,9 @@
 """Build an offline library or paired Developer Preview on an external APFS volume, without booting it.
 
 Components are owner-supplied files, named by the basenames in components.json.
+Alternatively --guest-builds reads separate UMU, Wine/Wayland, Wayland data
+and VKD3D output directories. Use --wow64-builds for PE32. This layout
+requires --arch-kit and --renderer-kit and selects the pinned topology build.
 For --topology, place vkd3d/build.py's two DLLs and notices/ at that root.
 No old runner or manifest is read. Pass the resulting session.pins (optionally
 wow64.pins) to Cargo at build time; selecting a directory is never authorization
@@ -11,6 +14,7 @@ build scripts/build-surface-kit.py and pass --surface-kit and the approved
 """
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -98,13 +102,47 @@ class Components:
         self.pins = json.loads((HERE / "components.json").read_bytes())
         self.verified = {}
         self.engines = {}
+        self.build_layout = False
         LIBC.fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+
+    def use_guest_builds(self, roots, wow):
+        # Prefer fixed output names over a directory walk. The two builds of
+        # winewayland.drv have the same name but incompatible machine types.
+        umu, driver, data, d3d = roots
+        files = {
+            "cw-proton-aarch64.tar.zst": umu,
+            "winewayland.so": driver,
+            "wayland-umu.sha256": data,
+            "wayland-umu.tar.zst": data,
+            "d3d12.dll": d3d,
+            "d3d12core.dll": d3d,
+        }
+        if wow:
+            archive, wine32, dxvk = wow
+            files.update({"wow64.tar.gz": archive, "winewayland.drv": wine32,
+                          "d3d11.dll": dxvk / "x32", "dxgi.dll": dxvk / "x32"})
+        pins = {**self.pins["session"], **self.pins["dx12"], **self.pins["topology"]}
+        pins.pop("cw-pad")  # Built with the host and bridge.
+        archive_name = "cw-proton-aarch64.tar.zst"
+        pins[archive_name] = self.pins["assets"][READY + archive_name]
+        if wow:
+            pins.update(self.pins["wow64"])
+        require(files.keys() == pins.keys(), "build layout does not match guest component list")
+        dev = private_root(self.root)
+        for path in set(files.values()).union(wow or []):
+            require(private_root(path) == dev, "keep guest builds on the same external volume")
+        self.build_layout = True
+        for name, root in files.items():
+            path = root / name
+            # Check before invoking compilers or staging an 8 GiB base.
+            with self.checked(path, pins[name]):
+                self.engines[name] = path
 
     def topology_notices(self, library):
         # Legacy flat DLL inputs remain valid. Never import a build receipt or
         # arbitrary siblings as guest content; only the approved notices travel.
-        root = self.root / "notices"
-        if not any(os.path.lexists(root / name) for name in ("vkd3d", "veneer")):
+        root = (self.engines["d3d12core.dll"].parent if self.build_layout else self.root) / "notices"
+        if not self.build_layout and not any(os.path.lexists(root / n) for n in ("vkd3d", "veneer")):
             return
         require(private_root(root) == self.root.stat().st_dev, "invalid VKD3D notices")
         from renderer.build import read
@@ -121,6 +159,26 @@ class Components:
                 "incomplete or changed VKD3D notices")
         for name, data in files.items():
             write(library / "notices/vkd3d-proton" / name, data)
+
+    def dxvk_notices(self, library):
+        # Read only the notices inside the recipe-pinned PE32 archive. The
+        # loose x32 DLLs are authorized independently by components.json.
+        from dxvk.build import ARCHIVE_SHA, VERSION
+        from renderer.build import read
+        import io
+        import tarfile
+
+        root = self.engines["d3d11.dll"].parent.parent
+        data = read(root / f"dxvk-{VERSION}-x32.tar.gz", limit=4 << 20)
+        require(sha(data) == ARCHIVE_SHA, "wrong DXVK notice package")
+        names = """CW-MODIFIED.txt LICENSE licenses/libdisplay-info-LICENSE
+            licenses/llvm-mingw.txt licenses/spirv-LICENSE licenses/vulkan-Apache-2.0.txt
+            licenses/vulkan-LICENSE.md licenses/vulkan-MIT.txt""".split()
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for name in names:
+                entry = archive.getmember("dxvk-2.6/" + name)
+                require(entry.isfile() and 0 < entry.size <= 65536, "invalid DXVK notice")
+                write(library / "notices/dxvk-x32" / name, archive.extractfile(entry).read())
 
     def use_renderer(self, root, library):
         # A renderer/build.py --keep result binds the headers, implementation
@@ -179,11 +237,8 @@ class Components:
             self.engines[name] = root / name
             assets["runtime/" + name] = pin
 
-    def stage(self, path, pin, mode=0o400):
-        # Borrow one immutable descriptor from validation through cloning. Reuse
-        # only its validated identity within this build, never an old sidecar.
-        source = self.engines.get(path.name, self.root / path.name)
-        path.parent.mkdir(parents=True, exist_ok=True)
+    @contextmanager
+    def checked(self, source, pin):
         fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -196,13 +251,22 @@ class Components:
                 require(hashlib.file_digest(f, "sha256").hexdigest() == pin[1],
                         "component digest: " + source.name)
                 self.verified[source] = token, pin
+            yield fd, src
+            require(snapshot(os.fstat(fd)) == token == snapshot(source.lstat()),
+                    "component changed: " + source.name)
+
+    def stage(self, path, pin, mode=0o400):
+        if self.build_layout:
+            require(path.name in self.engines, "missing build output: " + path.name)
+        source = self.engines.get(path.name, self.root / path.name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.checked(source, pin) as (fd, src):
             # AT_FDCWD is -2 on Darwin; absolute destination, never a copy fallback.
             if LIBC.fclonefileat(fd, -2, bytes(path), 0) != 0:
                 raise OSError(ctypes.get_errno(), "APFS clone failed: " + source.name)
             path.chmod(mode)
             dst = path.lstat()
-            require(snapshot(os.fstat(fd)) == token == snapshot(source.lstat())
-                    and dst.st_dev == src.st_dev and dst.st_ino != src.st_ino
+            require(dst.st_dev == src.st_dev and dst.st_ino != src.st_ino
                     and dst.st_size == src.st_size and dst.st_nlink == 1
                     and stat.S_ISREG(dst.st_mode) and stat.S_IMODE(dst.st_mode) == mode,
                     "component changed: " + source.name)
@@ -341,7 +405,12 @@ def preview(work, library, cache, wow, surface):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--components", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--components", type=Path, help="existing flat component directory")
+    source.add_argument("--guest-builds", type=Path, nargs=4, metavar=("UMU", "WAYLAND", "DATA", "VKD3D"),
+                        help="use four local build outputs directly (includes --topology)")
+    parser.add_argument("--wow64-builds", type=Path, nargs=3, metavar=("WOW64", "WINE32", "DXVK"),
+                        help="add PE32 outputs to --guest-builds (includes --include-wow64)")
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
     parser.add_argument("--include-wow64", action="store_true", help="also bind the PE32 catalog session")
     parser.add_argument("--arch-kit", type=Path, help="local provision.py output instead of the older fixed disk")
@@ -363,6 +432,14 @@ def main():
     parser.add_argument("--shared-frames", action="store_true",
                         help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
     args = parser.parse_args()
+    require(not args.wow64_builds or args.guest_builds, "--wow64-builds requires --guest-builds")
+    if args.guest_builds:
+        require(args.renderer_kit and args.arch_kit, "--guest-builds needs --renderer-kit and --arch-kit")
+        require(not args.include_wow64 or args.wow64_builds,
+                "supply --wow64-builds with --guest-builds for PE32")
+        args.topology = True
+        args.include_wow64 = bool(args.wow64_builds)
+        args.components = args.guest_builds[0]
     require((args.arch_kit is None) == (args.arch_sha256 is None), "supply both Arch kit and receipt digest")
     headers = args.renderer_kit or args.virgl_headers
     require(not args.preview_app or headers, "paired preview requires renderer inputs")
@@ -389,6 +466,8 @@ def main():
         bundle["load_surface_kit"](args.surface_kit, args.surface_kit_sha256)
         surface = ["--surface-kit", args.surface_kit, "--surface-kit-sha256", args.surface_kit_sha256]
     components = Components(args.components, shared_frames=args.shared_frames)
+    if args.guest_builds:
+        components.use_guest_builds(args.guest_builds, args.wow64_builds)
     if args.arch_kit:
         components.use_arch(args.arch_kit, args.arch_sha256)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
@@ -396,6 +475,8 @@ def main():
         library = product / "Cocoa-Way Runtime" if args.preview_app else product
         if args.topology:
             components.topology_notices(library)
+        if args.wow64_builds:
+            components.dxvk_notices(library)
         if args.renderer_kit:
             components.use_renderer(args.renderer_kit, library)
         if headers:
