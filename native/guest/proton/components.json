@@ -22,7 +22,7 @@
   },
   "composition": {
     "dcomp.dll": [32768, "6188c73110b3c37a4142a96ab1ae2a38ab4a12c953f1a489d089adb363ce0138"],
-    "dxgi64.dll": [2433024, "3c2dba8147822c597fce5a1a13d60dcb915a623391ed4f12741048ed4a1a69a5"]
+    "dxgi64.dll": [2433024, "171de84603e7e2624ae8624674091c523d9c4bdc88a80fb6401330b1594c64c7"]
   },
   "composition_notices": {
     "CW-MODIFIED.txt": "eba11d69e99ac9ea2c35bf4f771d18dc10b09223067e598cac76fab876f2571f",

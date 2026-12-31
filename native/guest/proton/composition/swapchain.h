@@ -3,6 +3,7 @@
 #include "composition.h"
 #include "../util/log/log.h"
 #include <dxgi1_6.h>
+#include <d3d12.h>
 #include <atomic>
 #include <new>
 
@@ -13,15 +14,16 @@ namespace dxvk {
 // identity stable and defer the real Vulkan surface until the first commit.
 class CwSwapChain final : public IDXGISwapChain4, public ICwCompositionLink {
     IDXGIFactory2* const factory;
-    IUnknown* const queue;
+    ID3D12CommandQueue* const queue;
     const DXGI_SWAP_CHAIN_DESC1 desc;
     std::atomic<ULONG> refs{1};
     std::atomic_flag binding = ATOMIC_FLAG_INIT;
     std::atomic<IDXGISwapChain4*> active{nullptr};
     IDXGISwapChain4* chain = nullptr;
     HWND window = nullptr;
+    DWORD windowThread = 0;
 
-    CwSwapChain(IDXGIFactory2* f, IUnknown* q, const DXGI_SWAP_CHAIN_DESC1& d)
+    CwSwapChain(IDXGIFactory2* f, ID3D12CommandQueue* q, const DXGI_SWAP_CHAIN_DESC1& d)
     : factory(f), queue(q), desc(d) {
         factory->AddRef();
         queue->AddRef();
@@ -36,6 +38,15 @@ class CwSwapChain final : public IDXGISwapChain4, public ICwCompositionLink {
 
     IDXGISwapChain4* attached() const {
         return active.load(std::memory_order_acquire);
+    }
+
+    IDXGISwapChain4* presentable() const {
+        auto* p = attached();
+        DWORD pid = 0;
+        // DXVK can return success without a presentation for a dead HWND.
+        if (!p || GetWindowThreadProcessId(window, &pid) != windowThread || pid != GetCurrentProcessId())
+            return nullptr;
+        return p;
     }
 
 public:
@@ -55,11 +66,8 @@ public:
              desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD))
             return DXGI_ERROR_UNSUPPORTED;
 
-        // IID_ID3D12CommandQueue. Do not bring D3D12 import dependencies into DXGI.
-        constexpr GUID commandQueue = {0x0ec870a6, 0x5d7e, 0x4c22,
-            {0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed}};
-        IUnknown* queue = nullptr;
-        HRESULT hr = device->QueryInterface(commandQueue, reinterpret_cast<void**>(&queue));
+        ID3D12CommandQueue* queue = nullptr;
+        HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&queue));
         if (FAILED(hr))
             return DXGI_ERROR_UNSUPPORTED;
         *result = new (std::nothrow) CwSwapChain(factory, queue, *desc);
@@ -97,7 +105,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE Bind(HWND target) override {
         DWORD pid = 0;
-        if (!target || !GetWindowThreadProcessId(target, &pid) || pid != GetCurrentProcessId())
+        const DWORD tid = target ? GetWindowThreadProcessId(target, &pid) : 0;
+        if (!tid || pid != GetCurrentProcessId())
             return E_INVALIDARG;
 
         // Never wait for reentrant COM/window callbacks. The owner serializes
@@ -108,7 +117,7 @@ public:
             std::atomic_flag& flag;
             ~Clear() { flag.clear(std::memory_order_release); }
         } clear{binding};
-        if (attached() || (window && window != target))
+        if (attached() || (window && (window != target || windowThread != tid)))
             return DXGI_ERROR_INVALID_CALL;
         if (!chain) {
             IDXGISwapChain1* base = nullptr;
@@ -120,6 +129,7 @@ public:
             if (FAILED(hr))
                 return hr;
             window = target;
+            windowThread = tid;
         }
         active.store(chain, std::memory_order_release);
         Logger::info("CW: Composition window bound");
@@ -147,9 +157,34 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID id, void** out) override {
-        if (auto* p = attached())
-            return p->GetDevice(id, out);
-        return queue->QueryInterface(id, out);
+        if (!out)
+            return E_POINTER;
+        return queue->GetDevice(id, out);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* out) override {
+        if (!out)
+            return E_POINTER;
+        auto* p = attached();
+        if (!p)
+            return DXGI_ERROR_INVALID_CALL;
+        DXGI_SWAP_CHAIN_DESC value{};
+        HRESULT hr = p->GetDesc(&value);
+        if (SUCCEEDED(hr)) {
+            value.OutputWindow = nullptr;
+            *out = value;
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
+        auto* p = presentable();
+        return p ? p->Present(sync, flags) : DXGI_ERROR_INVALID_CALL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Present1(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) override {
+        auto* p = presentable();
+        return p ? p->Present1(sync, flags, params) : DXGI_ERROR_INVALID_CALL;
     }
 
     UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override {
@@ -199,7 +234,6 @@ public:
     CW_FORWARD(SetPrivateData, (REFGUID id, UINT n, const void* data), (id, n, data))
     CW_FORWARD(SetPrivateDataInterface, (REFGUID id, const IUnknown* data), (id, data))
     CW_FORWARD(GetBuffer, (UINT i, REFIID id, void** out), (i, id, out))
-    CW_FORWARD(GetDesc, (DXGI_SWAP_CHAIN_DESC* d), (d))
     CW_FORWARD(GetFullscreenState, (BOOL* fs, IDXGIOutput** out), (fs, out))
     CW_FORWARD(GetFullscreenDesc, (DXGI_SWAP_CHAIN_FULLSCREEN_DESC* d), (d))
     CW_FORWARD(GetBackgroundColor, (DXGI_RGBA* rgba), (rgba))
@@ -207,9 +241,6 @@ public:
     CW_FORWARD(GetRestrictToOutput, (IDXGIOutput** out), (out))
     CW_FORWARD(GetFrameStatistics, (DXGI_FRAME_STATISTICS* stats), (stats))
     CW_FORWARD(GetLastPresentCount, (UINT* n), (n))
-    CW_FORWARD(Present, (UINT sync, UINT flags), (sync, flags))
-    CW_FORWARD(Present1, (UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params),
-               (sync, flags, params))
     CW_FORWARD(ResizeBuffers, (UINT n, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags),
                (n, w, h, fmt, flags))
     CW_FORWARD(ResizeBuffers1, (UINT n, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
