@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline x64 VKD3D-Proton 3.2 + Veneer + Cocoa-Way Aether IA pair (macOS arm64).
+"""Offline x64 VKD3D-Proton 3.2 + Veneer + Cocoa-Way IA pair (macOS arm64).
 
 python3 -IBS native/guest/proton/vkd3d/build.py --sources ARCHIVES --sdk AETHER \
     --output target/tmp/vkd3d-3.2
-Supply the ten files named in source-lock.json, an Aether release, Meson
-1.12.1 and Ninja 1.13.2. No checkout, install, Wine or PE execution.
+Supply the ten files named in source-lock.json, Meson 1.12.1 and Ninja 1.13.2.
+Use --topology-c instead of --sdk AETHER for the pinned C translation. While
+both C pins are null the build reports measurements and refuses publication.
+No checkout, install, Wine or PE execution.
 """
 import argparse
 import ctypes
@@ -32,6 +34,11 @@ OPTIONS = ("--wrap-mode=nodownload", "--buildtype=release", "--strip", "-Db_ndeb
            "-Dc_link_args=-Wl,--no-insert-timestamp", "-Dcpp_link_args=-Wl,--no-insert-timestamp")
 FRONT = Path("libs/d3d12/d3d12.dll")
 CORE = Path("libs/d3d12core/d3d12core.dll")
+KEY = "cw_ia_key_v1.obj"
+C_SOURCE_SHA = "0c186113d09be98daa10171d55b8381b6870dd2705d872b09923147aa1f480c9"
+C_NOTICE = (b"The Aether IA policy in MODIFIED.txt is translated from topology.aeth by\n"
+            b"Cocoa-Way topology/prepare.py and compiled as C with LLVM-MinGW.\n"
+            b"No Aether SDK was used to build this VKD3D pair. GPL-3.0-or-later.\n")
 EPOCH = "1796342400"
 
 
@@ -45,6 +52,17 @@ def sha(path, expected=None):
         value = file_digest(f, "sha256").hexdigest()
     require(not expected or value == expected, f"unexpected {path.name}: {value}")
     return value
+
+
+def topology_c_pins(components):
+    pins = components["topology_c"]
+    require(isinstance(pins, dict) and set(pins) == {KEY, CORE.name}, "invalid topology_c inventory")
+    for name, pin in pins.items():
+        require(isinstance(pin, list) and len(pin) == 2 and type(pin[0]) is int and pin[0] > 0
+                and isinstance(pin[1], str) and len(pin[1]) == 64 and pin[1] != "0" * 64
+                and all(c in "0123456789abcdef" for c in pin[1]),
+                f"missing or invalid approved topology_c pin for {name} in components.json")
+    return pins
 
 
 def reserve():
@@ -104,26 +122,52 @@ def unpack(a, work, run):
             for k, s in lock.items() if "directory" in s}
 
 
-def overlay(a, work, src, run):
+def sdk_tools(sdk):
+    manifest = sdk / "manifest.json"
+    sha(manifest, SDK)
+    tools = {item["name"]: item for item in json.loads(manifest.read_bytes())["artifacts"]}
+    for name in ("aethc-core", "llvm/bin/clang", "llvm/bin/opt", "llvm/bin/llc"):
+        p = sdk / name
+        require(p.resolve(strict=True) == p and p.stat().st_size == tools[name]["bytes"], name)
+        sha(p, tools[name]["sha256"])
+
+
+def compile_c_key(work, generated, run, pin):
+    source = generated / "cw_ia_key_v1.c"
+    sha(source, C_SOURCE_SHA)
+    tools = work / "tools/bin"
+    run(tools / "x86_64-w64-mingw32-clang", "-std=c11", "-O3", "-ffreestanding",
+        "-Wall", "-Wextra", "-Werror", "-c", source.name, "-o", KEY, cwd=generated)
+    key = generated / KEY
+    with key.open("rb") as f:
+        require(f.read(2) == b"\x64\x86" and 60 <= os.fstat(f.fileno()).st_size <= 1 << 20,
+                "expected AMD64 COFF topology key")
+    symbols = run(tools / "llvm-nm", "--defined-only", "--extern-only", key)
+    require(symbols.split()[1:] == ["T", "cw_ia_key_v1"]
+            and not run(tools / "llvm-nm", "--undefined-only", key).strip(),
+            "unexpected C topology key ABI")
+    require([key.stat().st_size, sha(key)] == pin, "changed C topology key")
+
+
+def overlay(a, work, src, run, c_pins):
     root = src["vkd3d"]
     sha(PATCH, "03ad279306e868b3f1cb75be517f93afa71bb4d805739fc0d1ef09fab00b7e6c")
     patches = [src["veneer"] / "patches/vkd3d-proton" / name for name in PATCHES] + [PATCH]
     for patch in patches:
         run("/usr/bin/patch", "-f", "-F", "0", "-p1", "-i", patch, cwd=root)
 
-    manifest = a.sdk / "manifest.json"
-    sha(manifest, SDK)
-    tools = {item["name"]: item for item in json.loads(manifest.read_bytes())["artifacts"]}
-    for name in ("aethc-core", "llvm/bin/clang", "llvm/bin/opt", "llvm/bin/llc"):
-        p = a.sdk / name
-        require(p.resolve(strict=True) == p and p.stat().st_size == tools[name]["bytes"], name)
-        sha(p, tools[name]["sha256"])
     script = TOPOLOGY / "prepare.py"
     sha(script, "4bb99e75e10224739857a1842e434564d34bf677d9e0b80285fa2451376342d8")
     generated = work / "ia"
-    run(sys.executable, "-IBS", script, "--source", root, "--out", generated, "--sdk", a.sdk)
-    key = generated / "cw_ia_key_v1.obj"
-    sha(key, "81cc4f08a5e43cb291fb42e6ffd8a49c73b2f7d5f8c3384f8ad21a5405423d56")
+    command = [sys.executable, "-IBS", script, "--source", root, "--out", generated]
+    key = generated / KEY
+    if c_pins is None:
+        sdk_tools(a.sdk)
+        run(*command, "--sdk", a.sdk)
+        sha(key, "81cc4f08a5e43cb291fb42e6ffd8a49c73b2f7d5f8c3384f8ad21a5405423d56")
+    else:
+        run(*command)
+        compile_c_key(work, generated, run, c_pins[KEY])
     # Use the exact state changes but link the COFF directly, not as an
     # archive member. The two placements produce different PE layouts.
     delta = (generated / "topology.patch").read_bytes()
@@ -172,12 +216,13 @@ def compile_pair(a, work, root, run, key):
     block = block.replace("main.c.obj |", "main.c.obj ia.obj |") + " -Wl,--threads=1,--strip-all"
     ninja.write_text(f"{head}\nbuild {CORE}: cpp_LINKER {block}\n\n{rest}")
     reserve()
-    print("Compiling x64 d3d12 + Aether d3d12core (-j2)", flush=True)
+    backend = "C" if a.topology_c else "Aether"
+    print(f"Compiling x64 d3d12 + {backend} d3d12core (-j2)", flush=True)
     run(a.ninja, "-C", build, "-j2", FRONT, CORE)
     state = build / "libs/vkd3d/libvkd3d-proton.a.p/state.c.obj"
     sha(state, "bef096fee1dc0c881ad41ee407003f25c592c1ade9d05b073cd01647e869e2b0")
     require(" U cw_ia_key_v1" in run(tools / "bin/llvm-nm", "--undefined-only", state),
-            "missing Aether call")
+            "missing topology key call")
     dist = work / "result"
     dist.mkdir(mode=0o700)
     run(tools / "bin/llvm-strip", "--strip-all", "-o", dist / FRONT.name, build / FRONT)
@@ -185,16 +230,18 @@ def compile_pair(a, work, root, run, key):
     return dist, state
 
 
-def package(work, src, patches, key, dist, state):
+def package(work, src, patches, key, dist, state, c_pins):
     components = json.loads((HERE.parent / "components.json").read_bytes())
-    files = {}
-    for section, name in (("dx12", FRONT.name), ("topology", CORE.name)):
-        p = dist / name
-        size, pin = components[section][name]
-        value = sha(p, pin)
-        require(p.stat().st_size == size, f"size mismatch: {name}")
-        p.chmod(0o400)
-        files[name] = [size, value]
+    files = {p.name: [p.stat().st_size, sha(p)] for p in (dist / FRONT.name, dist / CORE.name)}
+    require(files[FRONT.name] == components["dx12"][FRONT.name], "changed d3d12.dll")
+    if c_pins is None:
+        require(files[CORE.name] == components["topology"][CORE.name], "changed Aether d3d12core.dll")
+    else:
+        require(c_pins == components["topology_c"], "topology_c pins changed during build")
+        measured = {KEY: [key.stat().st_size, sha(key)], CORE.name: files[CORE.name]}
+        require(measured == c_pins, "changed C topology key or d3d12core.dll")
+    for name in files:
+        (dist / name).chmod(0o400)
     notices = dist / "notices"
     for name, tree in {**src, "llvm-mingw": work / "tools", "glslang": work / "tools/glslang/16.7.0",
                        "spirv-tools": work / "tools/spirv-tools/1.4.370.0"}.items():
@@ -214,6 +261,9 @@ def package(work, src, patches, key, dist, state):
     record = dict(schema=1, executed_pe=False, target="x86_64-w64-mingw32", sdk=SDK, tools=TOOLS,
                   epoch=EPOCH, options=OPTIONS, builder=sha(Path(__file__)), sources=sha(LOCK),
                   patches={p.name: sha(p) for p in patches}, key=sha(key), state=sha(state), dlls=files)
+    if c_pins is not None:
+        (notices / "TOPOLOGY-C.txt").write_bytes(C_NOTICE)
+        record.update(sdk=None, topology="c", key_source=C_SOURCE_SHA)
     (dist / "receipt.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     reserve()
     return files
@@ -222,7 +272,9 @@ def package(work, src, patches, key, dist, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sources", type=Path, required=True, help="directory of ten pinned source/tool archives")
-    parser.add_argument("--sdk", type=Path, required=True, help="Aether SDK with manifest " + SDK)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--sdk", type=Path, help="Aether SDK with manifest " + SDK)
+    backend.add_argument("--topology-c", action="store_true", help="build the same IA policy via LLVM-MinGW C")
     parser.add_argument("--output", type=Path, required=True, help="fresh directory under this tree's target/tmp")
     for tool, version in TOOLS.items():
         parser.add_argument("--" + tool, type=Path, default=shutil.which(tool), help=f"{tool} {version}")
@@ -236,16 +288,21 @@ def main():
             "unsafe or existing output")
     require(a.meson and a.ninja, "missing Meson or Ninja")
     a.meson, a.ninja = a.meson.absolute(), a.ninja.absolute()
-    a.sources, a.sdk = a.sources.resolve(strict=True), a.sdk.resolve(strict=True)
+    a.sources = a.sources.resolve(strict=True)
+    c_pins = None
+    if a.topology_c:
+        c_pins = topology_c_pins(json.loads((HERE.parent / "components.json").read_bytes()))
+    else:
+        a.sdk = a.sdk.resolve(strict=True)
     reserve()
     with tempfile.TemporaryDirectory(dir=TEMP, prefix=".vkd3d-") as tmp:
         work = Path(tmp)
         run = runner(a, work)
-        print("Checking archives, toolchain and Aether topology", flush=True)
+        print("Checking archives, toolchain and IA topology", flush=True)
         src = unpack(a, work, run)
-        patches, key = overlay(a, work, src, run)
+        patches, key = overlay(a, work, src, run, c_pins)
         dist, state = compile_pair(a, work, src["vkd3d"], run, key)
-        files = package(work, src, patches, key, dist, state)
+        files = package(work, src, patches, key, dist, state, c_pins)
         # Darwin RENAME_EXCL also rejects an empty directory created mid-build.
         rename = ctypes.CDLL(None, use_errno=True).renamex_np
         rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]

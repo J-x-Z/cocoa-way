@@ -23,6 +23,10 @@
   "topology": {
     "d3d12core.dll": [4964352, "78c0b7d074a5ea41d62459ac2ee8a24e451a6d117219722ea93ae383b53d8e44"]
   },
+  "topology_c": {
+    "cw_ia_key_v1.obj": [793, "9a09fb12959e81dcc3a91253a163ca4936c9727908f5b3bc3c5319523ce8a044"],
+    "d3d12core.dll": [4964352, "5dc22328f1351c769a8b668fffb9fab6f2a6e15b8fa0491627d1fa6514252eed"]
+  },
   "wow64": {
     "d3d11.dll": [3940352, "a048da238cfb41c5769eeb9cf2de8c2299ec29ac75c41a6dce445f76e6b6a0ce"],
     "dxgi.dll": [2572288, "f9be3d063c6458805001d0a91084d306eb41f5867a759211d50ccc1e280d2532"],

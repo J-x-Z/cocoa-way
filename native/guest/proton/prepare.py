@@ -4,7 +4,8 @@
 Components are owner-supplied files, named by the basenames in components.json.
 Alternatively --guest-builds reads separate UMU, Wine/Wayland, Wayland data
 and VKD3D output directories. Use --wow64-builds for PE32. This layout
-requires --arch-kit and --renderer-kit and selects the pinned topology build.
+requires --arch-kit and --renderer-kit and selects Aether topology unless
+--topology-c explicitly requests the separately pinned LLVM-MinGW C build.
 For --topology, place vkd3d/build.py's two DLLs and notices/ at that root.
 No old runner or manifest is read. Pass the resulting session.pins (optionally
 wow64.pins) to Cargo at build time; selecting a directory is never authorization
@@ -96,10 +97,19 @@ def entry(pin, mode=0o444):
 
 
 class Components:
-    def __init__(self, root, *, shared_frames=False):
+    def __init__(self, root, *, shared_frames=False, topology_c=False):
         self.root = root
         self.shared_frames = shared_frames
         self.pins = json.loads((HERE / "components.json").read_bytes())
+        self.topology = self.pins["topology"]
+        self.c_notice = None
+        if topology_c:
+            from vkd3d.build import C_NOTICE, topology_c_pins
+
+            # The COFF is a build input only. Never stage it or trust receipt.json.
+            pins = topology_c_pins(self.pins)
+            self.topology = {"d3d12core.dll": pins["d3d12core.dll"]}
+            self.c_notice = C_NOTICE
         self.verified = {}
         self.engines = {}
         self.build_layout = False
@@ -121,7 +131,7 @@ class Components:
             archive, wine32, dxvk = wow
             files.update({"wow64.tar.gz": archive, "winewayland.drv": wine32,
                           "d3d11.dll": dxvk / "x32", "dxgi.dll": dxvk / "x32"})
-        pins = {**self.pins["session"], **self.pins["dx12"], **self.pins["topology"]}
+        pins = {**self.pins["session"], **self.pins["dx12"], **self.topology}
         pins.pop("cw-pad")  # Built with the host and bridge.
         archive_name = "cw-proton-aarch64.tar.zst"
         pins[archive_name] = self.pins["assets"][READY + archive_name]
@@ -142,7 +152,8 @@ class Components:
         # Legacy flat DLL inputs remain valid. Never import a build receipt or
         # arbitrary siblings as guest content; only the approved notices travel.
         root = (self.engines["d3d12core.dll"].parent if self.build_layout else self.root) / "notices"
-        if not self.build_layout and not any(os.path.lexists(root / n) for n in ("vkd3d", "veneer")):
+        if not self.build_layout and self.c_notice is None and not any(
+                os.path.lexists(root / n) for n in ("vkd3d", "veneer")):
             return
         require(private_root(root) == self.root.stat().st_dev, "invalid VKD3D notices")
         from renderer.build import read
@@ -157,6 +168,9 @@ class Components:
         sums = "".join(f"{sha(files[n])}  {n}\n" for n in sorted(files))
         require(sha(sums.encode("ascii")) == "b148572748ca454d30b802eba683c6056a8211fe18cf606b13c6f4b3259f7cc2",
                 "incomplete or changed VKD3D notices")
+        if self.c_notice is not None:
+            files["TOPOLOGY-C.txt"] = read(root / "TOPOLOGY-C.txt", limit=65536)
+            require(files["TOPOLOGY-C.txt"] == self.c_notice, "changed C topology notice")
         for name, data in files.items():
             write(library / "notices/vkd3d-proton" / name, data)
 
@@ -296,7 +310,7 @@ class Components:
             addons.update(self.pins["dx12"])
             if topology:
                 old = addons["d3d12core.dll"][1]
-                addons.update(self.pins["topology"])
+                addons.update(self.topology)
                 require(scripts["payload.py"].count(old) == 1, "DX12 pin layout changed")
                 scripts["payload.py"] = scripts["payload.py"].replace(old, addons["d3d12core.dll"][1])
         if wow:
@@ -383,6 +397,7 @@ def preview(work, library, cache, wow, surface, *, offline=False):
                CARGO_INCREMENTAL="0", CLANG_MODULE_CACHE_PATH=str(target / "clang-cache"),
                SWIFT_MODULE_CACHE_PATH=str(target / "swift-cache"),
                COCOA_WAY_SESSION_PINFILE=str(library / "session.pins"))
+    env.pop("COCOA_WAY_AETHC_CORE", None)
     env.pop("COCOA_WAY_WOW64_PINFILE", None)
     if wow:
         env["COCOA_WAY_WOW64_PINFILE"] = str(library / "wow64.pins")
@@ -410,7 +425,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--components", type=Path, help="existing flat component directory")
     source.add_argument("--guest-builds", type=Path, nargs=4, metavar=("UMU", "WAYLAND", "DATA", "VKD3D"),
-                        help="use four local build outputs directly (includes --topology)")
+                        help="use four local build outputs directly (defaults to --topology)")
     parser.add_argument("--wow64-builds", type=Path, nargs=3, metavar=("WOW64", "WINE32", "DXVK"),
                         help="add PE32 outputs to --guest-builds (includes --include-wow64)")
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
@@ -423,7 +438,10 @@ def main():
                         help="also build the Windows ARM64 diagnostics CD offline (needs Go and --surface-kit)")
     parser.add_argument("--surface-kit", type=Path, help="trusted interactive ARM64 Linux app window kit")
     parser.add_argument("--surface-kit-sha256", help="approved SHA-256 of the kit.json from build-surface-kit.py")
-    parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
+    topology = parser.add_mutually_exclusive_group()
+    topology.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
+    topology.add_argument("--topology-c", action="store_true",
+                          help="require the pinned C topology D3D12Core with --guest-builds")
     renderer = parser.add_mutually_exclusive_group()
     renderer.add_argument("--renderer-kit", type=Path,
                           help="renderer/build.py --keep directory including vee7 provider and notices")
@@ -439,6 +457,7 @@ def main():
     parser.add_argument("--shared-frames", action="store_true",
                         help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
     args = parser.parse_args()
+    require(not args.topology_c or args.guest_builds, "--topology-c requires --guest-builds")
     require(not args.wow64_builds or args.guest_builds, "--wow64-builds requires --guest-builds")
     if args.guest_builds:
         require(args.renderer_kit and args.arch_kit, "--guest-builds needs --renderer-kit and --arch-kit")
@@ -456,6 +475,7 @@ def main():
             and os.getuid() == os.geteuid(), "use an unprivileged Apple Silicon Mac")
     os.umask(0o077)
     sys.path.insert(0, str(HERE))
+    components = Components(args.components, shared_frames=args.shared_frames, topology_c=args.topology_c)
     dst = args.destination
     require(dst.name not in ("", ".", "..") and not os.path.lexists(dst), "choose a new destination")
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
@@ -473,7 +493,6 @@ def main():
         bundle = runpy.run_path(str(HERE.parents[2] / "scripts/supplychain-bundle.py"))
         bundle["load_surface_kit"](args.surface_kit, args.surface_kit_sha256)
         surface = ["--surface-kit", args.surface_kit, "--surface-kit-sha256", args.surface_kit_sha256]
-    components = Components(args.components, shared_frames=args.shared_frames)
     if args.guest_builds:
         components.use_guest_builds(args.guest_builds, args.wow64_builds)
     if args.arch_kit:
