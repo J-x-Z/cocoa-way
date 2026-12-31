@@ -65,10 +65,26 @@ pub(super) fn patch_root(root: &mut Frame, patch: &mut Frame) {
     }
 }
 
+#[cfg(feature = "layer-lease")]
+fn opaque(src: &[u8]) -> bool {
+    #[cfg(all(cw_layer_aether, target_endian = "little"))]
+    if src.as_ptr().cast::<u32>().is_aligned()
+        && let Ok(len) = u32::try_from(src.len())
+    {
+        unsafe extern "C" {
+            fn cw_bgra_opaque_v1(src: *const u8, len: u32) -> u32;
+        }
+        // SAFETY: the entire tightly packed private snapshot remains borrowed
+        // until the synchronous, read-only reduction returns.
+        return unsafe { cw_bgra_opaque_v1(src.as_ptr(), len) == 1 };
+    }
+    src.chunks_exact(4).all(|pixel| pixel[ALPHA] == 255)
+}
+
 pub(super) fn compose_into(
     root: &Frame,
     layers: &[Layer<'_>],
-    spare: Option<Vec<u8>>,
+    spare: impl FnOnce() -> Option<Vec<u8>>,
     preferred: Option<u32>,
     cursor: bool,
 ) -> io::Result<Frame> {
@@ -121,9 +137,39 @@ pub(super) fn compose_into(
         return Err(invalid());
     }
 
+    let output = |pixels| Frame {
+        key: root.key,
+        surface_id: root.surface_id,
+        width: pixels_out.w,
+        height: pixels_out.h,
+        scale: target.scale,
+        viewport: target.viewport,
+        transform: Transform::default(),
+        offset: root.offset,
+        format: root.format,
+        damage: None,
+        packed_damage: false,
+        pixels,
+    };
+    // Only a 1:1, fully covering opaque top layer can stand in for the
+    // complete canvas. Keep the root's identity, viewport and input tree.
+    #[cfg(feature = "layer-lease")]
+    if !cursor
+        && let Some((f, x, y)) = visible.last()
+        && f.transform == Transform::default()
+        && (f.width, f.height) == (pixels_out.w, pixels_out.h)
+        && x.direct()
+        && y.direct()
+        && (x.src, y.src, x.dst, y.dst) == (0, 0, 0, 0)
+        && (x.len, y.len) == (f.width as usize, f.height as usize)
+        && crate::forward::SPARE_BYTES.contains(&f.pixels.len())
+        && opaque(&f.pixels)
+    {
+        return Ok(output(f.pixels.clone()));
+    }
     let base = root.pixels.as_chunks::<4>().0;
     let len = pixels_out.w as usize * pixels_out.h as usize * 4;
-    let mut pixels = spare.filter(|v| v.len() == len).unwrap_or_default();
+    let mut pixels = spare().filter(|v| v.len() == len).unwrap_or_default();
     if pixels.is_empty() {
         pixels.try_reserve_exact(len).map_err(io::Error::other)?;
         pixels.resize(len, 0);
@@ -166,20 +212,7 @@ pub(super) fn compose_into(
     for (f, x, y) in visible {
         draw(pixels_out.w, dst, f, x, y);
     }
-    Ok(Frame {
-        key: root.key,
-        surface_id: root.surface_id,
-        width: pixels_out.w,
-        height: pixels_out.h,
-        scale: target.scale,
-        viewport: target.viewport,
-        transform: Transform::default(),
-        offset: root.offset,
-        format: root.format,
-        damage: None,
-        packed_damage: false,
-        pixels,
-    })
+    Ok(output(pixels.into()))
 }
 
 fn draw(width: u32, dst: &mut [[u8; 4]], f: &Frame, x: Span, y: Span) {
@@ -247,7 +280,63 @@ mod tests {
     use crate::{Damage, Key, PixelFormat::*};
 
     fn compose(root: &Frame, layers: &[Layer<'_>]) -> io::Result<Frame> {
-        compose_into(root, layers, None, None, false)
+        compose_into(root, layers, || None, None, false)
+    }
+
+    #[test]
+    #[cfg(feature = "layer-lease")]
+    fn covering_layer_keeps_root_identity_and_an_immutable_snapshot() {
+        let root = frame(1, 256, &vec![0xff0000bb; 256 * 128]);
+        let mut front = frame(2, 256, &vec![0xff00ee33; 256 * 128]);
+        front.format = Argb8888;
+        let output = compose_into(
+            &root,
+            &[at(&root, 0, 0), at(&front, 0, 0)],
+            || panic!("must not take another canvas"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(output.key, root.key);
+        assert_eq!(output.surface_id, root.surface_id);
+        assert_eq!(output.format, root.format);
+        assert_eq!(output.pixels.as_ptr(), front.pixels.as_ptr());
+        assert!(crate::pixels::reclaim(output.pixels.clone()).is_none());
+        let mut patch = frame(3, 1, &[0x44002211]);
+        patch.damage = Some(Damage {
+            x: 255,
+            y: 127,
+            width: 1,
+            height: 1,
+        });
+        patch.packed_damage = true;
+        patch_root(&mut front, &mut patch);
+        assert_eq!(words(&output).last(), Some(&0xff00ee33));
+        assert_eq!(words(&front).last(), Some(&0x44002211));
+        assert!(crate::pixels::reclaim(output.pixels).is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "layer-lease")]
+    fn boundary_alpha_and_clipped_layers_still_paint() {
+        let root = frame(1, 256, &vec![0xff0000bb; 256 * 128]);
+        let mut front = frame(2, 256, &vec![0xff00ee33; 256 * 128]);
+        front.format = Argb8888;
+        for i in [0, 4095, 4096, 256 * 128 - 1] {
+            front.pixels[4 * i + ALPHA] = 254;
+            let output = compose(&root, &[at(&root, 0, 0), at(&front, 0, 0)]).unwrap();
+            assert!(!output.pixels.shared());
+            assert_eq!(output.pixels[4 * i + ALPHA], 255);
+            front.pixels[4 * i + ALPHA] = 255;
+        }
+        let clipped = compose(&root, &[at(&root, 0, 0), at(&front, 1, 0)]).unwrap();
+        assert!(!clipped.pixels.shared());
+        assert_eq!(words(&clipped)[0], 0xff0000bb);
+        front.format = Xrgb8888;
+        front.pixels[ALPHA] = 0;
+        let fixed = compose(&front, &[at(&front, 0, 0)]).unwrap();
+        assert_eq!(fixed.pixels[ALPHA], 255);
+        assert_eq!(front.pixels[ALPHA], 0);
     }
 
     #[test]
@@ -262,7 +351,7 @@ mod tests {
             let clean = compose(&root, &layers).unwrap();
             let dirty = vec![0xff; root.pixels.len()];
             let ptr = dirty.as_ptr();
-            let reused = compose_into(&root, &layers, Some(dirty), None, false).unwrap();
+            let reused = compose_into(&root, &layers, || Some(dirty), None, false).unwrap();
             assert_eq!(reused.pixels.as_ptr(), ptr);
             assert_eq!(reused.pixels, clean.pixels);
             assert_eq!(words(&reused)[0], 0);
@@ -326,7 +415,7 @@ mod tests {
             let actual = compose_into(
                 &root,
                 &[at(&root, 0, 0), at(&child, x, y), at(&glass, 2, 1)],
-                Some(vec![0xde; root.pixels.len()]),
+                || Some(vec![0xde; root.pixels.len()]),
                 None,
                 false,
             )

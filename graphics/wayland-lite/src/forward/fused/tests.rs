@@ -29,7 +29,7 @@ fn image(pixels: Vec<u8>) -> Frame {
         format: PixelFormat::Argb8888,
         damage: None,
         packed_damage: false,
-        pixels,
+        pixels: pixels.into(),
     }
 }
 
@@ -190,7 +190,8 @@ fn borrowed_pixels_are_never_a_partial_or_foreign_base() {
             5 => pixels[..STRIDE].fill(2),
             _ => pixels[STRIDE * 150 + 7] ^= 9,
         }
-        let event = prepare(&source, id, prior.pixels, &pixels);
+        let old = crate::pixels::reclaim(prior.pixels).expect("returned snapshot is exclusive");
+        let event = prepare(&source, id, old, &pixels);
         (serial, prior) = send(event, &pixels, payload).unwrap();
     }
 }

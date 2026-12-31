@@ -93,7 +93,7 @@ pub(super) fn frame(key: Key, side: usize, bg: [u8; 4], strokes: usize) -> Event
         format: PixelFormat::Argb8888,
         damage: None,
         packed_damage: false,
-        pixels: pixels.into_flattened(),
+        pixels: pixels.into_flattened().into(),
     })
 }
 
@@ -125,7 +125,7 @@ pub(super) fn marker(key: Key, n: u8) -> Event {
             height: 1,
         }),
         packed_damage: true,
-        pixels,
+        pixels: pixels.into(),
     })
 }
 
@@ -192,7 +192,7 @@ fn replay_only_captures_prompt_reply_and_one_full_image_per_marker() {
     let check = thread::spawn(move || {
         let key = Key::new(1, 1).unwrap();
         let mut bytes = vec![0; 288 * 288 * 4];
-        let mut expected = Vec::new();
+        let mut expected = cocoa_wayland_lite::FramePixels::default();
         for index in 0..130 {
             let event = match index {
                 0 => frame(key, 288, [6, 154, 78, 255], 4),
@@ -209,7 +209,7 @@ fn replay_only_captures_prompt_reply_and_one_full_image_per_marker() {
                 expected[start..start + 128 * 4].copy_from_slice(&f.pixels);
             }
             reader.read_exact(&mut bytes).unwrap();
-            assert!(bytes == expected, "wrong frame {index}");
+            assert!(bytes == expected.as_slice(), "wrong frame {index}");
         }
         assert_eq!(reader.read(&mut bytes).unwrap(), 0);
     });

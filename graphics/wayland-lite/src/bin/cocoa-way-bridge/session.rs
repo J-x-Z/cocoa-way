@@ -332,6 +332,8 @@ struct Sink {
     // stream consumed by forward::Sender, including lifecycle records.
     versions: Option<RefCell<BTreeMap<Key, u64>>>,
     events: Cell<u64>,
+    #[cfg(feature = "layer-lease")]
+    leased: Cell<(u64, u64)>,
     outstanding: RefCell<BTreeMap<Key, usize>>,
     failure: RefCell<Option<io::Error>>,
 }
@@ -344,6 +346,8 @@ impl Sink {
             timing: None,
             versions: None,
             events: Cell::new(0),
+            #[cfg(feature = "layer-lease")]
+            leased: Cell::default(),
             outstanding: RefCell::default(),
             failure: RefCell::default(),
         }
@@ -388,6 +392,13 @@ impl Sink {
                     }
                 }
             }
+        }
+        #[cfg(feature = "layer-lease")]
+        if let Event::Attached(f) = &event
+            && f.pixels.shared()
+        {
+            let (n, bytes) = self.leased.get();
+            self.leased.set((n + 1, bytes + f.pixels.len() as u64));
         }
         let accepted = if distinct {
             self.sender.enqueue_distinct(event)
@@ -875,6 +886,14 @@ pub fn run(
     drop(monitor);
     drop(provider);
     let emitted = sink.events.get();
+    #[cfg(feature = "layer-lease")]
+    {
+        let (frames, bytes) = sink.leased.get();
+        eprintln!(
+            "CW_LAYER_LEASE frames={frames} bytes={bytes} aether={}",
+            cfg!(cw_layer_aether)
+        );
+    }
     #[cfg(feature = "app-slot")]
     let timing = sink.timing.clone();
     drop(sink);
@@ -939,7 +958,7 @@ mod tests {
             format: PixelFormat::Xrgb8888,
             damage: None,
             packed_damage: false,
-            pixels: vec![0; 4],
+            pixels: vec![0; 4].into(),
         })
     }
 

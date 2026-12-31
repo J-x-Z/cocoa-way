@@ -31,7 +31,7 @@ fn image(bytes: Vec<u8>, packed_delivery: bool) -> Event {
             height: 2,
         }),
         packed_damage: packed_delivery,
-        pixels: bytes,
+        pixels: bytes.into(),
     })
 }
 
@@ -321,7 +321,7 @@ fn full_damage_trims_only_acknowledged_complete_snapshots() {
             height: 128,
         }),
         packed_damage: false,
-        pixels: pixels.to_vec(),
+        pixels: pixels.to_vec().into(),
     };
     let mut pixels = vec![0; LEN];
     send(&mut tx, Event::Created(KEY), &[], 0);
@@ -476,7 +476,7 @@ fn regions_follow_acks_across_replacement_and_generation_change() {
             format: PixelFormat::Argb8888,
             damage: None,
             packed_damage: false,
-            pixels: pixels.to_vec(),
+            pixels: pixels.to_vec().into(),
         })
     };
     let mut rx = Receiver::new(11, LEN).unwrap();

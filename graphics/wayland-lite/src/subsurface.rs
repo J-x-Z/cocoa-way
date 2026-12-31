@@ -199,12 +199,15 @@ impl Tree {
     #[cfg(feature = "game-session")]
     pub fn report_callback_limit(&self, key: Key) {
         let node = &self.nodes[&key];
-        let visible = self.root(key).is_some_and(|root| {
-            self.nodes[&root].layers.iter().any(|p| p.key == key)
-        });
+        let visible = self
+            .root(key)
+            .is_some_and(|root| self.nodes[&root].layers.iter().any(|p| p.key == key));
         eprintln!(
             "CW_CALLBACK_TREE child={} synced={} visible={visible} applied={} has_image={}",
-            node.child, self.synced(key), node.callbacks.len(), node.frame.is_some()
+            node.child,
+            self.synced(key),
+            node.callbacks.len(),
+            node.frame.is_some()
         );
     }
 
@@ -331,7 +334,7 @@ impl Tree {
                         && crate::forward::SPARE_BYTES.contains(&len)
                         && old.pixels.capacity() <= *crate::forward::SPARE_BYTES.end()
                     {
-                        retired = Some(old.pixels);
+                        retired = crate::pixels::reclaim(old.pixels);
                     }
                 }
                 Some(Event::Detached(_)) => node.frame = None,
@@ -367,7 +370,7 @@ impl Tree {
         &self,
         root: Key,
         order: &[Place],
-        spare: Option<Vec<u8>>,
+        spare: impl FnOnce() -> Option<Vec<u8>>,
         target: Option<u32>,
         cursor: bool,
     ) -> io::Result<Frame> {
@@ -432,14 +435,15 @@ impl State {
     fn paint_root(&mut self, root: Key) {
         let tree = self.tree.as_mut().unwrap();
         let node = &tree.nodes[&root];
-        let spare = self
-            .capture
-            .spare
-            .as_ref()
-            .filter(|_| {
-                crate::forward::SPARE_BYTES.contains(&node.frame.as_ref().unwrap().pixels.len())
-            })
-            .and_then(|rx| rx.try_recv().ok());
+        let spare = || {
+            self.capture
+                .spare
+                .as_ref()
+                .filter(|_| {
+                    crate::forward::SPARE_BYTES.contains(&node.frame.as_ref().unwrap().pixels.len())
+                })
+                .and_then(|rx| rx.try_recv().ok())
+        };
         let cursor = self.surfaces[&node.surface.id()].cursor_role;
         let Ok(mut frame) = tree.image(root, &node.layers, spare, self.preferred_120, cursor)
         else {

@@ -57,6 +57,7 @@
 mod damage;
 pub mod forward;
 mod output;
+mod pixels;
 mod seat;
 mod shell;
 mod shm;
@@ -84,6 +85,7 @@ use wayland_server::{
 pub use cocoa_way_core::Key;
 pub use damage::{Damage, Transform};
 pub use output::OutputConfig;
+pub use pixels::FramePixels;
 pub use seat::Cursor;
 pub use shm::{MAX_FRAME_BYTES, PixelFormat};
 pub use surface::Frame;

@@ -202,6 +202,11 @@ fn read_pixels(
     let spare = spare
         .filter(|_| crate::forward::SPARE_BYTES.contains(&len))
         .and_then(|capture| match &mut capture.layers {
+            #[cfg(feature = "layer-lease")]
+            Some(layers) => layers
+                .take(len)
+                .or_else(|| capture.spare.as_ref()?.try_recv().ok()),
+            #[cfg(not(feature = "layer-lease"))]
             Some(layers) => layers.take(len),
             None => capture.spare.as_ref()?.try_recv().ok(),
         })

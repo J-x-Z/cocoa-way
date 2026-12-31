@@ -37,7 +37,8 @@ impl Loan {
         {
             return None;
         }
-        slot.take().map(|(serial, last)| (serial, last.pixels))
+        let (serial, last) = slot.take()?;
+        Some((serial, crate::pixels::reclaim(last.pixels)?))
     }
 }
 

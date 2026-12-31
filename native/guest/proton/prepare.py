@@ -537,11 +537,14 @@ def main():
                         help="require a matching renderer/build.py --fence-wake kit for event-driven Venus fences")
     parser.add_argument("--shared-frames", action="store_true",
                         help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
+    parser.add_argument("--lease-layers", action="store_true",
+                        help="reuse private, opaque guest snapshots for 1:1 compositions (needs --shared-frames)")
     parser.add_argument("--linear-frames", action="store_true",
                         help="try direct Metal sampling of immutable full snapshots (needs --shared-frames)")
     args = parser.parse_args()
     select_builds(args)
     require(not args.topology_c or args.guest_builds, "--topology-c requires --guest-builds")
+    require(not args.lease_layers or args.shared_frames, "--lease-layers requires --shared-frames")
     require(not args.linear_frames or args.shared_frames, "--linear-frames requires --shared-frames")
     require(not args.wow64_builds or args.guest_builds, "--wow64-builds requires --guest-builds")
     require(not args.composition_build or args.guest_builds, "--composition-build requires --guest-builds")
@@ -612,7 +615,7 @@ def main():
             tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
             pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc,
                                 shared_frames=args.shared_frames, offline=args.offline,
-                                linear_frames=args.linear_frames,
+                                linear_frames=args.linear_frames, lease_layers=args.lease_layers,
                                 preview=args.preview_app, fence_wake=args.fence_wake)
             for name, pin in pins.items():
                 components.engines[name] = Path(work) / name
@@ -636,7 +639,7 @@ def main():
                       "fence_wake": args.fence_wake, "shared_frames": args.shared_frames,
                       "topology": ("c" if args.topology_c else "aether") if args.topology else None,
                       "composition": bool(args.composition_build),
-                      "linear_frames": args.linear_frames,
+                      "linear_frames": args.linear_frames, "lease_layers": args.lease_layers,
                       "wow64": "wow64.pins" if args.include_wow64 else None,
                       "x86": "x86.pins" if args.include_wow64 else None,
                       "windows_tools_sha256": tools_pin, "surface_kit_sha256": args.surface_kit_sha256}))

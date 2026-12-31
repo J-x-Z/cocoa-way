@@ -1,0 +1,24 @@
+// BGRA8 and BGRX8 in little-endian memory. A read-only reduction, not a
+// promise inferred from surface flags. Each scan covers at most 16 KiB
+// before rejecting a non-opaque fragment.
+#![no_std]
+
+#[no_mangle]
+pub fn cw_bgra_opaque_v1(src:*u8, len:u32)->u32 {
+    if (src as u64)==0 || ((src as u64)&3)!=0 || len==0 || (len&3)!=0 { return 0; }
+    let mut pos:u32=0;
+    while pos<len {
+        let mut span:u32=len-pos;
+        if span>16384 { span=16384; }
+        let base:*u32=(src+pos) as *u32;
+        let mut mask:u32=0xff000000;
+        let mut i:u64=0;
+        while i<((span as u64)>>2) {
+            mask=mask&base[i];
+            i=i+1;
+        }
+        if mask!=0xff000000 { return 0; }
+        pos=pos+span;
+    }
+    return 1;
+}

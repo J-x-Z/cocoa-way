@@ -81,7 +81,7 @@ pub struct Sender<M, P> {
     generation: u32,
     dirty: bool,
     diff: Diff,
-    snapshot: Option<(Key, Vec<u8>)>,
+    snapshot: Option<(Key, crate::FramePixels)>,
     spare: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     loan: Option<fused::Loan>,
     packed: Vec<u8>,
@@ -473,6 +473,7 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
             self.snapshot = Some((key, frame.pixels));
             if let Some((_, old)) = previous
                 && let Some(tx) = &self.spare
+                && let Some(old) = crate::pixels::reclaim(old)
             {
                 let _ = tx.try_send(old);
             }
@@ -483,8 +484,9 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
                 && frame.pixels.len() > *REUSABLE.end()
                 && frame.pixels.capacity() <= *SPARE_BYTES.end()
                 && let Some(tx) = &self.spare
+                && let Some(old) = crate::pixels::reclaim(frame.pixels)
             {
-                let _ = tx.try_send(frame.pixels);
+                let _ = tx.try_send(old);
             }
         }
         let prior = self.mapped.insert(

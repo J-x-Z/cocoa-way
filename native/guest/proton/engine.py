@@ -138,7 +138,8 @@ def build_pad(work, env, compiler, rustc):
 
 
 def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False,
-          linear_frames=False, offline=False, preview=False, fence_wake=False):
+          linear_frames=False, offline=False, preview=False, fence_wake=False,
+          lease_layers=False):
     """Never run the built host or viewer. The launcher binds both final hashes."""
     for name, expected in HEADERS.items():
         source = headers / name
@@ -157,6 +158,9 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
         for name, expected in AETHER.items():
             if digest(compiler / name) != expected:
                 raise ValueError("expected AetherLang 0.4.1: " + name)
+        if lease_layers and digest(compiler / "llvm/bin/llvm-ar") != (
+                "10b3d606d68cbc7295da509eaad2bf3f5c07200d8fef1d87720e1ceb3ef8d508"):
+            raise ValueError("expected the AetherLang 0.4.1 guest archiver")
         env["COCOA_WAY_AETHC_CORE"] = str(compiler / "aethc-core")
 
     def run(*cmd, timeout=240):
@@ -166,7 +170,9 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
     if linear_frames and not shared_frames:
         raise ValueError("linear frames need the shared-frame transport")
     host_args = ["--features", "linear-game" if linear_frames else features, "--target", HOST_TARGET]
-    guest_args = ["--features", features, "--target", GUEST_TARGET]
+    if lease_layers and not shared_frames:
+        raise ValueError("layer leases need the shared-frame transport")
+    guest_args = ["--features", "layer-lease" if lease_layers else features, "--target", GUEST_TARGET]
     linux = guest_environment(env, rustc)
     if env.get("CARGO_NET_OFFLINE") == "true":
         check_target(work, linux, GUEST_TARGET)

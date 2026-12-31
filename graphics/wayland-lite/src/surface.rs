@@ -41,7 +41,7 @@ pub struct Frame {
     /// Only [crate::Provider::incremental] can set this. In that case pixels
     /// are the packed rows of the damage rectangle, not the whole buffer.
     pub packed_damage: bool,
-    pub pixels: Vec<u8>,
+    pub pixels: crate::FramePixels,
 }
 
 struct Attachment {
@@ -230,7 +230,7 @@ impl Surface {
                 format: buffer.format,
                 damage,
                 packed_damage: crop.is_some(),
-                pixels,
+                pixels: pixels.into(),
             };
             event = Some(match plan {
                 Some(plan) => plan.event(frame),
@@ -422,7 +422,9 @@ impl Dispatch<WlSurface, ()> for State {
                         let committed = s.committed.as_ref().map_or(0, Vec::len);
                         eprintln!(
                             "CW_CALLBACK_LIMIT pending={} committed={committed} tree={cached} mapped={} cursor={}",
-                            s.callbacks.len(), s.mapped(), s.cursor_role
+                            s.callbacks.len(),
+                            s.mapped(),
+                            s.cursor_role
                         );
                         if let Some(tree) = &state.tree {
                             tree.report_callback_limit(s.key);

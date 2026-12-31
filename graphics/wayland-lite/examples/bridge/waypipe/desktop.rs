@@ -65,7 +65,7 @@ fn wait(provider: &mut Provider, updates: &RefCell<Observed>, input: &mut File, 
 
 #[derive(Default)]
 struct Raster {
-    bytes: Vec<u8>,
+    bytes: cocoa_wayland_lite::FramePixels,
     read: usize,
     partial: usize,
 }
