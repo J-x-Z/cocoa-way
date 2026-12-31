@@ -200,7 +200,7 @@ fn read_pixels(
     // Never let a small patch consume the spare or retain the capacity of
     // a previous desktop. Every byte is overwritten before publication.
     let spare = spare
-        .filter(|_| crate::forward::REUSABLE.contains(&len))
+        .filter(|_| crate::forward::SPARE_BYTES.contains(&len))
         .and_then(|capture| match &mut capture.layers {
             Some(layers) => layers.take(len),
             None => capture.spare.as_ref()?.try_recv().ok(),
@@ -363,6 +363,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(rows, 2);
+    }
+
+    #[cfg(feature = "game-session")]
+    #[test]
+    fn framed_game_recycles_storage_without_enabling_a_full_diff() {
+        let (row, len) = (1928 * 4, 1928 * 1092 * 4);
+        assert!(!crate::forward::REUSABLE.contains(&len));
+        let path = std::env::temp_dir().join(format!("cw-canvas-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.set_len(len as u64).unwrap();
+        let spare = vec![0xcc; len];
+        let ptr = spare.as_ptr();
+        let (tx, rx) = sync_channel(1);
+        tx.try_send(spare).unwrap();
+        let mut capture = crate::Capture {
+            spare: Some(rx),
+            ..Default::default()
+        };
+        let fresh = read_pixels(&file, 0, row as u64, row, len, Some(&mut capture)).unwrap();
+        assert_eq!(fresh.as_ptr(), ptr);
+        assert!(fresh.iter().all(|&v| v == 0));
     }
 
     #[test]

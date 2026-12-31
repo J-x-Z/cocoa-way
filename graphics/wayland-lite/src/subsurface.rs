@@ -328,8 +328,8 @@ impl Tree {
                     let len = frame.pixels.len();
                     if let Some(old) = node.frame.replace(frame)
                         && old.pixels.len() == len
-                        && crate::forward::REUSABLE.contains(&len)
-                        && old.pixels.capacity() <= *crate::forward::REUSABLE.end()
+                        && crate::forward::SPARE_BYTES.contains(&len)
+                        && old.pixels.capacity() <= *crate::forward::SPARE_BYTES.end()
                     {
                         retired = Some(old.pixels);
                     }
@@ -437,7 +437,7 @@ impl State {
             .spare
             .as_ref()
             .filter(|_| {
-                crate::forward::REUSABLE.contains(&node.frame.as_ref().unwrap().pixels.len())
+                crate::forward::SPARE_BYTES.contains(&node.frame.as_ref().unwrap().pixels.len())
             })
             .and_then(|rx| rx.try_recv().ok());
         let cursor = self.surfaces[&node.surface.id()].cursor_role;

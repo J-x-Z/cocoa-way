@@ -31,6 +31,14 @@ struct Mapping {
 
 pub(crate) const REUSABLE: std::ops::RangeInclusive<usize> = (128 << 10)..=(8 << 20);
 
+// A decorated 1080p game can exceed the diff budget. Recycle that storage
+// after ACK without retaining another reference frame or scanning it.
+pub(crate) const SPARE_BYTES: std::ops::RangeInclusive<usize> = if cfg!(feature = "game-session") {
+    (128 << 10)..=(9 << 20)
+} else {
+    REUSABLE
+};
+
 impl crate::Capture {
     pub(crate) fn snapshot(
         &mut self,
@@ -470,6 +478,14 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
             }
         } else {
             self.forget_snapshot(key);
+            if c.full
+                && !frame.packed_damage
+                && frame.pixels.len() > *REUSABLE.end()
+                && frame.pixels.capacity() <= *SPARE_BYTES.end()
+                && let Some(tx) = &self.spare
+            {
+                let _ = tx.try_send(frame.pixels);
+            }
         }
         let prior = self.mapped.insert(
             key,
