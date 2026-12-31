@@ -20,9 +20,9 @@ WINDOWS = ROOT / "tests/hvf/windows"
 CONTROLLER = {
     "native/hvf/cwn_close/owner.py": "4c55b385569b54731822daff63a5735609c5fdb15a67d151326d386eae5483ff",
     "native/hvf/cwn_close/console.py": "519ed5cc302a310d9dc146b7da2476836c5a967ffa1c9e2c4c7426774d4249e9",
-    "native/hvf/cwn_close/payload.py": "dd90bc9b44d84c0ed4e65fb16deebea79e8d29555d4c7206b2fb41f9f165a388",
+    "native/hvf/cwn_close/payload.py": "1de8d55ec84a6c96e1c8b5cfef30046c56db4c3b3368385053b9dbdbd36befb3",
     "native/hvf/cwn_close/board.py": "6485a961b85a9d936629b119449b80923488c90f703f8fc6bbb13fc3d72ab002",
-    "native/hvf/cwn_close/audit.py": "98fb5641445e42e7c6dc8d68f44bd8d59eca35192124c4e5869eba04946c4d6f",
+    "native/hvf/cwn_close/audit.py": "2b197515b3dfcd064d764dbf257059c4bf7688be9550cde754d062b4ec6f44af",
     "tests/hvf/windows/lab_paths.py": "2e980641dce33da6ff28fd443539b3e5fc9caed7de8441c5c87ace56dc40d2af",
     "tests/hvf/windows/winarm_lab.py": "fcaa537b98ff92d090886d09ab25186ebefa23690dad925ef1d7ba554156a979",
     "tests/hvf/windows/toolmedia/coast.py": "d5976dd531135b90ae0de454cd638e075d3486a856ad296d40824dca8333f052",
@@ -32,6 +32,12 @@ CONTROLLER = {
 HELPER_SHA = "00fdab8ed9eabb0009bd8c2c20729d1af1641517d26bc0219a814e79764a4f24"
 VIRGL_SHA = "f97c9801da38729a5652d0bce0323f8be2fed944d79da46ecceb00e3fe46a72e"
 MVK_SHA = "e21bceade8d0638bb2bc041f3166fbd54da19fa0958d8bbaff584afd7958d542"
+# The offline packager does not grant boot rights. Each approved build
+# receipt fixes a complete host, VMM, OpenSSL and frame-source combination.
+SOURCE_RECEIPTS = {
+    "copy": "4b81bde42acc2a6ba85146d2a6c2c1e1d33bd5f7a20ebe702709d5b01014cb78",
+    "pair": "5b41ee4bd84ca72344d2445c8b3648ae28e1e2262110aede9fdae160a1a4bcd3",
+}
 HOST = {
     "cocoa-way-neptune-server": "ba2b371db911eadf51041e163340acedd226a5a20784127f4a38522a3c5b1024",
     "cocoa-way-neptune-sponsor.bundle": "c5a66497d87d015200cf9567c708d43ed0b50034689e6e845cb25a8a678d54db",
@@ -99,10 +105,37 @@ def runtime_search(server, commands, mvk):
     return None
 
 
-def binaries(host, contents):
+def source_pins(host, contents, route):
+    root = host.parent.parent
+    need(route in SOURCE_RECEIPTS and host.parent.name == "host" and root.parent == w.TARGET
+         and re.fullmatch(r"neptune-offline-[A-Za-z0-9_-]{1,48}", root.name)
+         and contents.parent.parent == w.TARGET and contents.parent.name.startswith("winarm-cwnc-"),
+         "expected separately assembled offline host and source-built VMM")
+    path = root / "receipt.json"
+    digest = SOURCE_RECEIPTS[route]
+    record = json.loads(media.raw(path, digest, limit=4096))
+    need(record["boot_authorized"] is False and record["executed"] is False
+         and record["extra_virgl"] is False and ("borrow_receipt" in record) == (route == "pair"),
+         "wrong build profile")
+    crypto = w.crypto_library()
+    need(w.digest(crypto) == record["openssl"]["sha256"], "changed OpenSSL; review the new build")
+    # Only use names from the exact reviewed record, never arbitrary paths
+    # from the user's plan. Re-pin the binaries again at the hand-off.
+    pins = {path: digest}
+    for folder, section in ((host.parent, "host"), (contents, "vmm")):
+        for rel, value in record[section].items():
+            pins[folder / rel] = value
+        for sub in {Path(name).parent for name in record[section]}:
+            need(set((folder / sub).iterdir()) == {folder / k for k in record[section] if Path(k).parent == sub},
+                 "unexpected files in " + str(sub))
+    return pins
+
+
+def binaries(host, contents, route=None):
     need(platform.system() == "Darwin" and platform.machine() == "arm64"
          and not any(k.startswith("DYLD_") for k in os.environ), "native Mac ARM64 host required")
-    need(host.name == "MacOS" and host.parent.parent == w.TARGET, "expected target/NAME/MacOS")
+    need(host.name == "MacOS" and (route is not None or host.parent.parent == w.TARGET),
+         "expected renderer MacOS directory")
     frameworks = host.parent / "Frameworks"
     for folder in (host, frameworks, contents, contents / "Resources", contents / "Frameworks"):
         lab_paths.target_directory(folder)
@@ -112,9 +145,12 @@ def binaries(host, contents):
     need(contents.name == "Contents" and os.access(helper, os.X_OK) and os.access(server, os.X_OK),
          "missing executable server or helper")
     mvk = frameworks / "libMoltenVK.dylib"
-    pairs = {helper: HELPER_SHA, contents / w.TPMS: w.PINS[w.TPMS], virgl: VIRGL_SHA, mvk: MVK_SHA}
-    for name, digest in HOST.items():
-        pairs[(frameworks if name.endswith(".dylib") else host) / name] = digest
+    if route is not None:
+        pairs = source_pins(host, contents, route)
+    else:
+        pairs = {helper: HELPER_SHA, contents / w.TPMS: w.PINS[w.TPMS], virgl: VIRGL_SHA, mvk: MVK_SHA}
+        for name, digest in HOST.items():
+            pairs[(frameworks if name.endswith(".dylib") else host) / name] = digest
     for path, digest in pairs.items():
         w.pinned(path, path.name, expected=digest)
     # The packaged 1.4.2 image must also be the one dyld will resolve.
@@ -132,6 +168,7 @@ def binaries(host, contents):
     need(any(s.strip().startswith(str(crypto) + " (") for s in linked("-L", contents / w.TPMS).splitlines()[1:]),
          "libtpms does not reference the selected OpenSSL installation")
     extra = runtime_search(server, linked("-l", server), mvk)
+    need(route is None or extra is None, "unexpected dynamic renderer dependency")
     if extra:
         lab_paths.target_directory(extra.parent)
         w.pinned(extra, extra.name, expected=VIRGL_SHA)
@@ -141,8 +178,8 @@ def binaries(host, contents):
         str(path): digest for path, digest in pairs.items()}
 
 
-def package(host, contents, qa, tag, base, *, test=False):
-    paths, pins = binaries(host, contents)
+def package(host, contents, qa, tag, base, *, test=False, route=None):
+    paths, pins = binaries(host, contents, route)
     inputs = media.payload(qa, tag)
     inputs["MTEST.EXE"] = media.compile_guard(inputs, test=test)
     need(sources() == SEALS, "controller changed")
@@ -150,7 +187,7 @@ def package(host, contents, qa, tag, base, *, test=False):
                 host=str(host), contents=str(contents), qa=str(qa), binaries=pins,
                 guard=media.GUARD, go=media.GO_VERSION, start_gate=True,
                 media={name: media.pin(blob) for name, blob in inputs.items()},
-                extent=[960, 540], subject=audit.NAME, network=False)
+                extent=[960, 540], subject=audit.NAME, network=False, source_host=route)
     return paths, inputs, plan
 
 
@@ -166,12 +203,12 @@ def plan_root(token):
     return w.TARGET / ("winarm-cwnc-plan-" + token[:16])
 
 
-def prepare(host, contents, base, qa, *, check=False):
+def prepare(host, contents, base, qa, *, check=False, route=None):
     need(w.external_volume()["free_bytes"] > console.FLOOR + (512 << 20), "external build reserve")
     lab_paths.target_directory(qa)
     with board.locked(base) as fd:
         before, identity = board.base98(base, fd, qa)
-        _, files, plan = package(host, contents, qa, secrets.token_bytes(32), identity, test=check)
+        _, files, plan = package(host, contents, qa, secrets.token_bytes(32), identity, test=check, route=route)
         need(board.base98(base, fd, qa) == (before, identity), "changed source")
         if check:
             with tempfile.TemporaryDirectory(dir=w.TARGET / "tmp", prefix="cw-media-") as tmp:
@@ -185,6 +222,7 @@ def prepare(host, contents, base, qa, *, check=False):
         save(root / "plan.json", plan)
         print("Base #98 clone only, offline; verified vioser installation and temporary display change.")
         print("Owner only: D:\\QA.CMD on the reviewed desktop; separate show/deny for the native window.")
+        print("Renderer:", route or "legacy copy")
         print("Application:", audit.NAME, audit.SCENE)
         print("Client:", audit.CLIENT, audit.CLIENT_SHA)
         print("Plan:", root / "plan.json")
@@ -200,7 +238,8 @@ def operate(run, base, fd, qa, before, plan, paths, files, out):
         out["initial"] = media.sha(media.encode(fresh))
         out["recording"] = media.stage(run, files)
         need(board.base98(base, fd, qa) == (before, out["before"]) and w.snapshot(clone.path) == fresh
-             and sources() == SEALS and binaries(host, contents)[1] == plan["binaries"], "stale owner plan")
+             and sources() == SEALS and binaries(host, contents, plan["source_host"])[1] == plan["binaries"],
+             "stale owner plan")
         console.foreground()
         with owner.sponsor(**paths, temporary=run) as seat:
             try:
@@ -232,7 +271,7 @@ def operate(run, base, fd, qa, before, plan, paths, files, out):
          "unconfirmed window or renderer")
     console.verify_trace(out["actions"])
     audit.transport(media.raw(run / "engine.log", private=True, limit=w.LOG_LIMIT))
-    out["assessment"] = media.assess(run, seat.report)
+    out["assessment"] = media.assess(run, seat.report, borrow_pair=plan["source_host"] == "pair")
     need(w.digest(disk) == final["image"] and w.stamp(w.node(disk, 0o600)) == final["stamp"],
          "changed record")
     out["passed"] = True
@@ -254,7 +293,8 @@ def launch(token):
     lab_paths.target_directory(qa)
     with board.locked(base) as fd:
         before, identity = board.base98(base, fd, qa)
-        paths, files, plan = package(host, contents, qa, bytes.fromhex(config["tag"]), identity)
+        paths, files, plan = package(host, contents, qa, bytes.fromhex(config["tag"]), identity,
+                                     route=config["source_host"])
         need(media.encode(plan) == original, "changed input; prepare a new plan")
         free = w.external_volume()["free_bytes"]
         console.require_start(free)
@@ -281,17 +321,19 @@ if __name__ == "__main__":
     actions.add_argument("--check", action="store_true", help="cross-build and verify temporary media; no boot")
     actions.add_argument("--prepare", action="store_true", help="write one approval-bound plan only")
     actions.add_argument("--boot", metavar="SHA256", help="consume a plan at the owning foreground terminal")
-    cli.add_argument("--host", type=Path, help="target/NAME/MacOS: server and sponsor; dylibs in ../Frameworks")
+    cli.add_argument("--host", type=Path, help="renderer MacOS directory with ../Frameworks")
+    cli.add_argument("--source-host", choices=tuple(SOURCE_RECEIPTS),
+                     help="use the matching pinned offline host/MacOS and require copy or borrowed pairs")
     cli.add_argument("--contents", type=Path, help="verified --start-gate helper Contents")
     cli.add_argument("--base", type=Path, help="original, closed winarm-lab03 at run 98 (read only)")
     cli.add_argument("--qa", type=Path, help="CWSCENE.EXE, CW12X.DLL, base98.json and v7/ in this target")
     args = cli.parse_args()
     inputs = args.host, args.contents, args.base, args.qa
     if args.boot is not None:
-        if any(inputs):
+        if any(inputs) or args.source_host:
             cli.error("boot takes only the prepared plan digest")
         launch(args.boot)
     elif all(inputs):
-        prepare(*inputs, check=args.check)
+        prepare(*inputs, check=args.check, route=args.source_host)
     else:
         cli.error("--host, --contents, --base and --qa are required")

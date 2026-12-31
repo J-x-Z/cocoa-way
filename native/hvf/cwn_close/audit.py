@@ -96,7 +96,7 @@ def launch(files, guard, worker, original):
 
 
 
-def scene(stdout: bytes, stderr: bytes, host: dict) -> dict:
+def scene(stdout: bytes, stderr: bytes, host: dict, *, borrow_pair=False) -> dict:
     """Join one complete guest transcript to the same launch's collected seat.report."""
     def require(ok, reason):
         if not ok:
@@ -109,8 +109,12 @@ def scene(stdout: bytes, stderr: bytes, host: dict) -> dict:
             all(type(x) is int for x in [*(host[k] for k in fields), *pair]), "counter types")
     n, gpu, ca, positive, copied = (host[k] for k in fields)
     require(0 < positive <= ca == gpu == n <= 384, "GPU/CA accounting")
-    # virgl_owner.c gives this seat no allow_pair capability.
-    require(copied == n and pair == [0, 0], "source accounting")
+    # Never infer the selected route from the counters themselves. The
+    # sealed scene starts at slot zero, advances once per PRESENT, never resizes.
+    if borrow_pair:
+        require(copied == 0 and pair == [(n + 1) // 2, n // 2], "borrow accounting")
+    else:
+        require(copied == n and pair == [0, 0], "source accounting")
     require(type(stdout) is bytes and type(stderr) is bytes and not stderr and
             len(stdout) <= 65536 and stdout.endswith(b"\n") and b"pending=" not in stdout,
             "guest streams")
@@ -196,12 +200,12 @@ def scene(stdout: bytes, stderr: bytes, host: dict) -> dict:
                 ca_returned=ca, ca_positive=positive, ca_nonpositive=ca-positive)
 
 
-def assess(logs, report):
+def assess(logs, report, *, borrow_pair=False):
     need(set(logs) == set(LOGS + SERIAL_LOGS), "incomplete journals")
     need(sha256(logs["VERIFY.JSN"]).hexdigest() == VERIFY_REPORT
          and not logs["VERIFY.ERR"] and logs["PNP.LOG"], "serial verification")
     guard, worker = (_journal(logs[n]) for n in JOURNALS)
     job = launch(logs, guard, worker, _restored(guard, worker))
-    result = scene(logs["SCENE.LOG"], logs["SCENE.ERR"], report)
+    result = scene(logs["SCENE.LOG"], logs["SCENE.ERR"], report, borrow_pair=borrow_pair)
     need(job["luid"] == result["transport_luid"], "rendered on a different adapter")
     return dict(job=job, scene=result)

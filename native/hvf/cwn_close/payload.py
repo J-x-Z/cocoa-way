@@ -253,10 +253,10 @@ def inspect(directory, files, *, closed=False):
     return result
 
 
-def assess(directory, report):
+def assess(directory, report, *, borrow_pair=False):
     logs = {}
     for name in audit.LOGS + audit.SERIAL_LOGS:
         data = coast.mtools(directory, "mcopy", "::/" + name, "-")
         need(len(data) <= (160 << 10 if name == "MT.LOG" else 64 << 10), "oversized " + name)
         logs[name] = data
-    return audit.assess(logs, report)
+    return audit.assess(logs, report, borrow_pair=borrow_pair)
