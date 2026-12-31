@@ -9,7 +9,7 @@ driver in existing containers or replaces the Waypipe SSH path.
 
 | Area | Highest verified step | Work still open |
 | --- | --- | --- |
-| [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Installed and booted Arch Linux ARM on a disposable offline disk on M4. Paused, resumed and shut down from the native panel. Shared NAT is a separate choice. | Clean-machine coverage, installation and recovery on other guests. Windows profiles in the panel are separate from the ARM lab. |
+| [Machine manager](src/machines/) and [VM panel](src/container_mode/machine_page.rs) | Installed and booted Arch Linux ARM on a disposable offline disk on M4. Paused, resumed and shut down from the native panel. Edit CPU and memory on a stopped, locally created Linux or Windows VM. Shared NAT is a separate choice. | Clean-machine coverage, installation and recovery on other guests. Windows profiles in the panel are separate from the ARM lab. |
 | [CLI](src/bin/cocoa-wayctl.rs) and [MCP](src/bin/cocoa-way-mcp.rs) | Machine inventory, panel entry, runtime discovery and offline setup guides. | A plan does not install software, approve guest input or run a game. |
 | [Linux bridge](graphics/wayland-lite/) and [Mac viewer](graphics/surface-metal/) | Both Weston Terminal and foot 1.21 ran as separate Mac windows on M4. Verified native decoration negotiation with foot, typing, resizing, scrollback and exit without stopping Linux. [Guest Tools](guest-tools/) also has a separate read-only catalog. | More clients, popup, HiDPI and reconnect coverage. Manual clipboard requires separate consent. Playback requires guest VirtIO sound support. Keep Smithay and Waypipe as baselines. |
 | [Linux graphics](native/graphics/venus/) and [Proton](native/guest/proton/) | ARM64, FEX, virtio-gpu/Venus and Metal. D3D11 via DXVK including an interactive Heaven 4.0 Basic session; x64 D3D12 via VKD3D-Proton including the indexed scene below. | Broader game coverage, physical controllers, input-to-display timing and power. No Steam, anti-cheat or general compatibility claim. |
@@ -17,6 +17,23 @@ driver in existing containers or replaces the Waypipe SSH path.
 | [Neptune / DXMT](experiments/windows-graphics/neptune/coast/) | Beyond local replay: the lab ran ARM64 and x64 D3D11 on VirtIO 1af4:1050 and tracked a visible x64 guest swapchain to Mac Metal presentation. | Diagnose time in Present and DWM. The custom driver setup and temporary primary-display switch are not shipped features. |
 | [DMA-BUF and shared resources](experiments/dmabuf/README.md) | Real PRIME slot, host Vulkan buffer and Metal texture verified across a VM. Direct DMA-BUF image import blocked on the tested stock driver. | A compatible ICD, producer fences, multiple in-flight resources, reset tests and actual window pacing. |
 | [AetherLang](native/aether-pins.json) | [Venus batch decoder](native/graphics/venus/dispatch.aeth), [guest topology](native/graphics/core/topology.aeth) and [indexed draw planner](native/graphics/core/mdi_plan.aeth) exercised in the preview. The normal application does not require the SDK. | Compare backends at equal queue limits on representative applications. Keep native fallbacks when there is no measured win. |
+
+## Local Developer Preview
+
+The [offline guide](native/preview/DeveloperPreview.html) covers first launch,
+VM setup, Windows app import, independent Linux windows, sound, input and recovery.
+The full paired preview needs Apple Silicon, macOS 27 or later and a writable,
+executable external APFS volume. This does not change the stable app's requirements.
+
+Append `--installer` to the `prepare.py --preview-app` command below to create
+`Cocoa-Way-3.0-Developer-Preview-arm64.zip` beside the application and its library.
+The local, ad hoc signed installer restores independent APFS disk clones in a new
+folder. It cannot replace another installation. Extract the ZIP, open
+**Install Cocoa-Way**, select the parent folder and use the menu bar after launch.
+No source checkout, developer tools or container service is needed on the target.
+The separate Windows VM path still needs Homebrew QEMU with EDK2. This is not
+a public distribution; signing, third-party distribution terms and other Macs
+still need review. No game content or Windows installation media are included.
 
 ## How to try the source
 

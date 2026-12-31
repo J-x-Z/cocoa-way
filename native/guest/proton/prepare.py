@@ -470,7 +470,7 @@ def preview(work, library, cache, wow, surface, *, tools_pin=None, offline=False
                    env=env, cwd=root, check=True, timeout=1800)
     app = library.parent / "Cocoa-Way.app"
     subprocess.run([sys.executable, "-IBS", "scripts/supplychain-bundle.py", "--cargo-release",
-                    target / "release", *surface, app], cwd=root, env=env, check=True, timeout=600)
+                    target / "release", "--developer-preview", *surface, app], cwd=root, env=env, check=True, timeout=600)
     # Use a private empty home: an existing selection would hide a packaging error.
     home = work / "check"
     home.mkdir(mode=0o700)
@@ -534,6 +534,8 @@ def main():
     parser.add_argument("--arch-sha256", help="approved SHA-256 of your provision.py arch.json")
     parser.add_argument("--preview-app", action="store_true",
                         help="also build the bound Cocoa-Way.app beside Cocoa-Way Runtime")
+    parser.add_argument("--installer", action="store_true",
+                        help="also include a standalone, local Developer Preview setup ZIP (needs --preview-app)")
     parser.add_argument("--windows-tools", action="store_true",
                         help="also build the Windows ARM64 diagnostics CD offline (needs Go and --surface-kit)")
     parser.add_argument("--surface-kit", type=Path, help="trusted interactive ARM64 Linux app window kit")
@@ -594,6 +596,7 @@ def main():
     parent = dst.parent.stat()
     require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
             "supply both the surface kit and its receipt digest")
+    require(not args.installer or args.preview_app, "--installer requires --preview-app")
     require(not args.windows_tools or args.surface_kit, "--windows-tools requires a paired --surface-kit")
     surface = []
     if args.surface_kit is not None:
@@ -652,6 +655,9 @@ def main():
         if args.preview_app:
             preview(Path(work), library, cache, args.include_wow64, surface,
                     tools_pin=tools_pin, offline=args.offline)
+            if args.installer:
+                from preview_setup import package
+                package(product, Path(work), components.pins["assets"]["runtime/base.ext4"])
         budget(product)
         publish(product, dst, parent)
     runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
