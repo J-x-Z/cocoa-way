@@ -1607,6 +1607,9 @@ fn app_failure(error: &io::Error) -> &'static str {
         "The session exceeded a runtime limit or lost its host connection." => {
             "The session exceeded a runtime limit or lost its host connection."
         }
+        crate::game_session::local_app::LOADER_EXIT => crate::game_session::local_app::LOADER_EXIT,
+        crate::game_session::local_app::EARLY_EXIT => crate::game_session::local_app::EARLY_EXIT,
+        crate::game_session::local_app::RUNTIME_EXIT => crate::game_session::local_app::RUNTIME_EXIT,
         "The app did not finish. Check the DirectX version and selected data files." => {
             "The app did not finish. Check the DirectX version and selected data files."
         }

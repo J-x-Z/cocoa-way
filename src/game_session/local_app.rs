@@ -155,6 +155,22 @@ pub(crate) const PROBE_TIMED_OUT: &str =
 pub(crate) const PROBE_STOPPED: &str =
     "The startup check stopped at a resource limit or lost its host connection.";
 
+pub(crate) const LOADER_EXIT: &str =
+    "The app exited before graphics startup (code 53). Check for missing Windows dependencies.";
+pub(crate) const EARLY_EXIT: &str =
+    "The app exited before the selected DirectX path was detected. Check the graphics mode and data files.";
+pub(crate) const RUNTIME_EXIT: &str =
+    "The app stopped with an error after loading the graphics runtime. Check its launch options and required files.";
+
+fn app_exit_hint(end: &serde_json::Value) -> &'static str {
+    match end["cw_app_failure"].as_str() {
+        Some("early53") => LOADER_EXIT,
+        Some("early") => EARLY_EXIT,
+        Some("runtime") => RUNTIME_EXIT,
+        _ => "The app did not finish. Check the DirectX version and selected data files.",
+    }
+}
+
 fn check_session_space(end: &serde_json::Value) -> io::Result<()> {
     let field = |k: &str| end[k].as_u64().ok_or_else(invalid);
     let start = field("volume_free_start_bytes")?;
@@ -489,9 +505,7 @@ pub(super) fn finish(
             ));
         }
         if end["cw_app_seen"] != true {
-            return Err(io::Error::other(
-                "The app did not finish. Check the DirectX version and selected data files.",
-            ));
+            return Err(io::Error::other(app_exit_hint(&end)));
         }
     } else if end["cw_app_seen"] != true {
         return Err(io::Error::other(
@@ -593,6 +607,17 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_app_exit_hints_never_echo_guest_text() {
+        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"early53"})), LOADER_EXIT);
+        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"early"})), EARLY_EXIT);
+        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"runtime"})), RUNTIME_EXIT);
+        let legacy = app_exit_hint(&json!({}));
+        for value in [json!("early53 private"), json!(53), json!(["runtime"])] {
+            assert_eq!(app_exit_hint(&json!({"cw_app_failure":value})), legacy);
+        }
+    }
 
     #[test]
     fn local_app_storage_keeps_growth_and_pending_package_above_floor() {

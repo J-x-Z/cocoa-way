@@ -260,9 +260,18 @@ static BOOL appJournal(NSMutableDictionary *r, NSString *serial, NSArray *hashNa
                 ![f[@"required"] isEqual:(CW_DX12 ? @"16" : @"15")] || ![f[@"renderD128"] isEqual:@"1"]) return NO;
             live=YES;
         } else if ([tag isEqual:@"CW_LINK_WAIT"]) {
-            if (!live || !primary || waited || ![shell isEqual:pid] || [router isEqual:shell] ||
-                [router isEqual:app] || ![f[@"pid"] isEqual:app] || ![f[@"path"] isEqual:@"proton-timeout"] ||
-                ![f[@"code"] isEqual:@"0"] || ![f[@"live"] isEqual:@"1"]) return NO;
+            if (waited || ![shell isEqual:pid] || ![f[@"pid"] isEqual:app] ||
+                ![f[@"path"] isEqual:@"proton-timeout"] || f.count!=4 ||
+                ![f[@"live"] isEqual:(live ? @"1" : @"0")]) return NO;
+            if (!live || ![f[@"code"] isEqual:@"0"]) {
+                // Preserve only the observed phase and a common loader exit.
+                // A module not yet mapped by /proc is not necessarily missing.
+                int code=[f[@"code"] intValue];
+                if (code>=0 && code<=255 && [f[@"code"] isEqual:@(code).stringValue])
+                    r[@"cw_app_failure"]=live ? @"runtime" : (code==53 ? @"early53" : @"early");
+                return NO;
+            }
+            if (!primary || [router isEqual:shell] || [router isEqual:app]) return NO;
             waited=YES;
         } else if ([tag isEqual:@"CW_APP_EXIT"]) {
             if (!waited || exited || ![f[@"code"] isEqual:@"0"] || ![f[@"live"] isEqual:@"1"] ||
@@ -306,7 +315,11 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
         ![text containsString:@"CW_LOCAL_INPUT"] && ![text containsString:@"\"event\":\"g2_"] &&
         ![text containsString:@"CW_WSI_ROUTER_ERROR"] && ![text containsString:@"CW_LINK_BRIDGE"] &&
         ![text containsString:@"CW_PROTON_DIAG"] && ![text containsString:@"Traceback (most recent call last)"];
-    BOOL route=separated && appJournal(r,serial,hashNames);
+    // Failed launches also include CW_LINK_BRIDGE. Never promote their
+    // partial journal into evidence, even if an earlier record is valid.
+    NSMutableDictionary *journal=separated ? r : [NSMutableDictionary dictionary];
+    BOOL route=appJournal(journal,serial,hashNames) && separated;
+    if (!separated && journal[@"cw_app_failure"]) r[@"cw_app_failure"]=journal[@"cw_app_failure"];
     BOOL monitor=outputProof(r,text);
     NSData *log=route ? unpackLog(serial,r) : nil;
     BOOL logOK=log!=nil;
