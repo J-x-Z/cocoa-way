@@ -65,12 +65,15 @@ pub(super) fn patch_root(root: &mut Frame, patch: &mut Frame) {
     }
 }
 
+pub(super) type Patch<'a> = Option<(crate::Key, &'a dyn Fn(crate::Key, crate::Damage) -> bool)>;
+
 pub(super) fn compose_into(
     root: &Frame,
     layers: &[Layer<'_>],
     spare: impl FnOnce() -> Option<Vec<u8>>,
     preferred: Option<u32>,
     cursor: bool,
+    _patch: Patch<'_>,
 ) -> io::Result<Frame> {
     if layers.len() > MAX_LAYERS || (preferred.is_none() && root.transform != Transform::default())
     {
@@ -135,21 +138,60 @@ pub(super) fn compose_into(
         packed_damage: false,
         pixels,
     };
-    // Only a 1:1, fully covering opaque top layer can stand in for the
-    // complete canvas. Keep the root's identity, viewport and input tree.
+    // Report geometry once per guest bridge, never log pixel or application data.
+    #[cfg(all(feature = "layer-lease", target_os = "linux"))]
+    if !cursor
+        && let Some((f, x, y)) = visible.last()
+        && f.key != root.key
+        && f.pixels.len() >= 512 * 1024
+    {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            eprintln!(
+                "CW_LAYER_SHAPE root={}x{} child={}x{} visible={}x{} dst={},{} src={},{} format={:?} direct={} opaque={} viewport={}",
+                pixels_out.w, pixels_out.h, f.width, f.height, x.len, y.len, x.dst, y.dst, x.src, y.src,
+                f.format, x.direct() && y.direct() && f.transform == Transform::default(),
+                cocoa_way_kernels::coverage::opaque(&f.pixels), target.viewport.is_some(),
+            );
+        });
+    }
+    // A Windows client area usually leaves a narrow decoration around it.
+    // The tree proves only this child changed; emit its complete pixels as
+    // one ordered patch, never content from SHM still owned by the client.
     #[cfg(feature = "layer-lease")]
     if !cursor
         && let Some((f, x, y)) = visible.last()
         && f.transform == Transform::default()
-        && (f.width, f.height) == (pixels_out.w, pixels_out.h)
         && x.direct()
         && y.direct()
-        && (x.src, y.src, x.dst, y.dst) == (0, 0, 0, 0)
+        && x.src == 0
+        && y.src == 0
         && (x.len, y.len) == (f.width as usize, f.height as usize)
         && crate::forward::SPARE_BYTES.contains(&f.pixels.len())
         && cocoa_way_kernels::coverage::opaque(&f.pixels)
     {
-        return Ok(output(f.pixels.clone()));
+        if (f.width, f.height) == (pixels_out.w, pixels_out.h) {
+            return Ok(output(f.pixels.clone()));
+        }
+        if let Some((only, allow)) = _patch
+            && f.key == only
+            && target.viewport.is_none()
+            && root.offset == (0, 0)
+            && f.pixels.len() >= pixels_out.w as usize * pixels_out.h as usize * 2
+        {
+            let damage = crate::Damage {
+                x: x.dst as u32,
+                y: y.dst as u32,
+                width: f.width,
+                height: f.height,
+            };
+            if allow(root.key, damage) {
+                let mut frame = output(f.pixels.clone());
+                frame.packed_damage = true;
+                frame.damage = Some(damage);
+                return Ok(frame);
+            }
+        }
     }
     let base = root.pixels.as_chunks::<4>().0;
     let len = pixels_out.w as usize * pixels_out.h as usize * 4;
@@ -264,7 +306,7 @@ mod tests {
     use crate::{Damage, Key, PixelFormat::*};
 
     fn compose(root: &Frame, layers: &[Layer<'_>]) -> io::Result<Frame> {
-        compose_into(root, layers, || None, None, false)
+        compose_into(root, layers, || None, None, false, None)
     }
 
     #[test]
@@ -279,6 +321,7 @@ mod tests {
             || panic!("must not take another canvas"),
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(output.key, root.key);
@@ -335,7 +378,7 @@ mod tests {
             let clean = compose(&root, &layers).unwrap();
             let dirty = vec![0xff; root.pixels.len()];
             let ptr = dirty.as_ptr();
-            let reused = compose_into(&root, &layers, || Some(dirty), None, false).unwrap();
+            let reused = compose_into(&root, &layers, || Some(dirty), None, false, None).unwrap();
             assert_eq!(reused.pixels.as_ptr(), ptr);
             assert_eq!(reused.pixels, clean.pixels);
             assert_eq!(words(&reused)[0], 0);
@@ -402,6 +445,7 @@ mod tests {
                 || Some(vec![0xde; root.pixels.len()]),
                 None,
                 false,
+                None,
             )
             .unwrap();
             assert_eq!(actual.pixels, expected.pixels, "origin {x},{y}");

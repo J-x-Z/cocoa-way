@@ -55,6 +55,84 @@ fn packed_root_damage_survives_release_and_later_composition() {
 }
 
 #[test]
+#[cfg(feature = "layer-lease")]
+fn repeated_client_area_skips_the_border_only_with_a_stable_parent() {
+    let mut p = Pair::incremental(|_, d| d.x == 3);
+    let root = p.top();
+    let (child, role) = p.child(&root);
+    let mut layer = vec![G; 256 * 128];
+    let border = vec![B; 262 * 136];
+    role.set_position(3, 5);
+    p.paint(&child.wl, 256, &layer);
+    p.paint(&root.wl, 262, &border);
+    let image = |p: &mut Pair| {
+        let mut events = p.sync();
+        assert_eq!(events.len(), 1);
+        let Event::Attached(f) = events.pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(f.key, root.key);
+        f
+    };
+    let first = image(&mut p);
+    assert!(!first.packed_damage);
+    assert_eq!(&first.pixels[..4], &B.to_ne_bytes());
+    layer.fill(R);
+    let (buf, file) = p.paint(&child.wl, 256, &layer);
+    root.wl.commit();
+    let patch = image(&mut p);
+    assert!(patch.packed_damage && patch.pixels.shared());
+    assert_eq!(
+        patch.damage,
+        Some(Damage {
+            x: 3,
+            y: 5,
+            width: 256,
+            height: 128
+        })
+    );
+    assert_eq!((patch.width, patch.height), (262, 136));
+    assert_eq!(p.releases(buf), 1);
+    file.write_all_at(&[0; 16], 0).unwrap();
+    assert_eq!(patch.pixels, client::argb(&layer));
+    // A new parent or a translucent child needs regular composition.
+    p.paint(&child.wl, 256, &layer);
+    p.paint(&root.wl, 262, &vec![G; 262 * 136]);
+    let replaced = image(&mut p);
+    assert!(!replaced.packed_damage);
+    assert_eq!(&replaced.pixels[..4], &G.to_ne_bytes());
+    layer[0] = 0;
+    p.paint(&child.wl, 256, &layer);
+    root.wl.commit();
+    let transparent = image(&mut p);
+    assert!(!transparent.packed_damage);
+    let i = (5 * 262 + 3) * 4;
+    assert_eq!(&transparent.pixels[i..i + 4], &G.to_ne_bytes());
+    // Moving exposes a column; repeated updates at x=4 are refused by the gate.
+    layer[0] = B;
+    role.set_position(4, 5);
+    for _ in 0..2 {
+        p.paint(&child.wl, 256, &layer);
+        root.wl.commit();
+        let moved = image(&mut p);
+        assert!(!moved.packed_damage);
+        assert_eq!(&moved.pixels[i..i + 4], &G.to_ne_bytes());
+        assert_eq!(&moved.pixels[i + 4..i + 8], &B.to_ne_bytes());
+    }
+    role.set_position(3, 5);
+    p.paint(&child.wl, 256, &layer);
+    root.wl.commit();
+    assert!(!image(&mut p).packed_damage);
+    p.paint(&child.wl, 256, &vec![B; 256 * 129]);
+    root.wl.commit();
+    assert!(!image(&mut p).packed_damage);
+    role.destroy();
+    let gone = image(&mut p);
+    assert!(!gone.packed_damage);
+    assert_eq!(gone.pixels, client::argb(&vec![G; 262 * 136]));
+}
+
+#[test]
 fn queue_refusal_and_child_transitions_require_a_complete_root() {
     let mut p = Pair::incremental(|_, d| d.x != 0);
     let root = p.top();

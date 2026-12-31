@@ -36,6 +36,44 @@ fn image(bytes: Vec<u8>, packed_delivery: bool) -> Event {
 }
 
 #[test]
+#[cfg(feature = "layer-lease")]
+fn leased_replacement_preserves_aliases_without_recopying() {
+    let (out, mut rx) = queue();
+    let Event::Attached(first) = image(vec![1; 8], true) else {
+        unreachable!()
+    };
+    let Event::Attached(next) = image(vec![2; 8], true) else {
+        unreachable!()
+    };
+    let one = first.pixels.clone();
+    let two = next.pixels.clone();
+    assert!(out.enqueue(Event::Attached(first)).unwrap());
+    assert!(!out.enqueue(Event::Attached(next)).unwrap());
+    out.push(Event::Detached(KEY)).unwrap();
+    drop(out);
+    let Event::Attached(sent) = rx.next().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(sent.pixels.as_ptr(), two.as_ptr());
+    assert_eq!(one.as_slice(), &[1; 8]);
+    assert!(matches!(rx.next(), Some(Event::Detached(KEY))));
+    assert!(rx.next().is_none());
+    let (out, mut rx) = queue();
+    let mut roomy = Vec::with_capacity(4096);
+    roomy.resize(8, 1);
+    let Event::Attached(first) = image(roomy, true) else {
+        unreachable!()
+    };
+    let original = first.pixels.clone();
+    out.push(Event::Attached(first)).unwrap();
+    out.push(image(vec![2; 8], true)).unwrap();
+    drop(out);
+    assert_eq!(original.as_slice(), &[1; 8]);
+    assert!(matches!(rx.next(), Some(Event::Attached(_))));
+    assert!(rx.next().is_none());
+}
+
+#[test]
 fn a_replacement_provides_an_independent_snapshot_without_crossing_a_barrier() {
     let (out, mut rx) = queue();
     assert!(out.can_patch(KEY));

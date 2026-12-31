@@ -143,6 +143,8 @@ struct Node {
     layers: Vec<Place>,
     visible: bool,
     dirty: bool,
+    #[cfg(feature = "layer-lease")]
+    same_extent: bool,
 }
 
 #[derive(Default)]
@@ -172,6 +174,8 @@ impl Tree {
                 layers: Vec::new(),
                 visible: false,
                 dirty: false,
+                #[cfg(feature = "layer-lease")]
+                same_extent: false,
             },
         );
     }
@@ -324,6 +328,18 @@ impl Tree {
             node.callbacks.append(&mut update.callbacks);
             node.layout = update.layout;
             node.input = update.input;
+            // The previous content may be discarded only if a new buffer
+            // covers exactly the same footprint. Do not carry this across
+            // a pending geometry change, first attach or a detach.
+            #[cfg(feature = "layer-lease")]
+            if update.content.is_some() || node.view != update.view {
+                node.same_extent = !node.dirty
+                    && node.view == update.view
+                    && matches!((&node.frame, &update.content),
+                        (Some(old), Some(Event::Attached(new)))
+                        if (old.width, old.height, old.scale, old.transform)
+                            == (new.width, new.height, new.scale, new.transform));
+            }
             node.dirty |= update.content.is_some() || node.view != update.view;
             node.view = update.view;
             match update.content {
@@ -373,6 +389,7 @@ impl Tree {
         spare: impl FnOnce() -> Option<Vec<u8>>,
         target: Option<u32>,
         cursor: bool,
+        patch: paint::Patch<'_>,
     ) -> io::Result<Frame> {
         let layers: Vec<_> = order
             .iter()
@@ -384,7 +401,7 @@ impl Tree {
             })
             .collect();
         let frame = self.nodes[&root].frame.as_ref().unwrap();
-        paint::compose_into(frame, &layers, spare, target, cursor)
+        paint::compose_into(frame, &layers, spare, target, cursor, patch)
     }
 }
 
@@ -428,11 +445,11 @@ impl State {
 
     pub(crate) fn finish_erases(&mut self) {
         while let Some(root) = self.tree.as_mut().and_then(|t| t.erases.pop_first()) {
-            self.paint_root(root);
+            self.paint_root(root, None);
         }
     }
 
-    fn paint_root(&mut self, root: Key) {
+    fn paint_root(&mut self, root: Key, update: Option<Key>) {
         let tree = self.tree.as_mut().unwrap();
         let node = &tree.nodes[&root];
         let spare = || {
@@ -445,7 +462,9 @@ impl State {
                 .and_then(|rx| rx.try_recv().ok())
         };
         let cursor = self.surfaces[&node.surface.id()].cursor_role;
-        let Ok(mut frame) = tree.image(root, &node.layers, spare, self.preferred_120, cursor)
+        let patch = update.zip(self.capture.allow_patch.as_deref());
+        let Ok(mut frame) =
+            tree.image(root, &node.layers, spare, self.preferred_120, cursor, patch)
         else {
             return node.surface.post_error(
                 wayland_server::protocol::wl_surface::Error::InvalidSize,
@@ -466,6 +485,21 @@ impl State {
         let mut order = Vec::with_capacity(previous.len());
         tree.flatten(root, 0, 0, &mut order);
         let changed = order != previous || order.iter().any(|p| tree.nodes[&p.key].dirty);
+        #[cfg(feature = "layer-lease")]
+        let update = order.split_last().and_then(|(top, below)| {
+            let node = &tree.nodes[&top.key];
+            (!erasing
+                && !tree.erases.contains(&root)
+                && order == previous
+                && top.key != root
+                && node.visible
+                && node.dirty
+                && node.same_extent
+                && below.iter().all(|p| !tree.nodes[&p.key].dirty))
+            .then_some(top.key)
+        });
+        #[cfg(not(feature = "layer-lease"))]
+        let update = None;
         for p in &previous {
             if !order.iter().any(|q| q.key == p.key)
                 && let Some(n) = tree.nodes.get_mut(&p.key)
@@ -500,7 +534,7 @@ impl State {
                 // sibling roles are destroyed in this dispatch turn.
                 tree.erases.insert(root);
             } else {
-                self.paint_root(root);
+                self.paint_root(root, update);
             }
         }
         if !self.paced {

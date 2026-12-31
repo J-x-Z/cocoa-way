@@ -105,6 +105,19 @@ fn append_rows(prev: &mut Frame, next: &Frame, room: usize) -> io::Result<bool> 
     if next.pixels.len() != src.width as usize * src.height as usize * 4 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    // A repeated, already leased rectangle can replace the previous patch
+    // without making its backing unique. Keep queue capacity accounting exact.
+    #[cfg(feature = "layer-lease")]
+    if prev.damage == Some(src)
+        && next.pixels.shared()
+        && prev.pixels.capacity() == next.pixels.capacity()
+        && prev.scale == next.scale
+        && prev.transform == next.transform
+        && prev.viewport == next.viewport
+    {
+        prev.pixels = next.pixels.clone();
+        return Ok(true);
+    }
     let end = offset + next.pixels.len();
     let extra = end.saturating_sub(prev.pixels.len());
     if end > room {
@@ -184,8 +197,9 @@ impl Outbox {
             let before = prev.pixels.capacity();
             match append_rows(prev, next, remaining + before) {
                 Ok(true) => {
-                    let growth = prev.pixels.capacity() - before;
-                    state.bytes += growth;
+                    // An aliased Vec can shed unused capacity when made unique.
+                    let after = prev.pixels.capacity();
+                    state.bytes = state.bytes - before + after;
                     state.replaced += 1;
                     return Ok(false);
                 }
