@@ -76,7 +76,7 @@ pub(crate) fn app_preview(
         None if matched => ("entry_matched", "not_checked",
             "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example."),
         None if selected => ("selected_unavailable", "not_checked",
-            "Selected app runtime unavailable or incompatible. Check the drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
+            "Selected app runtime unavailable or incompatible. Reconnect its drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
         None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
             "Local Windows apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
         None if paired.is_some() => ("paired_unavailable", "not_checked",
