@@ -2039,7 +2039,7 @@ pub(crate) fn choose_heaven(
 
 pub(crate) fn choose_local_app(
     choose: impl FnOnce() -> Option<PathBuf>,
-    confirm: impl FnOnce(&mut SelectedApp, crate::game_session::windows_payload::Graphics) -> Option<LocalMode>,
+    confirm: impl FnOnce(&mut SelectedApp, crate::game_session::windows_payload::ImportHints) -> Option<LocalMode>,
 ) -> Result<(), String> {
     if objc2_foundation::MainThreadMarker::new().is_none() || crate::lifecycle_producers::GLOBAL.closing() {
         return Ok(());
@@ -2052,7 +2052,7 @@ pub(crate) fn choose_local_app(
     if !app.exe.held_unchanged() {
         return Err(LOCAL_APP_SELECTION.into());
     }
-    let hint = crate::game_session::windows_payload::inspect_graphics(&app.exe.file)
+    let hint = crate::game_session::windows_payload::inspect_imports(&app.exe.file)
         .map_err(|_| LOCAL_APP_BAD_PE)?;
     let Some(mode) = confirm(&mut app, hint) else {
         return Ok(());

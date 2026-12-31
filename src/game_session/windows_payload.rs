@@ -19,7 +19,8 @@ mod catalog;
 mod graphics;
 #[path = "windows_payload/project.rs"]
 pub(crate) mod project;
-pub(crate) use graphics::{Graphics, inspect_graphics};
+#[allow(unused_imports)] // The CLI and panel share the parser, not the UI types.
+pub(crate) use graphics::{Graphics, ImportHints, inspect_imports};
 
 const ENTRY: &str = "game.exe";
 const MAX_FILES: usize = 2048;

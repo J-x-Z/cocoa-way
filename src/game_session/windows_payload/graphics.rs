@@ -4,20 +4,30 @@
 use super::{PeHeader, check_pe};
 use std::{fs::File, io, os::unix::fs::FileExt};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Graphics {
     Dx11,
     Dx12,
     Both,
+    #[default]
     Unknown,
 }
 
-pub(crate) fn inspect_graphics(file: &File) -> io::Result<Graphics> {
+// Positive hints only. An unsupported import table yields no partial matches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ImportHints {
+    pub graphics: Graphics,
+    pub sdl2: bool,
+    pub sdl3: bool,
+    pub dcomp: bool,
+}
+
+pub(crate) fn inspect_imports(file: &File) -> io::Result<ImportHints> {
     let size = file.metadata()?.len();
     let header = check_pe(true, file, 0, size)?;
     // An unsupported directory layout should not exclude a valid application.
-    Ok(imports(file, header, size).unwrap_or(Graphics::Unknown))
+    Ok(imports(file, header, size).unwrap_or_default())
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
@@ -26,7 +36,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 // Only fixed-size PE32+ entries. At most 96 sections and 128 descriptors
 // per directory; count and raw offsets in the file never size allocations.
-fn imports(file: &File, header: PeHeader, size: u64) -> Option<Graphics> {
+fn imports(file: &File, header: PeHeader, size: u64) -> Option<ImportHints> {
     let mut optional = [0u8; 224];
     let n = header.optional_bytes.min(optional.len() as u64) as usize;
     file.read_exact_at(&mut optional[..n], header.optional_offset)
@@ -68,6 +78,7 @@ fn imports(file: &File, header: PeHeader, size: u64) -> Option<Graphics> {
         found
     };
     let (mut dx11, mut dx12) = (false, false);
+    let mut hints = ImportHints::default();
     for (index, stride, name) in [(1, 20, 12), (13, 32, 4)] {
         if index >= directories {
             continue;
@@ -93,19 +104,68 @@ fn imports(file: &File, header: PeHeader, size: u64) -> Option<Graphics> {
                 return None; // Only RVA-based delay imports.
             }
             let mut dll = [0; 10];
-            let offset = locate(word(row, name), dll.len())?;
-            file.read_exact_at(&mut dll, offset).ok()?;
+            let rva = word(row, name);
+            if let Some(offset) = locate(rva, dll.len()) {
+                file.read_exact_at(&mut dll, offset).ok()?;
+            } else {
+                // A complete SDL name can end exactly at the section boundary.
+                file.read_exact_at(&mut dll[..9], locate(rva, 9)?).ok()?;
+                if dll[8] != 0 {
+                    return None;
+                }
+            }
             dx11 |= dll.eq_ignore_ascii_case(b"d3d11.dll\0");
             dx12 |= dll.eq_ignore_ascii_case(b"d3d12.dll\0");
+            hints.dcomp |= dll.eq_ignore_ascii_case(b"dcomp.dll\0");
+            hints.sdl2 |= dll[..9].eq_ignore_ascii_case(b"sdl2.dll\0");
+            hints.sdl3 |= dll[..9].eq_ignore_ascii_case(b"sdl3.dll\0");
         }
         if !done {
             return None;
         }
     }
-    Some(match (dx11, dx12) {
+    hints.graphics = match (dx11, dx12) {
         (true, false) => Graphics::Dx11,
         (false, true) => Graphics::Dx12,
         (true, true) => Graphics::Both,
         (false, false) => Graphics::Unknown,
-    })
+    };
+    Some(hints)
+}
+
+#[cfg(test)]
+#[test]
+fn import_hints_require_exact_names_and_complete_direct_and_delay_tables() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let file = tempfile::tempfile_in(scratch).unwrap();
+    let read = |data: &[u8]| {
+        file.write_all_at(data, 0).unwrap();
+        let header = PeHeader { optional_offset: 0, optional_bytes: 224, sections: 1 };
+        imports(&file, header, data.len() as u64)
+    };
+    // One section at file offset 512, RVA 0x1000. Two entries plus a
+    // terminator per table. SDL3 ends exactly at the section boundary.
+    let mut data = [0u8; 1024];
+    for (at, value) in [
+        (108, 14u32), (120, 0x1000), (124, 60), (216, 0x1040), (220, 96),
+        (232, 512), (236, 0x1000), (240, 512), (244, 512),
+        (512 + 12, 0x1100), (512 + 32, 0x1120),
+        (576, 1), (580, 0x1140), (608, 1), (612, 0x11f7),
+    ] {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    data[768..778].copy_from_slice(b"D3D12.dll\0");
+    data[800..810].copy_from_slice(b"SDL2.dllx\0");
+    data[832..842].copy_from_slice(b"DCOMP.DLL\0");
+    data[1015..].copy_from_slice(b"sdl3.DLL\0");
+    let hints = ImportHints { graphics: Graphics::Dx12, sdl2: false, sdl3: true, dcomp: true };
+    assert_eq!(read(&data), Some(hints));
+    data[808] = 0;
+    assert_eq!(read(&data), Some(ImportHints { sdl2: true, ..hints }));
+    data[1023] = b'x';
+    assert_eq!(read(&data), None);
+    data[1023] = 0;
+    data[220] = 64;
+    assert_eq!(read(&data), None);
 }

@@ -41,6 +41,11 @@ per line. The local-only `cocoa-wayctl --json app-inspect --directx FILE.exe`
 reports `dx11`, `dx12`, `both` or `unknown` from direct and delay imports.
 This is a hint, not a compatibility check. For both or unknown, use the API
 the application actually needs. No file inspection through MCP.
+The local result also includes positive `import_hints` for `dcomp`, `sdl2`
+and `sdl3`. These do not cover libraries loaded dynamically. If a DX12 app
+needs DirectComposition, check `session.dx12.direct_composition_single_opaque_root`.
+Only the matching long session supports a single opaque root. A short
+preview is not a substitute. Never switch session settings automatically.
 The local CLI launch form is
 `cocoa-wayctl app-run [--session] dx11|dx12 EXE` with `--asset RELATIVE_FILE`
 or `--asset-dir SUBFOLDER` under the EXE's directory, then `--` before
@@ -48,7 +53,9 @@ arguments. Only explicitly selected subfolders include visible files
 recursively. The same limits apply in the CLI. Never select a whole installation.
 No files, paths or arguments go to MCP. No Mac folder is mounted.
 Both modes run FEX and Proton in a temporary offline Linux VM, not Windows.
-Up to 512 MiB including the EXE; no persistent saves. If required, the owner
+Up to 8 GiB total; up to 64 large data files may use read-only snapshots.
+The rest, including the EXE and SDL, must fit in 512 MiB. There are no
+persistent saves. If required, the owner
 can select the adjacent official x64 SDL2.dll or SDL3.dll individually
 (e.g. `--asset SDL3.dll`). Match version, size and SHA-256 in
 `official_x64_sdl`; no other DLLs or nested libraries. Never replace

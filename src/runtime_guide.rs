@@ -93,6 +93,11 @@ pub(crate) fn app_preview(
         "graphics_hint":{
             "local_cli":"cocoa-wayctl --json app-inspect --directx FILE.exe",
             "mcp_reads_files":false, "auto_run":false,
+            "import_hints":{
+                "dcomp":"If the app needs DirectComposition, check session.dx12.direct_composition_single_opaque_root. Only this DX12 session supports a single opaque root, not a short preview.",
+                "sdl":"For sdl2 or sdl3, select the matching official_x64_sdl file locally beside the EXE with Add Data. No automatic search or download.",
+                "scope":"Positive import hints only. Libraries loaded at runtime may not appear."
+            },
             "panel":"Choose a Windows .exe and review the available modes. Direct and delay imports can suggest DX11 or DX12, not prove compatibility. For both or unknown, choose the API supported by the program."
         },
         "dx11":{"pinned_entry":dx11,"driver":"DXVK",

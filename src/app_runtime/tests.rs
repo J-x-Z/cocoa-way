@@ -243,9 +243,16 @@ fn directx_hints_only_use_complete_mapped_imports() {
     check(&pe, "both");
     put32(&mut pe, raw + 12, 0x3000 + 210);
     check(&pe, "dx11");
+    pe[raw + 200..raw + 210].copy_from_slice(b"DComp.dll\0");
+    pe[raw + 210..raw + 219].copy_from_slice(b"sDl3.DlL\0");
+    put32(&mut pe, raw + 12, 0x3000 + 200);
+    check(&pe, "unknown");
+    assert_eq!(directx(&path).unwrap()["import_hints"], json!({"dcomp":true,"sdl2":false,"sdl3":true}));
     // Do not guess just from a valid prefix of a malformed directory.
     put32(&mut pe, raw + 68, 0x31ff);
     check(&pe, "unknown");
+    assert_eq!(directx(&path).unwrap()["import_hints"], json!({"dcomp":false,"sdl2":false,"sdl3":false}));
+    pe[raw + 200..raw + 210].copy_from_slice(b"D3D12.dll\0");
     put32(&mut pe, raw + 68, u32::MAX);
     check(&pe, "unknown");
     put32(&mut pe, 152 + 124, 20);

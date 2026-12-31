@@ -6,7 +6,7 @@ use objc2_foundation::{NSArray, NSURL};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
 use super::*;
-use crate::game_session::windows_payload::{Graphics, PackProgress};
+use crate::game_session::windows_payload::{Graphics, ImportHints, PackProgress};
 use crate::machines::{self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation};
 use crate::machines::{ViewerAction, ViewerPhase};
 
@@ -1747,6 +1747,48 @@ fn app_mode_hint(graphics: Graphics, modes: &[machines::LocalMode]) -> (Option<u
     (selected, hint)
 }
 
+fn app_import_note<'a>(
+    imports: ImportHints,
+    assets: impl Iterator<Item = &'a Path>,
+    dx12_opaque_root: bool,
+) -> String {
+    let mut note = String::new();
+    if imports.dcomp {
+        note.push_str(if dx12_opaque_root {
+            app_text(
+                "\ndcomp.dll import: if needed, choose DX12 long session (one opaque root window only).",
+                "\n导入了 dcomp.dll。如需使用，请选 DX12 长会话（仅单个不透明根窗口）。",
+            )
+        } else {
+            app_text(
+                "\ndcomp.dll import: no installed DX12 session supports DirectComposition.",
+                "\n导入了 dcomp.dll。当前没有支持 DirectComposition 的 DX12 长会话。",
+            )
+        });
+    }
+    // Match only the frozen, EXE-relative selection. The packer checks the DLL pins.
+    let (mut sdl2, mut sdl3) = (imports.sdl2, imports.sdl3);
+    for path in assets {
+        if !sdl2 && !sdl3 {
+            break;
+        }
+        sdl2 &= !path.as_os_str().eq_ignore_ascii_case("SDL2.dll");
+        sdl3 &= !path.as_os_str().eq_ignore_ascii_case("SDL3.dll");
+    }
+    let missing = match (sdl2, sdl3) {
+        (true, true) => "SDL2.dll 2.32.10 + SDL3.dll 3.4.22",
+        (true, false) => "SDL2.dll 2.32.10",
+        (false, true) => "SDL3.dll 3.4.22",
+        (false, false) => return note,
+    };
+    note.push_str(app_text(
+        "\nSDL not selected. If needed, use Add Data… for official x64 ",
+        "\nSDL 未选。如需使用，请用“添加数据…”选择同目录的官方 x64 版：",
+    ));
+    note.push_str(missing);
+    note
+}
+
 fn app_mode_items(modes: &[machines::LocalMode], manual: bool) -> Vec<(Option<machines::LocalMode>, String)> {
     let mut items = Vec::with_capacity(modes.len() + 1);
     if manual {
@@ -1997,18 +2039,18 @@ fn app_text_box(parent: &NSView, frame: NSRect, value: &str, editable: bool, mtm
 
 fn confirm_local_app(
     app: &mut machines::SelectedApp,
-    graphics: Graphics,
+    imports: ImportHints,
     modes: &[machines::LocalMode],
+    dx12_opaque_root: bool,
     available: impl Fn() -> bool,
     mtm: MainThreadMarker,
 ) -> Option<machines::LocalMode> {
-    let name = app.exe().file_name()?;
-    let (preferred, hint) = app_mode_hint(graphics, modes);
+    let (preferred, hint) = app_mode_hint(imports.graphics, modes);
     let limits = session_note(
         modes.iter().any(|m| !m.continuous),
         modes.iter().any(|m| m.continuous),
     );
-    let details = format!("{name:?}\n{hint}\n\n{limits}");
+    let intro = format!("{:?}\n{hint}", app.exe().file_name()?);
     let items = app_mode_items(modes, preferred.is_none());
     let labels: Vec<_> = items.iter().map(|(_, text)| text.as_str()).collect();
     let mut selected = preferred.unwrap_or(0);
@@ -2017,6 +2059,9 @@ fn confirm_local_app(
     // One prior frozen list, local to this approval. Never rescan on undo.
     let mut undo = None;
     while available() {
+        let note = app_import_note(imports, app.assets().map(PathBuf::as_path), dx12_opaque_root);
+        let gap = if note.is_empty() { "\n\n" } else { "\n" };
+        let details = format!("{intro}{note}{gap}{limits}");
         let count = app.assets().len();
         let list_height = if count > 4 { 120. } else { 62. };
         let fields = if count == 0 { 86. } else { 118. + list_height };
@@ -2200,7 +2245,10 @@ fn choose_heaven() {
 fn choose_local_app() {
     // Every modal loop can deliver shutdown, navigation and worker events.
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let installed = machines::snapshot().local_modes;
+    let (installed, dx12_opaque_root) = {
+        let view = machines::snapshot();
+        (view.local_modes, view.local_modes[1].session && view.dx12_opaque_root)
+    };
     let modes = app_modes(installed);
     if modes.is_empty() {
         return;
@@ -2227,7 +2275,7 @@ fn choose_local_app() {
             )?;
             available().then_some(path)
         },
-        |app, graphics| confirm_local_app(app, graphics, &modes, available, mtm),
+        |app, imports| confirm_local_app(app, imports, &modes, dx12_opaque_root, available, mtm),
     );
     if let Err(error) = result
         && !crate::lifecycle_producers::GLOBAL.closing()
@@ -2731,6 +2779,23 @@ fn checked_setup(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn app_import_note_tracks_only_selected_sdl_and_available_composition() {
+        let hints = ImportHints { graphics: Graphics::Dx12, sdl2: true, sdl3: true, dcomp: true };
+        let note = |files: &[&str], supported| {
+            app_import_note(hints, files.iter().map(|s| Path::new(*s)), supported)
+        };
+        let all = note(&[], true);
+        assert!(all.contains("SDL2.dll") && all.contains("SDL3.dll") && all.contains("dcomp.dll"));
+        let one = note(&["sdl2.DLL", "data/SDL3.dll"], true);
+        assert!(!one.contains("SDL2.dll") && one.contains("SDL3.dll"));
+        let both = note(&["sdl2.DLL", "SDL3.dll"], true);
+        assert!(!both.contains("SDL") && both.contains("DX12"));
+        assert_ne!(both, note(&["SDL2.dll", "SDL3.dll"], false));
+        assert_eq!(note(&[], true), all);
+        assert!(app_import_note(ImportHints::default(), std::iter::empty(), true).is_empty());
+    }
 
     #[test]
     fn app_mode_picker_prefers_only_a_matching_import_and_installed_preview() {

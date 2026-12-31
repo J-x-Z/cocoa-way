@@ -1384,6 +1384,9 @@ mod tests {
         assert_eq!(app["panel"]["requires_registered_vm"], false);
         assert_eq!(app["panel"]["local_approval_required"], true);
         assert_eq!(app["graphics_hint"]["auto_run"], false);
+        let hints = &app["graphics_hint"]["import_hints"];
+        assert!(hints["dcomp"].as_str().unwrap().contains("session.dx12.direct_composition_single_opaque_root"));
+        assert!(hints["sdl"].as_str().unwrap().contains("official_x64_sdl"));
         for key in ["vm_started", "network", "mcp_can_launch", "payload_verified", "persistent_disk"] {
             assert_eq!(app[key], false);
         }
