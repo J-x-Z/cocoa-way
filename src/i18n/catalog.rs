@@ -277,6 +277,7 @@ chinese_catalog! {
     "The app exited before graphics startup (code 53). Check for missing Windows dependencies." => "应用在图形启动前退出（代码 53），请检查是否缺少 Windows 运行依赖。",
     "The app exited before the selected DirectX path was detected. Check the graphics mode and data files." => "应用退出时尚未检测到所选 DirectX 路径，请检查图形模式和数据文件。",
     "The app stopped with an error after loading the graphics runtime. Check its launch options and required files." => "应用加载图形运行库后异常退出，请检查启动参数和所需文件。",
+    "This app requested a DirectComposition swap chain that this graphics runtime cannot display. Try another graphics mode." => "当前图形运行库无法显示此应用请求的 DirectComposition 交换链，请尝试其他图形模式。",
     "The app did not finish. Check the DirectX version and selected data files." => "应用未完成运行，请检查 DirectX 版本和已选择的数据文件。",
     "The renderer did not confirm GPU resource cleanup." => "渲染器未能确认 GPU 资源已释放。",
     "The preview window or app did not confirm a clean exit." => "未能确认预览窗口和应用均已正常退出。",

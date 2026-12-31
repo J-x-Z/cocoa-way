@@ -161,6 +161,16 @@ pub(crate) const EARLY_EXIT: &str =
     "The app exited before the selected DirectX path was detected. Check the graphics mode and data files.";
 pub(crate) const RUNTIME_EXIT: &str =
     "The app stopped with an error after loading the graphics runtime. Check its launch options and required files.";
+pub(crate) const UNSUPPORTED_COMPOSITION: &str =
+    "This app requested a DirectComposition swap chain that this graphics runtime cannot display. Try another graphics mode.";
+
+fn swapchain_hint(end: &serde_json::Value) -> &'static str {
+    if end["window_log_verified"] == true && end["cw_app_failure"] == "composition" {
+        UNSUPPORTED_COMPOSITION
+    } else {
+        "The application did not confirm a Vulkan swapchain on the selected device."
+    }
+}
 
 fn app_exit_hint(end: &serde_json::Value) -> &'static str {
     match end["cw_app_failure"].as_str() {
@@ -520,7 +530,7 @@ pub(super) fn finish(
         } else if end["native_modules_verified"] != true {
             "The selected Direct3D modules were not confirmed in the application process."
         } else if end["swapchain_verified"] != true {
-            "The application did not confirm a Vulkan swapchain on the selected device."
+            swapchain_hint(&end)
         } else if end["cw_app_gpu"] != true {
             "The Vulkan driver or GPU completion check failed."
         } else {
@@ -607,6 +617,17 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_app_swapchain_reason_requires_a_verified_log() {
+        let mut end = json!({"cw_app_failure":"composition"});
+        let legacy = swapchain_hint(&json!({}));
+        assert_eq!(swapchain_hint(&end), legacy);
+        end["window_log_verified"] = json!(true);
+        assert_eq!(swapchain_hint(&end), UNSUPPORTED_COMPOSITION);
+        end["cw_app_failure"] = json!("composition and user data");
+        assert_eq!(swapchain_hint(&end), legacy);
+    }
 
     #[test]
     fn local_app_exit_hints_never_echo_guest_text() {

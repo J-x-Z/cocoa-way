@@ -101,6 +101,7 @@ class Components:
         self.root = root
         self.shared_frames = shared_frames
         self.pins = json.loads((HERE / "components.json").read_bytes())
+        self.composition = None
         self.topology = self.pins["topology"]
         self.c_notice = None
         if topology_c:
@@ -193,6 +194,24 @@ class Components:
                 entry = archive.getmember("dxvk-2.6/" + name)
                 require(entry.isfile() and 0 < entry.size <= 65536, "invalid DXVK notice")
                 write(library / "notices/dxvk-x32" / name, archive.extractfile(entry).read())
+
+    def use_composition(self, root, library):
+        # The kit can contain PE32 and PE32+ DXGI at the same time. Keep the
+        # latter distinct until installation in the x64 app's private directory.
+        from renderer.build import read
+
+        dev = private_root(self.root)
+        require(private_root(root) == dev and private_root(root / "notices") == dev,
+                "invalid DX12 composition output")
+        self.composition = self.pins["composition"]
+        for name, pin in self.composition.items():
+            path = root / ("dxgi.dll" if name == "dxgi64.dll" else name)
+            with self.checked(path, pin):
+                self.engines[name] = path
+        for name, digest in self.pins["composition_notices"].items():
+            data = read(root / "notices" / name, limit=65536)
+            require(sha(data) == digest, "changed DX12 composition notice: " + name)
+            write(library / "notices/dxgi-x64" / name, data)
 
     def use_renderer(self, root, library):
         # A renderer/build.py --keep result binds the headers, implementation
@@ -315,11 +334,14 @@ class Components:
 
         ready = generation / api / "FTEReady"
         dx12 = api == "dx12"
-        scripts = guest_sources.scripts(dx12)
+        composition = self.composition if dx12 else None
+        scripts = guest_sources.scripts(dx12, composition=composition)
         addons = dict(self.pins["session"])
         extra = {}
         if dx12:
             addons.update(self.pins["dx12"])
+            if composition:
+                addons.update(composition)
             if topology:
                 old = addons["d3d12core.dll"][1]
                 addons.update(self.topology)
@@ -349,7 +371,7 @@ class Components:
                    namespace=NAMESPACE, guest_uid=65534, route="umu11", local_private_only=True,
                    networks=0, memory_mib=4096, input="local focused", wine="11", sound=True,
                    arch="windows-x86" if wow else "windows-x86_64",
-                   dxvk="v2.6-cwq1" if wow else "2.6.0",
+                   dxvk="v2.6-cwq1" if wow else ("v2.6-cwcomp1" if composition else "2.6.0"),
                    virtual_monitor="umu11-sdr-1920x1080-74973",
                    audio=dict(playback_only=True, capture=False, wire="CWA4", format="S16_LE/48000/2"),
                    gamepad=dict(wire="CWP1", enabled_by_default=False, focus_only=True, count=1),
@@ -362,7 +384,8 @@ class Components:
         require(len(spec) <= 65536, "oversized manifest")
         kit = ready / "kit"
         write(kit / "manifest.json", spec)
-        exe = build_controller(kit, spec, len(assets), sums.count("\n"), dx12, wow, self.shared_frames)
+        exe = build_controller(kit, spec, len(assets), sums.count("\n"), dx12, wow, self.shared_frames,
+                               composition=bool(composition))
         return f"{api} {len(exe)} {sha(exe)} {len(spec)} {sha(spec)}"
 
     def generation(self, library, wow, topology):
@@ -377,13 +400,14 @@ class Components:
               ("\n".join(["CWAPP1 " + ident, *pins]) + "\n").encode("ascii"))
 
 
-def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False):
+def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False, *, composition=False):
     exe = kit / "cw-fte"
     flags = ["-target", "arm64-apple-macos14", "-O2", "-fno-modules", "-Wall", "-Wextra",
              "-Werror", "-Wno-deprecated-declarations", "-fobjc-arc", "-fblocks",
              f'-DCW_SEAL="{sha(spec)}"', f"-DCW_LENGTH={len(spec)}", f"-DCW_SOURCE_COUNT={sources}",
              f"-DCW_DX12={int(dx12)}", f"-DCW_I386={int(wow)}", f"-DREADY_COUNT={count}",
              f"-DCW_GAME_SLOT={int(shared_frames)}",
+             f"-DCW_COMPOSITION={int(composition)}",
              '-DREADY_ROUTE="umu11"', '-DREADY_PROFILE="interactive"', "-DREADY_QA=0", "-DREADY_UMU=1"]
     subprocess.run(["/usr/bin/xcrun", "clang", *flags, "main.m", "receipt.m", "files.m", "supervise.m",
                     "-framework", "Foundation", "-lz", "-o", exe], cwd=HERE / "darwin",
@@ -440,6 +464,8 @@ def main():
                         help="use four local build outputs directly (defaults to --topology)")
     parser.add_argument("--wow64-builds", type=Path, nargs=3, metavar=("WOW64", "WINE32", "DXVK"),
                         help="add PE32 outputs to --guest-builds (includes --include-wow64)")
+    parser.add_argument("--composition-build", type=Path,
+                        help="optional sealed x64 DXGI and single-window DComp build for DX12")
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
     parser.add_argument("--include-wow64", action="store_true", help="also bind the PE32 catalog session")
     parser.add_argument("--arch-kit", type=Path, help="local provision.py output instead of the older fixed disk")
@@ -473,6 +499,7 @@ def main():
     args = parser.parse_args()
     require(not args.topology_c or args.guest_builds, "--topology-c requires --guest-builds")
     require(not args.wow64_builds or args.guest_builds, "--wow64-builds requires --guest-builds")
+    require(not args.composition_build or args.guest_builds, "--composition-build requires --guest-builds")
     if args.guest_builds:
         require(args.renderer_kit and args.arch_kit, "--guest-builds needs --renderer-kit and --arch-kit")
         require(not args.include_wow64 or args.wow64_builds,
@@ -526,6 +553,8 @@ def main():
             components.topology_notices(library)
         if args.wow64_builds:
             components.dxvk_notices(library)
+        if args.composition_build:
+            components.use_composition(args.composition_build, library)
         if args.renderer_kit:
             components.use_renderer(args.renderer_kit, library)
         if headers:
@@ -559,6 +588,7 @@ def main():
     print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
                       "fence_wake": args.fence_wake, "shared_frames": args.shared_frames,
                       "topology": ("c" if args.topology_c else "aether") if args.topology else None,
+                      "composition": bool(args.composition_build),
                       "wow64": "wow64.pins" if args.include_wow64 else None,
                       "windows_tools_sha256": tools_pin, "surface_kit_sha256": args.surface_kit_sha256}))
 

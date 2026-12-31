@@ -41,7 +41,10 @@ final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfi
     private var ready = false, epoch: UInt64 = 0
     private var streams = [VenusFIFO(), VenusFIFO()]
     var activity: CWSessionActivity?
+#if CW_GAME_SESSION
     private var submitHistory = CWGPUSpan()
+    private var ringBook = cw_venus_ring_book()
+#endif
     private var failures = 0, replies = 0
     private var awaitingDriver = false
 #if CW_AETHER
@@ -121,16 +124,16 @@ final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfi
     }
     func customVirtioDevice(_ device: VZCustomVirtioDevice, didReceiveNotificationFor queue: VZVirtioQueue) { drain(queue) }
     func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
-        flushSubmits()
+        endJournal()
         // Initial feature-negotiation reset has no Guest renderer context yet.
         if ready {
             ready = false; awaitingDriver = false; epoch += 1; streams = [VenusFIFO(), VenusFIFO()]
             backend.reset()
         }
     }
-    func customVirtioDeviceWillStop(_ device: VZCustomVirtioDevice) { flushSubmits(); ready = false; awaitingDriver = false; epoch += 1 }
+    func customVirtioDeviceWillStop(_ device: VZCustomVirtioDevice) { endJournal(); ready = false; awaitingDriver = false; epoch += 1 }
     func stopped(_ done: @escaping () -> Void) {
-        flushSubmits()
+        endJournal()
         ready = false; awaitingDriver = false; epoch += 1
         var drained = false
         backend.waitForGPUAfterStop {
@@ -199,6 +202,12 @@ extension VenusVZProvider {
                 remaining -= 1
                 // Control handlers may retain the packet across a mapping callback.
                 let control = packet.kind == 0 ? Data(bytes: address, count: Int(packet.length)) : nil
+#if CW_GAME_SESSION
+                // Only borrow the private arena before dispatch. Keep the full
+                // transport handle by value, never the payload or its address.
+                let vn = packet.kind == 3 && packet.ring == 0 && packet.size != 24
+                    ? cw_venus_ring_read(address + 32, packet.size) : cw_venus_ring_command()
+#endif
                 fifo.pending = true
                 func finish(_ code: GPUCode, _ command: UInt32, _ fenced: Bool, controlReply: Data? = nil) {
                     guard self.ready, self.epoch == generation else { return }
@@ -220,7 +229,20 @@ extension VenusVZProvider {
                         self.failures += 1; self.ready = false
                         return
                     }
-                    self.journal(code, command, fenced, packet, generation, control)
+                    let proof: (op: UInt32, ring: UInt32)?
+#if CW_GAME_SESSION
+                    if code == .ok, vn.op != 0 {
+                        // Match by (context, original u64 handle), not destroy
+                        // order. Zero is deliberately invalid to the receipt.
+                        let token = cw_venus_ring_confirm(&self.ringBook, packet.context, vn)
+                        proof = (vn.op, token)
+                    } else {
+                        proof = nil
+                    }
+#else
+                    proof = nil
+#endif
+                    self.journal(code, command, fenced, packet, generation, control, proof)
                     fifo.pending = false
                     if !fifo.draining { resume() }
                 }
@@ -258,7 +280,7 @@ extension VenusVZProvider {
     // The submit journal is ordered with other events on this queue. Avoid
     // Foundation boxing, dictionary sorting and a second Data for the LF.
     private func journal(_ status: GPUCode, _ command: UInt32, _ hasFence: Bool, _ packet: CWGPUPacket,
-                         _ generation: UInt64, _ control: Data?) {
+                         _ generation: UInt64, _ control: Data?, _ proof: (op: UInt32, ring: UInt32)?) {
 #if CW_GAME_SESSION
         if command == 0x207 {
             var entry = packet
@@ -275,10 +297,18 @@ extension VenusVZProvider {
             }
         }
         flushSubmits()
+        if status == .ok {
+            if command == 0x203, let request = control, request.count == 32 {
+                cw_venus_ring_forget(&ringBook, packet.context, GPUWire.u32(request, 24))
+            } else if command == 0x201 {
+                cw_venus_ring_forget(&ringBook, packet.context, 0)
+            }
+        }
 #endif
         if command == 0x207, packet.length >= 32 {
+            let extra = proof.map { ",\"vn_op\":\($0.op),\"vn_ring\":\($0.ring)" } ?? ""
             let line = """
-                {"code":\(status.rawValue),"command":519,"context":\(packet.context),"event":"g2_venus_reply","fenced":\(hasFence),"generation":\(generation),"request_bytes":\(packet.length),"ring":\(packet.ring),"submit_bytes":\(packet.size)}\n
+                {"code":\(status.rawValue),"command":519,"context":\(packet.context),"event":"g2_venus_reply","fenced":\(hasFence),"generation":\(generation),"request_bytes":\(packet.length),"ring":\(packet.ring),"submit_bytes":\(packet.size)\(extra)}\n
                 """
             FileHandle.standardOutput.write(Data(line.utf8))
             return
@@ -293,6 +323,13 @@ extension VenusVZProvider {
             fields["blob_mem"] = GPUWire.u32(request, 28)
         }
         g2emit("g2_venus_reply", fields)
+    }
+
+    private func endJournal() {
+#if CW_GAME_SESSION
+        flushSubmits()
+        ringBook = cw_venus_ring_book()
+#endif
     }
 
 #if CW_GAME_SESSION

@@ -20,6 +20,20 @@
     "d3d12.dll": [135168, "a370f30e031ac325ad525d6f034a824ba1d9547674b046fa95c10643d987a0ce"],
     "d3d12core.dll": [4968448, "e5a1847e81613127306d6513a81a2dce68cd7b2899231be07263735c6c6782bb"]
   },
+  "composition": {
+    "dcomp.dll": [32768, "6188c73110b3c37a4142a96ab1ae2a38ab4a12c953f1a489d089adb363ce0138"],
+    "dxgi64.dll": [2433024, "3c2dba8147822c597fce5a1a13d60dcb915a623391ed4f12741048ed4a1a69a5"]
+  },
+  "composition_notices": {
+    "CW-MODIFIED.txt": "eba11d69e99ac9ea2c35bf4f771d18dc10b09223067e598cac76fab876f2571f",
+    "dxvk-LICENSE": "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64",
+    "libdisplay-info-LICENSE": "15b396244e58830c5614b9394f4deccfe684970cd507f299383ab57ad339eedd",
+    "llvm-mingw.txt": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+    "spirv-LICENSE": "ff04ae7e6a468587fe59434fee2e67c0e2a749b592c794b764ff80f30b94a084",
+    "vulkan-Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "vulkan-LICENSE.md": "ac24e5ea920e4318e4d02c4086ae51f53cfb03feed06c18df1019e7ada1ec7bc",
+    "vulkan-MIT.txt": "1ca3502222d967f3be5751c55f6b7ee735b5383909c3b501495f54b216dbf227"
+  },
   "topology": {
     "d3d12core.dll": [4964352, "78c0b7d074a5ea41d62459ac2ee8a24e451a6d117219722ea93ae383b53d8e44"]
   },

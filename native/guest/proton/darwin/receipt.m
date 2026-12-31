@@ -341,6 +341,9 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
     NSTextCheckingResult *hit=runtime ? [image firstMatchInString:runtime options:0 range:NSMakeRange(0,runtime.length)] : nil;
     NSString *pid=hit ? [runtime substringWithRange:[hit rangeAtIndex:1]] : nil;
     BOOL pointer=NO, relative=NO, dxgi=NO, api=NO;
+#if CW_COMPOSITION
+    BOOL dcomp=NO;
+#endif
     if (pid && strtoul(pid.UTF8String,NULL,16)) {
         NSString *prefix=[pid stringByAppendingString:@":"];
         for (NSString *line in [runtime componentsSeparatedByString:@"\n"]) {
@@ -354,6 +357,9 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
                 dxgi |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\bin\\\\dxgi.dll\" at "];
 #else
                 dxgi |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\dxgi.dll\" at "];
+#if CW_COMPOSITION
+                dcomp |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\dcomp.dll\" at "];
+#endif
 #endif
 #if CW_DX12
                 api |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\d3d12.dll\" at "];
@@ -370,11 +376,24 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
     r[@"pointer_protocols_advertised"]=CW_BOOL(pointer && relative);
     r[@"native_modules_verified"]=CW_BOOL(dxgi && api);
 #if CW_I386
-    BOOL driver=dxgi && api && swap && [runtime containsString:@"info:  DXVK: v2.6-cwq1"] &&
+    NSString *version=@"info:  DXVK: v2.6-cwq1";
+#elif CW_COMPOSITION
+    NSString *version=@"info:  DXVK: v2.6-cwcomp1";
 #else
-    BOOL driver=dxgi && api && swap && [runtime containsString:@"info:  DXVK: 2.6.0"] &&
+    NSString *version=@"info:  DXVK: 2.6.0";
 #endif
+    BOOL driver=dxgi && api && swap && [runtime containsString:version] &&
         [runtime containsString:@"Virtio-GPU Venus (Apple "] && [runtime containsString:@"Driver : venus "];
+    if (!swap && dxgi && api && ([runtime containsString:@"CW_DXGI_COMPOSITION unsupported"] ||
+                                [runtime containsString:@"CW_DXGI_COMPOSITION dummy"]))
+        r[@"cw_app_failure"]=@"composition";
+#if CW_COMPOSITION
+    // Ordinary HWND games do not need DComp. A binding witness, however,
+    // requires the matched native module in the same primary process.
+    BOOL bound=[runtime containsString:@"CW: Composition window bound"];
+    if (bound && !dcomp) driver=NO;
+    r[@"composition_bound"]=CW_BOOL(bound && dcomp && dxgi && api);
+#endif
     r[@"swapchain_verified"]=CW_BOOL(driver);
     r[@"window_log_verified"]=CW_BOOL(logOK);
     r[@"journal_order_valid"]=CW_BOOL(route);
@@ -510,6 +529,13 @@ static BOOL actionSpan(Epoch *p, NSDictionary *e, uint64_t *submissions, uint64_
 static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_t fences) {
     uint64_t cmd=number(e[@"command"]), bytes=number(e[@"request_bytes"]), code=number(e[@"code"]);
     uint64_t ctx=number(e[@"context"]), ring=number(e[@"ring"]);
+    uint64_t op=0, ordinal=0;
+    if (e[@"vn_op"] || e[@"vn_ring"]) {
+        op=number(e[@"vn_op"]);
+        ordinal=number(e[@"vn_ring"]);
+        if (cmd!=519 || (op!=CW_VN_CREATE && op!=CW_VN_DESTROY) ||
+            !ordinal || ordinal>CW_VN_RINGS) return NO;
+    }
     if (ctx>UINT32_MAX || ring>1 || number(e[@"generation"]) || !boolean(e[@"fenced"],ring==1 || (cmd==519 && bytes==48)) ||
         (ring && cmd!=519) || fences>submissions || (p->finalUnref && cmd!=258) ||
         (cmd!=519 && !cw_venus_reply_order(p->pending,cmd,p->retiring,p->resources))) return NO;
@@ -562,7 +588,7 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
         p->pending=cmd==520 ? 0 : 258;
         return YES;
     }
-    if (!ctx || !c || (c->terminal && cmd!=515 && cmd!=513)) return NO;
+    if (!ctx || !c || (c->terminal && cmd!=515 && cmd!=513 && op!=CW_VN_DESTROY)) return NO;
     if (c->finalSync && !c->terminal && (cmd!=519 || (bytes!=56 && bytes!=48))) return NO;
     switch (cmd) {
         case 268: {
@@ -600,7 +626,8 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
         case 519:
             return cw_venus_submit_order(c,p->pending,p->retiring,p->resources,
                                          p->mappedDevice,number(e[@"submit_bytes"])) &&
-                   cw_venus_submit(c,ring,bytes,number(e[@"submit_bytes"]),p->mappedDevice!=0);
+                   cw_venus_submit_record(c,ring,bytes,number(e[@"submit_bytes"]),
+                                          p->mappedDevice!=0,op,ordinal);
         case 513:
             if (bytes!=24 || !p->active) return NO;
             switch (cw_venus_closed_role(c)) {
