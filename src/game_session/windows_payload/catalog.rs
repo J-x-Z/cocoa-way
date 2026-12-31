@@ -114,6 +114,7 @@ pub(super) fn assemble(
     text: &str,
     argv: &[String],
     active: impl Fn() -> bool,
+    report: impl Fn(super::PackProgress),
 ) -> io::Result<Package> {
     checkpoint(&active)?;
     arguments(argv)?;
@@ -132,6 +133,7 @@ pub(super) fn assemble(
         argv,
         |_, _| true,
         active,
+        report,
     )
 }
 
@@ -234,7 +236,7 @@ mod tests {
         });
         let book = format!(r#"{{"files":{files},"entry":"bin/Run.exe","cwd":"bin"}}"#);
         let argv = ["two words".to_owned(), r#"$;"\"#.to_owned()];
-        let run = || pack_catalog(&scratch, &root, &book, &argv, || true);
+        let run = || pack_catalog(&scratch, &root, &book, &argv, || true, |_| {});
         let mut package = run().unwrap();
         assert_eq!(package.input.metadata().unwrap().nlink(), 0);
         let mut wire = Vec::new();
@@ -256,15 +258,15 @@ mod tests {
         assert_eq!(package.sha256, format!("{:x}", Sha256::digest(&wire)));
         drop(package);
 
-        assert!(pack(&scratch, false, &exe, &[], &[], |_, _| true, || true).is_err());
-        assert!(pack_catalog(&scratch, &root, &book, &[], || false).is_err());
+        assert!(pack(&scratch, false, &exe, &[], &[], |_, _| true, || true, |_| {}).is_err());
+        assert!(pack_catalog(&scratch, &root, &book, &[], || false, |_| {}).is_err());
         for bad in [b"abd".as_slice(), b"ab"] {
             fs::write(&data, bad).unwrap();
             assert!(run().is_err());
         }
         fs::write(&data, b"MZ!").unwrap();
         let disguised = book.replace(&pin(b"abc").to_string(), &pin(b"MZ!").to_string());
-        assert!(pack_catalog(&scratch, &root, &disguised, &argv, || true).is_err());
+        assert!(pack_catalog(&scratch, &root, &disguised, &argv, || true, |_| {}).is_err());
         fs::write(&data, b"abc").unwrap();
         fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(run().is_err());
@@ -276,7 +278,7 @@ mod tests {
             let mut changed = files.clone();
             changed["bin/Run.exe"] = pin(&bad);
             let invalid = book.replace(&files.to_string(), &changed.to_string());
-            assert!(pack_catalog(&scratch, &root, &invalid, &argv, || true).is_err());
+            assert!(pack_catalog(&scratch, &root, &invalid, &argv, || true, |_| {}).is_err());
         }
         fs::write(&exe, pe).unwrap();
         fs::rename(root.join("bin"), root.join("moved")).unwrap();

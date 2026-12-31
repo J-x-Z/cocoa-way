@@ -273,7 +273,7 @@ impl GameSession {
         argv: &[String],
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
     ) -> io::Result<(Self, ChildStdout)> {
-        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true)?.start()
+        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true, |_| {})?.start()
     }
 
     pub(crate) fn prepare_local_mode(
@@ -284,10 +284,11 @@ impl GameSession {
         argv: &[String],
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
         active: impl Fn() -> bool,
+        report: impl Fn(windows_payload::PackProgress),
     ) -> io::Result<PreparedLocal> {
         let route = if continuous { Route::Session } else { Route::Preview };
         Self::prepare_package(dx12, route, &active, |root| {
-            windows_payload::pack(root, dx12, exe, assets, argv, selected, &active)
+            windows_payload::pack(root, dx12, exe, assets, argv, selected, &active, report)
         })
     }
 
@@ -295,6 +296,7 @@ impl GameSession {
         key: &str,
         install: &Path,
         active: impl Fn() -> bool,
+        report: impl Fn(windows_payload::PackProgress),
     ) -> io::Result<PreparedLocal> {
         let book = match key {
             "heaven-4.0" => include_str!("../../native/guest/proton/catalog/heaven-4.0.json"),
@@ -317,7 +319,7 @@ impl GameSession {
             "-video_multisample", "1",
         ].map(String::from);
         Self::prepare_package(false, Route::Wow64, &active, |root| {
-            windows_payload::pack_catalog(root, install, book, &argv, &active)
+            windows_payload::pack_catalog(root, install, book, &argv, &active, report)
         })
     }
 

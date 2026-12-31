@@ -6,7 +6,7 @@ use objc2_foundation::{NSArray, NSURL};
 
 use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
 use super::*;
-use crate::game_session::windows_payload::Graphics;
+use crate::game_session::windows_payload::{Graphics, PackProgress};
 use crate::machines::{self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation};
 use crate::machines::{ViewerAction, ViewerPhase};
 
@@ -399,12 +399,21 @@ impl Cards<'_> {
                     ),
                 ),
             };
+            let progress;
             let label = match phase {
-                LocalPhase::Preparing(token) if token.cancelled() => {
+                LocalPhase::Preparing(token, _) if token.cancelled() => {
                     app_text("Cancelling preparation…", "正在取消打包并清理临时文件…")
                 }
-                LocalPhase::Preparing(_) => {
+                LocalPhase::Preparing(_, None) => {
                     app_text("Checking and packaging files…", "正在检查并打包文件…")
+                }
+                LocalPhase::Preparing(_, Some(step)) => {
+                    let (stage, percent) = match step {
+                        PackProgress::Copying(p) => (app_text("Packaging files", "正在打包文件"), p),
+                        PackProgress::Verifying(p) => (app_text("Checking package", "正在校验数据包"), p),
+                    };
+                    progress = format!("{stage} · {percent}%");
+                    progress.as_str()
                 }
                 LocalPhase::Running(_) => app_text("Running", "运行中"),
                 LocalPhase::Stopping => {
@@ -418,7 +427,7 @@ impl Cards<'_> {
             self.label(&body, &format!("{api} · {kind} · {label}"), TextStyle::Body);
             if !matches!(phase, LocalPhase::Stopped) {
                 self.label(&body, limits, TextStyle::Caption);
-                if let LocalPhase::Preparing(token) | LocalPhase::Running(token) = phase
+                if let LocalPhase::Preparing(token, _) | LocalPhase::Running(token) = phase
                     && !token.cancelled()
                 {
                     if matches!(target, LocalTarget::X64(mode) if mode.continuous)

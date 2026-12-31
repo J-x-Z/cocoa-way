@@ -32,6 +32,29 @@ const BAD_ASSET: &str = "Select data files only, not executables or runtime over
 const BAD_PE: &str = "Select a local x64 PE32+ Windows application.";
 const BAD_SDL: &str = "Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackProgress {
+    Copying(u8),
+    Verifying(u8),
+}
+
+// One meter for the whole pass, not one per file. Both the selected bytes
+// and sealed package are bounded by project::TOTAL plus the small manifest.
+fn progress(total: u64, report: impl Fn(u8)) -> impl FnMut(usize) {
+    debug_assert_ne!(total, 0);
+    let mut bytes = 0;
+    let mut step = 0;
+    report(0);
+    move |n| {
+        bytes += n as u64;
+        let next = (bytes * 20 / total) as u8;
+        if next > step {
+            step = next;
+            report(step * 5);
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SdlPin<'a> {
     bytes: u64,
@@ -509,15 +532,23 @@ fn checkpoint(active: &impl Fn() -> bool) -> io::Result<()> {
     }
 }
 
-// Even a growing file must never cause more than its declared bytes to be copied.
+// Append only to a fresh private file, or verify in place with no output.
+// Never consume more than the declared bytes, even if the source grows.
 fn transfer(
     src: &mut File,
-    mut dst: impl Write,
+    mut dst: Option<&mut File>,
     mut left: u64,
     buffer: &mut [u8],
     asset: bool,
     active: &impl Fn() -> bool,
+    advance: &mut impl FnMut(usize),
 ) -> io::Result<String> {
+    // Allocation is only a hint. Read and hash every byte, including holes.
+    let sparse = asset
+        && dst.is_some()
+        && left >= (1 << 20)
+        && src.metadata()?.blocks().saturating_mul(512) < left;
+    let mut zeros = 0_i64;
     let mut hash = Sha256::new();
     let mut first = true;
     while left != 0 {
@@ -530,10 +561,29 @@ fn transfer(
         }
         first = false;
         hash.update(&*chunk);
-        dst.write_all(chunk)?;
+        if let Some(out) = dst.as_deref_mut() {
+            if sparse && chunk.iter().all(|&b| b == 0) {
+                zeros += n as i64;
+            } else {
+                if zeros != 0 {
+                    out.seek(SeekFrom::Current(zeros))?;
+                    zeros = 0;
+                }
+                out.write_all(chunk)?;
+            }
+        }
         left -= n as u64;
+        advance(n);
     }
     require(src.read(&mut [0])? == 0, CHANGED)?;
+    if let Some(out) = dst
+        && zeros != 0
+    {
+        // A seek past EOF alone would drop the final hole. Keep the cursor
+        // after it, since the next inline resource shares this descriptor.
+        let end = out.seek(SeekFrom::Current(zeros))?;
+        out.set_len(end)?;
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -568,8 +618,9 @@ pub(crate) fn pack(
     argv: &[String],
     selected: impl Fn(&Path, &Metadata) -> bool,
     active: impl Fn() -> bool,
+    report: impl Fn(PackProgress),
 ) -> Result<Package, String> {
-    assemble(scratch, dx12, exe, assets, argv, selected, active)
+    assemble(scratch, dx12, exe, assets, argv, selected, active, report)
         .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
 }
 
@@ -581,8 +632,9 @@ pub(crate) fn pack_catalog(
     book: &str,
     argv: &[String],
     active: impl Fn() -> bool,
+    report: impl Fn(PackProgress),
 ) -> Result<Package, String> {
-    catalog::assemble(scratch, root, book, argv, active)
+    catalog::assemble(scratch, root, book, argv, active, report)
         .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
 }
 
@@ -594,6 +646,7 @@ fn assemble(
     argv: &[String],
     selected: impl Fn(&Path, &Metadata) -> bool,
     active: impl Fn() -> bool,
+    report: impl Fn(PackProgress),
 ) -> io::Result<Package> {
     checkpoint(&active)?;
     let names = inventory(assets, argv)?;
@@ -611,6 +664,7 @@ fn assemble(
         argv,
         selected,
         active,
+        report,
     )
 }
 
@@ -622,6 +676,7 @@ fn pack_files(
     argv: &[String],
     selected: impl Fn(&Path, &Metadata) -> bool,
     active: impl Fn() -> bool,
+    report: impl Fn(PackProgress),
 ) -> io::Result<Package> {
     require(
         !scratch.as_os_str().is_empty(),
@@ -704,6 +759,7 @@ fn pack_files(
     writer.seek(SeekFrom::Start(body))?;
     let mut snapshots = Vec::with_capacity(mapped.len());
     let mut buffer = vec![0; 128 << 10];
+    let mut copied = progress(total, |p| report(PackProgress::Copying(p)));
     for item in &mut items {
         checkpoint(&active)?;
         let (mut file, meta) = source(&root, &layout, item.name)?;
@@ -712,22 +768,24 @@ fn pack_files(
             let (read, mut write) = anonymous_package(dir.try_clone()?)?;
             item.sha256 = transfer(
                 &mut file,
-                &mut write,
+                Some(&mut write),
                 meta.len(),
                 &mut buffer,
                 true,
                 &active,
+                &mut copied,
             )?;
             seal(&read, write, meta.len(), &active)?;
             snapshots.push(read);
         } else {
             item.sha256 = transfer(
                 &mut file,
-                &mut writer,
+                Some(&mut writer),
                 meta.len(),
                 &mut buffer,
                 !layout.binary(item.name),
                 &active,
+                &mut copied,
             )?;
         }
         if let Some((_, expected)) = layout.pin(item.name)? {
@@ -756,7 +814,16 @@ fn pack_files(
         body + entry_start,
         entry_len,
     )?;
-    let sha256 = transfer(&mut input, io::sink(), bytes, &mut buffer, false, &active)?;
+    let mut verified = progress(bytes, |p| report(PackProgress::Verifying(p)));
+    let sha256 = transfer(
+        &mut input,
+        None,
+        bytes,
+        &mut buffer,
+        false,
+        &active,
+        &mut verified,
+    )?;
     input.rewind()?;
 
     // Include files copied early in the batch and detect replacement of their root.
@@ -928,6 +995,47 @@ mod tests {
     }
 
     #[test]
+    fn sparse_assets_retain_holes_bytes_digest_and_next_offset() {
+        use std::cell::RefCell;
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let package = || anonymous_package(File::open(dir.path()).unwrap()).unwrap();
+        let (mut source, writer) = package();
+        let size = (3 << 20) + 37;
+        writer.set_len(size).unwrap();
+        writer.write_all_at(b"middle", 1 << 20).unwrap();
+        drop(writer);
+        let (mut input, mut output) = package();
+        output.write_all(b"head").unwrap();
+        let seen = RefCell::new(Vec::new());
+        let hash = transfer(
+            &mut source,
+            Some(&mut output),
+            size,
+            &mut vec![0; 128 << 10],
+            true,
+            &|| true,
+            &mut progress(size, |p| seen.borrow_mut().push(p)),
+        )
+        .unwrap();
+        assert_eq!(output.metadata().unwrap().len(), size + 4);
+        assert_eq!(output.stream_position().unwrap(), size + 4);
+        output.write_all(b"next").unwrap();
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        assert_eq!(&bytes[..4], b"head");
+        assert_eq!(&bytes[4 + size as usize..], b"next");
+        let mut original = Vec::new();
+        source.rewind().unwrap();
+        source.read_to_end(&mut original).unwrap();
+        assert_eq!(&bytes[4..4 + size as usize], original.as_slice());
+        assert_eq!(hash, format!("{:x}", Sha256::digest(&original)));
+        assert_eq!(seen.into_inner(), (0..=100).step_by(5).collect::<Vec<u8>>());
+    }
+
+    #[test]
     fn cwa1_cancel_stops_copy_and_rehash_at_chunk_boundaries() {
         use std::cell::Cell;
 
@@ -944,11 +1052,12 @@ mod tests {
         let first_only = || !seen.replace(true);
         let copy = transfer(
             &mut source,
-            &mut output,
+            Some(&mut output),
             512 << 10,
             &mut buffer,
             true,
             &first_only,
+            &mut |_| {},
         );
         assert_eq!(copy.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(output.metadata().unwrap().len(), 128 << 10);
@@ -957,11 +1066,12 @@ mod tests {
         seen.set(false);
         let hash = transfer(
             &mut input,
-            io::sink(),
+            None,
             512 << 10,
             &mut buffer,
             false,
             &first_only,
+            &mut |_| {},
         );
         assert_eq!(hash.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(input.stream_position().unwrap(), 128 << 10);
@@ -1004,12 +1114,22 @@ mod tests {
                 &args,
                 |name, _| name != Path::new(rejected),
                 || true,
+                |_| {},
             );
             assert!(result.err().unwrap().contains(CHANGED));
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         }
         let pack = |scratch: &Path, dx12, exe: &Path, assets: &[PathBuf], argv: &[String]| {
-            pack(scratch, dx12, exe, assets, argv, |_, _| true, || true)
+            pack(
+                scratch,
+                dx12,
+                exe,
+                assets,
+                argv,
+                |_, _| true,
+                || true,
+                |_| {},
+            )
         };
         // Independent CWA1 hashes using payload.py pack() for the two backend strings.
         for (dx12, n, hash) in [

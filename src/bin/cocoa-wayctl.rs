@@ -151,7 +151,7 @@ fn run() -> Result<ControlResponse, String> {
             let [_, _, key, folder] = local_args else {
                 return Err("Expected app-run --catalog heaven-4.0 INSTALL_DIRECTORY".into());
             };
-            game_session::GameSession::prepare_catalog(key, folder.as_ref(), || true)
+            game_session::GameSession::prepare_catalog(key, folder.as_ref(), || true, |_| {})
                 .and_then(|app| app.start())
         } else {
             let app = application_args(&local_args[1..])?;

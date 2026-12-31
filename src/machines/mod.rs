@@ -21,6 +21,7 @@ use crate::config_file::invalid;
 use crate::container_sessions::ProfileId;
 use crate::event_loop_signal::Sender;
 use crate::game_preview::{FteKit, ProtonKit};
+use crate::game_session::windows_payload::PackProgress;
 use crate::game_session::{Game, GameSession, GameStats, Played, libre::LibreStats};
 use crate::messages::CompositorMessage;
 pub(crate) use guest_catalog::GuestCatalog;
@@ -328,7 +329,7 @@ fn take_finished<T>(
 
 #[derive(Clone, Debug)]
 pub(crate) enum LocalPhase {
-    Preparing(Arc<PreviewToken>),
+    Preparing(Arc<PreviewToken>, Option<PackProgress>),
     Running(Arc<PreviewToken>),
     Stopping,
     Stopped,
@@ -368,7 +369,7 @@ impl View {
     }
 
     pub(crate) fn preview_busy(&self) -> bool {
-        matches!(self.local_run, Some((_, LocalPhase::Preparing(_))))
+        matches!(self.local_run, Some((_, LocalPhase::Preparing(..))))
             || self.preview == Some(Preview::Active) || self.libre == Some(Preview::Active)
             || self.local_apps.contains(&Some(Preview::Active))
             || self.heaven == Some(Preview::Active)
@@ -436,6 +437,40 @@ impl View {
             && !modes.supports(mode.continuous)
         {
             self.local_run = None;
+        }
+    }
+
+    // Keep the owner's view unchanged until commit. Each published snapshot
+    // carries the same launch token, never the selection or a file name.
+    fn preparation_updates(
+        &self,
+        target: LocalTarget,
+        token: &Arc<PreviewToken>,
+        publish: impl Fn(View),
+    ) -> impl Fn(PackProgress, Duration) {
+        let show = move |progress| {
+            let mut preparing = self.clone();
+            preparing.error = None;
+            preparing.local_run = Some((target, LocalPhase::Preparing(token.clone(), progress)));
+            publish(preparing);
+        };
+        show(None);
+        let last = std::cell::Cell::new(None);
+        move |progress: PackProgress, elapsed: Duration| {
+            if token.cancelled() || crate::lifecycle_producers::GLOBAL.closing() {
+                return;
+            }
+            // The packer reports whole-pass 5% steps. Skip fast jobs and bursts.
+            let due = match last.get() {
+                None => elapsed >= Duration::from_millis(150),
+                Some((previous, at)) => {
+                    progress != previous && elapsed.saturating_sub(at) >= Duration::from_millis(200)
+                }
+            };
+            if due {
+                last.set(Some((progress, elapsed)));
+                show(Some(progress));
+            }
         }
     }
 
@@ -627,7 +662,7 @@ impl View {
         use serde_json::json;
         let mut summary = json!({
             "cached": true,
-            "working": self.working || matches!(self.local_run, Some((_, LocalPhase::Preparing(_)))),
+            "working": self.working || matches!(self.local_run, Some((_, LocalPhase::Preparing(..)))),
             "registered": self.rows.len(),
             "active_here": self.rows.iter().filter(|r|r.active()).count(),
             "host_arch": architecture(),
@@ -649,8 +684,8 @@ impl View {
                         && *current == mode
                     {
                         state["state"] = json!(match phase {
-                            LocalPhase::Preparing(token) if token.cancelled() => "stopping",
-                            LocalPhase::Preparing(_) => "preparing",
+                            LocalPhase::Preparing(token, _) if token.cancelled() => "stopping",
+                            LocalPhase::Preparing(..) => "preparing",
                             LocalPhase::Running(_) => "active",
                             LocalPhase::Stopping => "stopping",
                             LocalPhase::Stopped => "stopped",
@@ -1083,6 +1118,7 @@ impl Owner {
         &mut self,
         game: Game,
         selection: Option<(&LocalSelection, &Arc<PreviewToken>)>,
+        publish: impl Fn(View),
     ) -> io::Result<()> {
         if self.preview.is_some() {
             return Err(invalid("The game preview is already running."));
@@ -1092,7 +1128,11 @@ impl Owner {
                 if !app.available(&self.view) {
                     return Err(invalid(LOCAL_APP_UNAVAILABLE));
                 }
-                let prepared = app.prepare(token);
+                let prepared = {
+                    let report = self.view.preparation_updates(app.target(), token, publish);
+                    let start = Instant::now();
+                    app.prepare(token, |progress| report(progress, start.elapsed()))
+                };
                 if crate::lifecycle_producers::GLOBAL.closing() || !token.commit() {
                     self.view.local_run = Some((app.target(), LocalPhase::Stopped));
                     return Ok(());
@@ -1132,11 +1172,11 @@ impl Owner {
         Ok(())
     }
 
-    fn action(&mut self, request: Request) -> io::Result<()> {
+    fn action(&mut self, request: Request, publish: impl Fn(View)) -> io::Result<()> {
         match request {
-            Request::Play(game) => self.play(game, None)?,
+            Request::Play(game) => self.play(game, None, publish)?,
             Request::LocalApp(app, token) => {
-                self.play(Game::LocalApp(app.target().mode().dx12), Some((&app, &token)))?
+                self.play(Game::LocalApp(app.target().mode().dx12), Some((&app, &token)), publish)?
             }
             Request::Refresh | Request::Inspect => {
                 let previously_available = self.view.viewer_available();
@@ -1350,21 +1390,12 @@ impl Owner {
                     } else {
                         None
                     };
-                    if let Request::LocalApp(app, token) = &request
-                        && app.available(&self.view)
-                    {
-                        // Validation and packaging can take time. Disable the other
-                        // previews without committing the selection to a snapshot.
-                        let mut preparing = self.view.clone();
-                        preparing.error = None;
-                        preparing.local_run = Some((app.target(), LocalPhase::Preparing(token.clone())));
-                        publish(preparing);
-                    } else if refresh {
+                    if refresh {
                         self.view.working = true;
                         self.view.error = None;
                         publish(self.view.clone());
                     }
-                    let mut result = self.action(request);
+                    let mut result = self.action(request, &publish);
                     if refresh {
                         result = result.and(self.scan());
                         self.view.working = false;
@@ -1731,9 +1762,13 @@ impl LocalSelection {
         }
     }
 
-    fn prepare(&self, token: &PreviewToken) -> io::Result<crate::game_session::local_app::PreparedLocal> {
+    fn prepare(
+        &self,
+        token: &PreviewToken,
+        report: impl Fn(PackProgress),
+    ) -> io::Result<crate::game_session::local_app::PreparedLocal> {
         let install = match self {
-            Self::X64(mode, app) => return app.prepare(*mode, token),
+            Self::X64(mode, app) => return app.prepare(*mode, token, report),
             Self::Heaven(install) => install,
         };
         let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
@@ -1746,7 +1781,7 @@ impl LocalSelection {
         if !active() || !install.unchanged() {
             return Err(invalid(HEAVEN_SELECTION));
         }
-        let prepared = GameSession::prepare_catalog("heaven-4.0", &install.root.path, active)
+        let prepared = GameSession::prepare_catalog("heaven-4.0", &install.root.path, active, report)
             .map_err(|error| invalid(self.start_failure(&error)))?;
         if !active() || !install.unchanged() {
             return Err(invalid(HEAVEN_SELECTION));
@@ -1894,6 +1929,7 @@ impl SelectedApp {
         &self,
         mode: LocalMode,
         token: &PreviewToken,
+        report: impl Fn(PackProgress),
     ) -> io::Result<crate::game_session::local_app::PreparedLocal> {
         let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
         if !active() || !mode.installed() {
@@ -1911,6 +1947,7 @@ impl SelectedApp {
             &self.argv,
             |name, meta| self.matches_source(name, meta),
             active,
+            report,
         )
         .map_err(|error| invalid(app_start_failure(&error)))
     }
@@ -2000,7 +2037,7 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
         },
     );
     assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
-    view.local_run = Some((LocalTarget::X64(dx12), LocalPhase::Preparing(PreviewToken::preparing())));
+    view.local_run = Some((LocalTarget::X64(dx12), LocalPhase::Preparing(PreviewToken::preparing(), None)));
     assert!(!view.can_pick_app(dx12) && view.preview_busy());
     assert_eq!(
         view.summary(true)["local_dx12_preview"]["state"],

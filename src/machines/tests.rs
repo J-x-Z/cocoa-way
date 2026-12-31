@@ -20,7 +20,7 @@ fn quit_confirmation_covers_preparation_and_previews_without_machine_rows() {
     };
     view.set_local_modes(false, PREVIEW_ONLY);
     assert!(!view.needs_quit_confirmation());
-    view.local_run = Some((LocalTarget::X64(mode), LocalPhase::Preparing(PreviewToken::preparing())));
+    view.local_run = Some((LocalTarget::X64(mode), LocalPhase::Preparing(PreviewToken::preparing(), None)));
     assert!(view.needs_quit_confirmation());
     view.begin_local(LocalTarget::X64(mode), Arc::default());
     assert!(view.needs_quit_confirmation());
@@ -112,11 +112,44 @@ fn launch_checks_keep_catalog_and_executable_errors_distinct() {
 }
 
 #[test]
+fn preparation_progress_coalesces_without_changing_control_or_cancellation() {
+    use PackProgress::{Copying, Verifying};
+    let mut view = View::default();
+    view.set_local_modes(true, PREVIEW_ONLY);
+    let token = PreviewToken::preparing();
+    let updates = std::cell::RefCell::new(Vec::new());
+    let report = view.preparation_updates(LocalTarget::X64(DX12_PREVIEW), &token, |next| {
+        let Some((_, LocalPhase::Preparing(current, step))) = &next.local_run else {
+            panic!("expected a preparation snapshot");
+        };
+        assert!(Arc::ptr_eq(current, &token));
+        assert!(!next.can_pick_app(DX12_PREVIEW));
+        assert_eq!(next.summary(true)["local_dx12_preview"], serde_json::json!({"state":"preparing"}));
+        updates.borrow_mut().push(*step);
+    });
+    let at = Duration::from_millis;
+    report(Copying(0), at(0));
+    report(Copying(15), at(149));
+    report(Copying(20), at(150));
+    report(Copying(100), at(349));
+    report(Verifying(0), at(350));
+    report(Verifying(0), at(600));
+    report(Verifying(75), at(601));
+    assert!(token.cancel_preparation());
+    report(Verifying(100), at(900));
+    assert_eq!(*updates.borrow(), [None, Some(Copying(20)), Some(Verifying(0)), Some(Verifying(75))]);
+    assert!(view.local_run.is_none());
+}
+
+#[test]
 fn preparation_stop_and_spawn_have_one_winner_per_launch() {
     let mut view = View::default();
     view.set_local_modes(true, PREVIEW_ONLY);
     let old = PreviewToken::preparing();
-    view.local_run = Some((LocalTarget::X64(DX12_PREVIEW), LocalPhase::Preparing(old.clone())));
+    view.local_run = Some((
+        LocalTarget::X64(DX12_PREVIEW),
+        LocalPhase::Preparing(old.clone(), Some(PackProgress::Copying(40))),
+    ));
     let snapshot = view.clone();
     stop_local(old.clone()).unwrap();
     stop_local(old.clone()).unwrap();
@@ -221,7 +254,7 @@ fn app_library_switch_is_independent_of_vm_limits_and_clears_previous_results() 
     assert!(view.app_library_selected && view.can_change_app_library());
     assert!(view.summary(true).get("app_library_selected").is_none());
     view.set_heaven(true);
-    view.local_run = Some((LocalTarget::Heaven, LocalPhase::Preparing(PreviewToken::preparing())));
+    view.local_run = Some((LocalTarget::Heaven, LocalPhase::Preparing(PreviewToken::preparing(), None)));
     assert!(!view.can_change_app_library());
     view.begin_local(LocalTarget::Heaven, Arc::default());
     assert!(!view.can_change_app_library());
@@ -253,7 +286,7 @@ fn heaven_uses_its_own_kit_and_result_but_shares_session_exclusion() {
     view.set_heaven(true);
     assert!(view.can_pick_heaven() && !view.can_pick_app(dx11));
     let old = PreviewToken::preparing();
-    view.local_run = Some((target, LocalPhase::Preparing(old.clone())));
+    view.local_run = Some((target, LocalPhase::Preparing(old.clone(), Some(PackProgress::Verifying(5)))));
     assert!(view.needs_quit_confirmation() && !view.can_pick_heaven());
     stop_local(old.clone()).unwrap();
     assert!(!old.commit());
@@ -1253,15 +1286,16 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
         preview: None,
         view: View { limits: Some(limits), ..View::default() },
     };
-    assert!(owner.action(Request::Start(viewer_entry(), Boot::Viewer)).unwrap_err()
+    fn no_progress(_: View) { panic!("unexpected app preparation") }
+    assert!(owner.action(Request::Start(viewer_entry(), Boot::Viewer), no_progress).unwrap_err()
         .to_string().contains("Window reception is unavailable"));
-    assert_eq!(owner.action(Request::Start(viewer_entry(), Boot::ViewerClipboard))
+    assert_eq!(owner.action(Request::Start(viewer_entry(), Boot::ViewerClipboard), no_progress)
         .unwrap_err().to_string(), viewer::NO_CLIPBOARD);
     assert!(viewer::Viewer::initial(Boot::ViewerClipboard, false).is_none());
     let audio = Boot::ViewerAudio { clipboard: false };
     assert!(!owner.view.limits.as_ref().unwrap().viewer_playback);
     assert!(viewer::Viewer::initial(audio, false).is_none());
-    assert_eq!(owner.action(Request::Start(viewer_entry(), audio)).unwrap_err().to_string(), viewer::NO_PLAYBACK);
+    assert_eq!(owner.action(Request::Start(viewer_entry(), audio), no_progress).unwrap_err().to_string(), viewer::NO_PLAYBACK);
     assert_eq!(owner.serial, 0);
     for boot in [Boot::Disk, Boot::Installer, Boot::GuestTools] {
         let line = format!("{{\"state\":\"running\",{OFFER}}}\n");
