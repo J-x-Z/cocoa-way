@@ -343,6 +343,8 @@ pub(crate) struct View {
     pub app_library_selected: bool,
     pub app_library_error: Option<io::ErrorKind>,
     pub app_storage_error: Option<io::ErrorKind>,
+    // Local app failures must survive VM rescans, but never mask VM errors.
+    pub local_app_error: Option<String>,
     // Each API has two independent kits and one last result, never the selection.
     pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
     pub local_modes: [LocalModes; 2],
@@ -407,6 +409,7 @@ impl View {
         if replaced || selected != self.app_library_selected {
             self.local_apps = [None, None];
             self.local_modes = Default::default();
+            self.local_app_error = None;
             self.heaven = None;
             self.local_run = None;
         }
@@ -450,7 +453,7 @@ impl View {
     ) -> impl Fn(PackProgress, Duration) {
         let show = move |progress| {
             let mut preparing = self.clone();
-            preparing.error = None;
+            preparing.local_app_error = None;
             preparing.local_run = Some((target, LocalPhase::Preparing(token.clone(), progress)));
             publish(preparing);
         };
@@ -475,6 +478,7 @@ impl View {
     }
 
     fn begin_local(&mut self, target: LocalTarget, token: Arc<PreviewToken>) {
+        self.local_app_error = None;
         self.local_run = Some((target, LocalPhase::Running(token)));
         match target {
             LocalTarget::X64(mode) => self.begin_preview(Game::LocalApp(mode.dx12)),
@@ -517,11 +521,11 @@ impl View {
             return;
         }
         if cancel().is_err() {
-            self.error = Some(LOCAL_APP_STOP_FAILED.into());
+            self.local_app_error = Some(LOCAL_APP_STOP_FAILED.into());
             return;
         }
-        if self.error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
-            self.error = None;
+        if self.local_app_error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
+            self.local_app_error = None;
         }
         self.local_run = Some((*mode, LocalPhase::Stopping));
     }
@@ -533,8 +537,8 @@ impl View {
                 LocalTarget::X64(_) => &mut self.local_apps[usize::from(mode.dx12)],
                 LocalTarget::Heaven => &mut self.heaven,
             };
-            if self.error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
-                self.error = None;
+            if self.local_app_error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
+                self.local_app_error = None;
             }
             if let Some((_, LocalPhase::Stopping)) = self.local_run.take() {
                 // finish() still checked the receipt and reaped the child. A
@@ -544,7 +548,7 @@ impl View {
                 if let Err(error) = result
                     && error.kind() != io::ErrorKind::Interrupted
                 {
-                    self.error = Some(app_failure(&error).into());
+                    self.local_app_error = Some(app_failure(&error).into());
                 }
                 return;
             }
@@ -561,14 +565,14 @@ impl View {
                         Err(error) => app_failure(&error),
                         Ok(_) => LOCAL_APP_FAILED,
                     };
-                    self.error = Some(message.into());
+                    self.local_app_error = Some(message.into());
                     Preview::Ready
                 }
             });
             return;
         }
         match result {
-            Ok(Played::LocalApp(_)) => self.error = Some(LOCAL_APP_FAILED.into()),
+            Ok(Played::LocalApp(_)) => self.local_app_error = Some(LOCAL_APP_FAILED.into()),
             Ok(Played::Sopwith(data)) => self.preview = Some(Preview::Finished(data.summary)),
             Ok(Played::LibreQuake(data)) => self.libre = Some(Preview::Finished(data.summary)),
             Ok(Played::Fte(data)) if data.kit == FteKit::Sustain92 => {
@@ -667,7 +671,8 @@ impl View {
             "active_here": self.rows.iter().filter(|r|r.active()).count(),
             "host_arch": architecture(),
             "limits": self.limits,
-            "attention_required": self.error.is_some() || self.rows.iter().any(Row::attention_required),
+            "attention_required": self.error.is_some() || self.local_app_error.is_some()
+                || self.rows.iter().any(Row::attention_required),
         });
         if inventory {
             for (index, modes) in self.local_modes.iter().enumerate() {
@@ -1383,6 +1388,7 @@ impl Owner {
                     self.view.working = false;
                 }
                 Some(Message::Action(request)) => {
+                    let local = matches!(request, Request::LocalApp(..));
                     let refresh = !matches!(request, Request::Control(..) | Request::Viewer(..)
                         | Request::Play(_) | Request::LocalApp(..));
                     let previous = if matches!(request, Request::Inspect) {
@@ -1400,7 +1406,11 @@ impl Owner {
                         result = result.and(self.scan());
                         self.view.working = false;
                     }
-                    self.view.error = result.err().map(|e| e.to_string()).or(previous);
+                    if local {
+                        self.view.local_app_error = result.err().map(|e| e.to_string());
+                    } else {
+                        self.view.error = result.err().map(|e| e.to_string()).or(previous);
+                    }
                 }
                 Some(Message::Report(id, generation, report)) => {
                     self.report(id, generation, report)
@@ -1810,6 +1820,15 @@ impl std::fmt::Debug for SelectedApp {
     }
 }
 
+// Ephemeral picker feedback, never part of a request or a View.
+pub(crate) enum AppDataIssue {
+    Selection,
+    Outside,
+    Data(crate::game_session::windows_payload::assets::Issue),
+    Total,
+    Scratch,
+}
+
 impl SelectedApp {
     fn open(path: PathBuf) -> Option<Self> {
         if !path.extension()?.eq_ignore_ascii_case("exe") {
@@ -1842,23 +1861,41 @@ impl SelectedApp {
             })
     }
 
+    #[allow(dead_code)] // Preserve the path-free result for callers outside the approval dialog.
     pub(crate) fn add_assets_while(
         &mut self,
         paths: Vec<PathBuf>,
         folders: Vec<PathBuf>,
         active: impl Fn() -> bool,
     ) -> Result<(), &'static str> {
-        use crate::game_session::windows_payload::{allowed_asset_mode, assets, project};
+        self.review_assets_while(paths, folders, active).map_err(|issue| match issue {
+            AppDataIssue::Selection => LOCAL_APP_SELECTION,
+            AppDataIssue::Total | AppDataIssue::Scratch => LOCAL_APP_SIZE,
+            _ => LOCAL_APP_DATA,
+        })
+    }
+
+    pub(crate) fn review_assets_while(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folders: Vec<PathBuf>,
+        active: impl Fn() -> bool,
+    ) -> Result<(), AppDataIssue> {
+        use AppDataIssue::{Data, Outside, Selection};
+        use crate::game_session::windows_payload::{allowed_asset_mode, assets::{self, Issue}, project};
         use std::os::unix::fs::MetadataExt;
-        let root = self.exe.path.parent().ok_or(LOCAL_APP_SELECTION)?;
+        let root = self.exe.path.parent().ok_or(Selection)?;
         let remaining = LOCAL_APP_MAX_DATA.saturating_sub(self.assets.len());
-        if !active() || !(1..=remaining).contains(&paths.len().saturating_add(folders.len())) {
-            return Err(LOCAL_APP_DATA);
+        if !active() {
+            return Err(Data(Issue::Access));
+        }
+        if !(1..=remaining).contains(&paths.len().saturating_add(folders.len())) {
+            return Err(Data(Issue::Limit));
         }
         let relative = |path: PathBuf| {
-            let name = path.strip_prefix(root).map_err(|_| LOCAL_APP_DATA)?;
-            if root.join(name).as_os_str() != path.as_os_str() {
-                return Err(LOCAL_APP_DATA);
+            let name = path.strip_prefix(root).map_err(|_| Outside)?;
+            if name.as_os_str().is_empty() || root.join(name).as_os_str() != path.as_os_str() {
+                return Err(Outside);
             }
             Ok(name.to_owned())
         };
@@ -1867,23 +1904,24 @@ impl SelectedApp {
             files.push(relative(path)?);
         }
         let dirs = folders.into_iter().map(relative).collect::<Result<Vec<_>, _>>()?;
-        let selected = assets::select(self.exe(), files, &dirs, LOCAL_APP_MAX_DATA, &active)
-            .map_err(|_| LOCAL_APP_DATA)?;
+        let selected = assets::select_checked(self.exe(), files, &dirs, LOCAL_APP_MAX_DATA, &active)
+            .map_err(|error| Data(error.issue))?;
         // Commit only a complete batch. Never refresh an earlier selection's stamp.
         let mut batch = std::collections::BTreeMap::new();
         for name in &selected.files {
             if !active() {
-                return Err(LOCAL_APP_SELECTION);
+                return Err(Selection);
             }
-            let picked = PickedFile::open(root.join(name)).ok_or(LOCAL_APP_DATA)?;
-            if !allowed_asset_mode(name, picked.original.mode()) || !selected.matches(name, &picked.original)
-                || !picked.held_unchanged()
-            {
-                return Err(LOCAL_APP_DATA);
+            let picked = PickedFile::open(root.join(name)).ok_or(Data(Issue::Access))?;
+            if !allowed_asset_mode(name, picked.original.mode()) {
+                return Err(Data(Issue::blocked(name)));
+            }
+            if !selected.matches(name, &picked.original) || !picked.held_unchanged() {
+                return Err(Data(Issue::Changed));
             }
             if let Some(old) = self.assets.get(name) {
                 if !PickedFile::matches(old, &picked.original) {
-                    return Err(LOCAL_APP_SELECTION);
+                    return Err(Selection);
                 }
                 continue;
             }
@@ -1891,7 +1929,10 @@ impl SelectedApp {
         }
         let sizes = self.assets.iter().chain(&batch).map(|(name, meta)| (name.as_path(), meta.len()));
         project::plan(std::iter::once((Path::new("game.exe"), self.exe.original.len())).chain(sizes))
-            .map_err(|_| LOCAL_APP_SIZE)?;
+            .map_err(|e| match e.to_string().as_str() {
+                project::TOO_MANY => AppDataIssue::Scratch,
+                _ => AppDataIssue::Total,
+            })?;
         Arc::make_mut(&mut self.assets).append(&mut batch);
         Ok(())
     }
@@ -2018,6 +2059,45 @@ pub(crate) fn choose_local_app(
 
 #[cfg(test)]
 #[test]
+fn local_app_review_rejects_whole_batches_and_keeps_previous_stamps() {
+    use crate::game_session::windows_payload::assets::Issue;
+    use std::fs;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    fs::create_dir_all(&scratch).unwrap();
+    let temp = tempfile::tempdir_in(scratch).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("maps");
+    let first = root.join("base.dat");
+    let next = dir.join("level.dat");
+    let exe = root.join("demo.exe");
+    fs::create_dir(&dir).unwrap();
+    for file in [&exe, &first, &next, &dir.join("plugin.dll")] {
+        fs::write(file, b"test").unwrap();
+    }
+    let mut app = SelectedApp::open(exe).unwrap();
+    app.add_assets_while(vec![first.clone()], vec![], || true).unwrap();
+    assert!(matches!(
+        app.review_assets_while(vec![], vec![dir.clone()], || true),
+        Err(AppDataIssue::Data(Issue::Blocked(name))) if name == "maps/plugin.dll"
+    ));
+    assert_eq!(app.assets().len(), 1);
+    assert_eq!(app.add_assets_while(vec![], vec![dir], || true), Err(LOCAL_APP_DATA));
+    let mut candidate = app.clone();
+    assert!(candidate.review_assets_while(vec![next.clone()], vec![], || true).is_ok());
+    let previous = std::mem::replace(&mut app, candidate);
+    assert_eq!(app.assets().len(), 2);
+    fs::write(first, b"changed").unwrap();
+    app = previous;
+    assert_eq!(app.assets().len(), 1);
+    assert!(!app.unchanged_while(|| true));
+    assert!(matches!(
+        app.review_assets_while(vec![next], vec![], || true),
+        Err(AppDataIssue::Selection)
+    ));
+}
+
+#[cfg(test)]
+#[test]
 fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     let mut view = View::default();
     let dx12 = LocalMode {
@@ -2053,9 +2133,14 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     assert_eq!(view.summary(true)["local_dx12_preview"]["state"], "active");
     assert!(view.summary(true).get("local_dx11_preview").is_none());
     assert!(view.summary(false).get("local_dx12_preview").is_none());
+    view.error = Some("machine failure".into());
     view.finish_preview(Err(io::Error::other("/private/selection.exe")));
-    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert_eq!(view.error.as_deref(), Some("machine failure"));
+    assert!(!view.summary(true).to_string().contains("selection.exe"));
     assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
+    view.update_app_library(true, true);
+    assert!(view.local_app_error.is_none());
 }
 
 pub(crate) fn start_with_diagnostics_iso(entry: Entry, path: &Path) -> Result<(), String> {

@@ -13,8 +13,11 @@ Developer Preview checks that one location when no folder was selected. A
 matching entry is not a validation of the game or permission to launch it.
 
 For a matching offline application runtime on an external APFS drive, the
-owner may select the runtime root in Virtual Machines or run
+owner may select the runtime root in **Windows Apps** or run
 `cocoa-wayctl app-library use DIRECTORY`. This is not a game directory.
+To show this page, use `cocoa_way_open_panel` with `page: "windows-apps"`
+or `cocoa-wayctl open-panel windows-apps`. This does not install Windows,
+choose files or run a program. No previously registered VM is needed.
 No files are copied; reconnect that drive before use. To use the runtime
 beside the app again choose Reset or `cocoa-wayctl app-library reset`.
 Reload and check `cocoa_way_app_preview` again. MCP cannot change this.
@@ -24,7 +27,7 @@ A matching entry only identifies a candidate. When `library.storage` is
 
 For Heaven 4.0 Basic, use `cocoa_way_app_preview` without arguments. Only
 when `catalog.heaven-4.0.pinned_entry` is true, offer the owner the local
-Virtual Machines catalog button or `cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY`.
+**Windows Apps** catalog button or `cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY`.
 This separate experimental WoW64 path accepts only the matching original
 Windows folder containing `bin` and `data`. It does not check the game until
 local launch, download anything, score it or support arbitrary 32-bit EXEs.
@@ -32,7 +35,7 @@ Never ask for game files, a local path or credentials through MCP.
 
 For a trusted standalone Windows x64 executable, call `cocoa_way_app_preview`
 with no arguments. Only offer installed DX11 or DX12 entries. The owner
-selects the EXE in Virtual Machines, reviews the available API and session
+selects the EXE in **Windows Apps**, reviews the available API and session
 choices, then adds up to 2,047 data files and one literal ASCII argument
 per line. The local-only `cocoa-wayctl --json app-inspect --directx FILE.exe`
 reports `dx11`, `dx12`, `both` or `unknown` from direct and delay imports.
@@ -52,7 +55,7 @@ can select the adjacent official x64 SDL2.dll or SDL3.dll individually
 the application's files or download dependencies automatically.
 Preview is silent and limited to 78 seconds. Offer a long session only
 if its own pinned entry is present: audio output only; quit the app, click
-Stop, or use Ctrl-C. In Virtual Machines, Stop can also cancel file preparation
+Stop, or use Ctrl-C. In **Windows Apps**, Stop can also cancel file preparation
 for either mode. Wait for cleanup before retrying. In a long session, press F8
 when prompted in the game window title, then check the title for confirmation,
 failure or timeout. Esc or changing focus releases the pointer.

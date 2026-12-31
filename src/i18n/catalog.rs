@@ -15,6 +15,8 @@ macro_rules! core_catalog {
 }
 
 core_catalog! {
+    "Windows Apps" => ["Windows 应用", "Windows 應用程式", "Windows アプリ", "Windows 앱", "Windows-Apps", "Apps Windows", "Apps de Windows", "Apps do Windows", "Приложения Windows"],
+    "Windows Apps..." => ["Windows 应用…", "Windows 應用程式…", "Windows アプリ…", "Windows 앱…", "Windows-Apps…", "Apps Windows…", "Apps de Windows…", "Apps do Windows…", "Приложения Windows…"],
     "Virtual Machines" => ["虚拟机", "虛擬機器", "仮想マシン", "가상 머신", "Virtuelle Maschinen", "Machines virtuelles", "Máquinas virtuales", "Máquinas virtuais", "Виртуальные машины"],
     "Virtual Machines..." => ["虚拟机…", "虛擬機器…", "仮想マシン…", "가상 머신…", "Virtuelle Maschinen…", "Machines virtuelles…", "Máquinas virtuales…", "Máquinas virtuais…", "Виртуальные машины…"],
     "Manage Virtual Machines..." => ["管理虚拟机…", "管理虛擬機器…", "仮想マシンを管理…", "가상 머신 관리…", "Virtuelle Maschinen verwalten…", "Gérer les machines virtuelles…", "Gestionar máquinas virtuales…", "Gerir máquinas virtuais…", "Управление виртуальными машинами…"],

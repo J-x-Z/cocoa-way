@@ -18,6 +18,7 @@ thread_local! {
     // form, never a request to replay or a reference to a previous page.
     static LAST_SETUP: RefCell<Option<Draft>> = const {RefCell::new(None)};
     static HAD_ERROR: Cell<bool> = const {Cell::new(false)};
+    static HAD_APP_ERROR: Cell<bool> = const {Cell::new(false)};
 }
 
 #[derive(Clone)]
@@ -96,23 +97,34 @@ pub(super) fn relayout() -> bool {
 pub(super) fn install(
     window: &NSWindow,
     count: usize,
+    nav: usize,
     handler: *mut AnyObject,
     mtm: MainThreadMarker,
 ) {
-    let mut layout = panel_shell::WidePage::new(window, count, NAV_MACHINES, handler, mtm);
+    let mut layout = panel_shell::WidePage::new(window, count, nav, handler, mtm);
     let mut actions = HashMap::new();
     let view = machines::snapshot();
     // A manager error appears above the cards, possibly off screen. Reveal it
     // once, without pulling the user back on subsequent progress reports.
-    let reveal_error = !HAD_ERROR.replace(view.error.is_some()) && view.error.is_some();
-    Cards {
+    let apps = nav == NAV_WINDOWS_APPS;
+    let reveal_error = if apps {
+        let error = view.local_app_error.is_some() || view.app_library_error.is_some();
+        !HAD_APP_ERROR.replace(error) && error
+    } else {
+        !HAD_ERROR.replace(view.error.is_some()) && view.error.is_some()
+    };
+    let mut cards = Cards {
         content: &mut layout.content,
         actions: &mut actions,
         handler,
         mtm,
+    };
+    if apps {
+        cards.windows_apps(&view);
+    } else {
+        cards.populate(&view);
     }
-    .populate(&view);
-    let key = format!("list:{NAV_MACHINES}");
+    let key = format!("list:{nav}");
     let distance = SCROLL_POSITIONS
         .lock()
         .unwrap()
@@ -295,15 +307,6 @@ impl Cards<'_> {
         }
 
         let can_play = !view.working && !view.preview_busy();
-        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() || view.local_run.is_some() {
-            self.local_app_preview(view, can_play && view.app_storage_error.is_none());
-        }
-        let library = self.preview_card(
-            app_text("Proton runtime", "Proton 运行库"),
-            "externaldrive.fill",
-        );
-        self.app_library(&library, view);
-        ui::arranged(&self.content.body, &ui::card(&library, mtm), true);
         if let Some(state) = view.libre {
             self.libre_preview(state, can_play, crate::game_session::Game::LibreQuake);
         }
@@ -326,6 +329,32 @@ impl Cards<'_> {
         if view.windows_game.is_some() || view.windows_ready.is_some() || view.windows_direct.is_some() {
             self.windows_game(view, can_play);
         }
+    }
+
+    fn windows_apps(&mut self, view: &machines::View) {
+        let mtm = self.mtm;
+        if let Some(error) = &view.local_app_error {
+            let notice = self.preview_card(
+                app_text("App needs attention", "应用需要处理"),
+                "exclamationmark.triangle",
+            );
+            self.label(&notice, &machine_error(error), TextStyle::Body);
+            ui::arranged(&self.content.body, &ui::card(&notice, mtm), true);
+        }
+        let can_play = !view.working && !view.preview_busy();
+        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() || view.local_run.is_some() {
+            self.local_app_preview(view, can_play && view.app_storage_error.is_none());
+        }
+        let library = self.preview_card(
+            app_text("Proton runtime", "Proton 运行库"),
+            "externaldrive.fill",
+        );
+        self.label(&library, app_text(
+            "Runs in a temporary Linux guest. No Windows installation or existing VM required.",
+            "使用临时 Linux 环境运行，无需安装 Windows 或预先创建虚拟机。",
+        ), TextStyle::Body);
+        self.app_library(&library, view);
+        ui::arranged(&self.content.body, &ui::card(&library, mtm), true);
     }
 
     fn app_library(&mut self, parent: &NSStackView, view: &machines::View) {
@@ -377,10 +406,7 @@ impl Cards<'_> {
     fn local_app_preview(&mut self, view: &machines::View, enabled: bool) {
         use machines::{LocalPhase, LocalTarget, Preview};
         let body = self.preview_card(
-            app_text(
-                "Windows apps & games · Proton",
-                "Windows 应用与游戏 · Proton",
-            ),
+            app_text("Windows apps & games", "Windows 应用与游戏"),
             "gamecontroller.fill",
         );
         if let Some((target, phase)) = &view.local_run {
@@ -1754,8 +1780,63 @@ struct AppDataPick {
     folders: Vec<PathBuf>,
 }
 
-fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<AppDataPick, &'static str> {
-    let root = app.exe().parent().and_then(Path::to_str).ok_or(machines::LOCAL_APP_SELECTION)?;
+fn app_data_message(issue: machines::AppDataIssue) -> String {
+    use crate::game_session::windows_payload::assets::Issue;
+    use machines::AppDataIssue::*;
+
+    let hint = match &issue {
+        Outside => app_text(
+            "Choose files beside the EXE or inside its subfolders, not the EXE folder itself.",
+            "请选择 EXE 同目录下的文件或子目录，不要选整个 EXE 所在目录。",
+        ),
+        Data(Issue::Empty) => app_text(
+            "An empty folder was selected. Choose a folder with visible data files.",
+            "所选目录中没有可见数据文件。请选择含数据的子目录。",
+        ),
+        Data(Issue::Limit) => app_text(
+            "Too many entries. Choose smaller subfolders or individual files (2,047 files total).",
+            "目录项过多。请改选更小的子目录或单个文件，数据文件总数最多 2,047 个。",
+        ),
+        Data(Issue::Name(_)) => app_text(
+            "Unsupported name or path. Choose data with short, Windows-safe ASCII names.",
+            "名称或路径不受支持。请选择路径较短、名称只用 ASCII 字符且符合 Windows 命名规则的文件。",
+        ),
+        Data(Issue::Blocked(_)) => app_text(
+            "Unsupported item. Select regular data files without links, executable files or runtime overrides.",
+            "包含不支持的项目。请单独选择普通数据文件，不要选择链接、可执行文件或替换用运行库。",
+        ),
+        Data(Issue::Conflict) => app_text(
+            "Conflicting or excessive paths. Avoid overlapping selections and names differing only by case.",
+            "路径冲突或过多。请勿重复选择文件和包含它的目录，也请检查仅大小写不同的名称。",
+        ),
+        Data(Issue::Access) => app_text(
+            "Cannot check the selection. Choose readable local files and folders without links.",
+            "无法检查所选内容。请选择可读的本地文件和目录，不要选择链接。",
+        ),
+        Selection | Data(Issue::Changed) => app_text(
+            "Files changed during review. Wait for updates to finish, clear any previous selection and try again.",
+            "所选内容已变化。请等文件更新结束，清除之前的选择后重试。",
+        ),
+        Total => app_text(
+            "Over 8 GiB including the EXE. Select fewer data files.",
+            "含 EXE 的总量超过 8 GiB。请减少所选数据文件。",
+        ),
+        Scratch => app_text(
+            "Too much small-file data. Excluding the 64 largest data files, the EXE, SDL and remaining files must fit in 512 MiB.",
+            "其余文件过大。除最大的 64 个数据文件外，EXE、SDL 和其余文件合计不得超过 512 MiB。",
+        ),
+    };
+    let mut message = format!("{} {hint}", app_text("Nothing added.", "本批未添加。"));
+    if let Data(Issue::Name(label) | Issue::Blocked(label)) = issue {
+        message.push_str(&format!("\n\n\"{label}\""));
+    }
+    message
+}
+
+fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<AppDataPick, machines::AppDataIssue> {
+    use crate::game_session::windows_payload::assets::Issue;
+    use machines::AppDataIssue::{Data, Outside};
+    let root = app.exe().parent().and_then(Path::to_str).ok_or(Data(Issue::Access))?;
     let notice = app_text(
         "Choose data files or subfolders next to the EXE (all visible files). Up to 2,047 files, 8 GiB total. Only official x64 SDL2.dll (2.32.10) or SDL3.dll (3.4.22) may be added separately.",
         "选择 EXE 目录内的数据文件或子目录（包含各层可见文件），最多 2,047 个，含应用共 8 GiB。仅可另选同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。",
@@ -1778,15 +1859,15 @@ fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<A
         let urls: Retained<NSArray<NSURL>> = msg_send_id![&*panel, URLs];
         let count: usize = msg_send![&*urls, count];
         if count > machines::LOCAL_APP_MAX_DATA.saturating_sub(app.assets().len()) {
-            return Err(machines::LOCAL_APP_DATA);
+            return Err(Data(Issue::Limit));
         }
         let mut pick = AppDataPick::default();
         for i in 0..count {
             let url: Retained<NSURL> = msg_send_id![&*urls, objectAtIndex: i];
             if !url.isFileURL() {
-                return Err(machines::LOCAL_APP_DATA);
+                return Err(Outside);
             }
-            let path = PathBuf::from(url.path().ok_or(machines::LOCAL_APP_DATA)?.to_string());
+            let path = PathBuf::from(url.path().ok_or(Outside)?.to_string());
             // Only an explicitly selected directory URL may trigger enumeration.
             let directory: bool = msg_send![&*url, hasDirectoryPath];
             if directory { pick.folders.push(path); } else { pick.files.push(path); }
@@ -1796,11 +1877,13 @@ fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<A
 }
 
 fn check_app_data(
-    app: &mut machines::SelectedApp,
+    app: &machines::SelectedApp,
     pick: AppDataPick,
     mtm: MainThreadMarker,
-) -> Result<(), &'static str> {
+) -> Result<Option<machines::SelectedApp>, machines::AppDataIssue> {
+    use crate::game_session::windows_payload::assets::Issue;
     use crate::lifecycle_producers::GLOBAL;
+    use machines::AppDataIssue::Data;
     use objc2_app_kit::NSApplication;
     use objc2_foundation::NSTimer;
 
@@ -1809,9 +1892,9 @@ fn check_app_data(
     unsafe extern "C" {
         static NSModalPanelRunLoopMode: &'static NSString;
     }
-    let run_loop = AnyClass::get("NSRunLoop").ok_or(machines::LOCAL_APP_DATA)?;
+    let run_loop = AnyClass::get("NSRunLoop").ok_or(Data(Issue::Access))?;
     let Some(producer) = GLOBAL.begin() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut candidate = app.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1821,12 +1904,12 @@ fn check_app_data(
         .name("cw-app-data".into())
         .spawn(move || {
             let _producer = producer;
-            let checked = candidate.add_assets_while(pick.files, pick.folders, || {
+            let checked = candidate.review_assets_while(pick.files, pick.folders, || {
                 !stop.load(Ordering::Acquire) && !GLOBAL.closing()
             });
             let _ = send.send(checked.map(|()| candidate));
         })
-        .map_err(|_| machines::LOCAL_APP_DATA)?;
+        .map_err(|_| Data(Issue::Access))?;
 
     // Keep AppKit processing events. Never wait on the worker or close a nested
     // modal (e.g. a quit confirmation). Only this dialog can take its result.
@@ -1857,9 +1940,9 @@ fn check_app_data(
     };
     cancel.store(true, Ordering::Release);
     if reply == NSModalResponseOK && !GLOBAL.closing() {
-        *app = receive.try_recv().map_err(|_| machines::LOCAL_APP_DATA)??;
+        return receive.try_recv().map_err(|_| Data(Issue::Access))?.map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn app_text_box(parent: &NSView, frame: NSRect, value: &str, editable: bool, mtm: MainThreadMarker) -> Retained<NSTextView> {
@@ -1925,6 +2008,8 @@ fn confirm_local_app(
     let mut selected = preferred.unwrap_or(0);
     let mut needs_mode = false;
     let mut args = String::new();
+    // One prior frozen list, local to this approval. Never rescan on undo.
+    let mut undo = None;
     while available() {
         let count = app.assets().len();
         let list_height = if count > 4 { 120. } else { 62. };
@@ -1974,13 +2059,16 @@ fn confirm_local_app(
             add.setEnabled(count < machines::LOCAL_APP_MAX_DATA);
             if count != 0 {
                 alert.addButtonWithTitle(&NSString::from_str(app_text("Clear List", "清空列表")));
+                if undo.is_some() {
+                    alert.addButtonWithTitle(&NSString::from_str(app_text("Undo Last Add", "撤销上次添加")));
+                }
             }
             alert.runModal()
         };
-        if !available() || !matches!(reply, 1001..=1003) {
+        if !available() || !matches!(reply, 1001..=1004) {
             return None;
         }
-        // Keep the selection across Add Data, Clear List and validation retries.
+        // Keep the mode and arguments across edits and validation retries.
         selected = usize::try_from(popup_index(&picker)).ok()?;
         let mode = items.get(selected)?.0;
         let input = unsafe { editor.string() };
@@ -1994,21 +2082,36 @@ fn confirm_local_app(
         if needs_mode {
             continue;
         }
-        let result = match reply {
+        match reply {
             1001 => match app.set_arguments(&args) {
                 Ok(()) => return mode.filter(|_| available()),
-                Err(error) => Err(error),
+                Err(error) => show_error_alert(&machine_error(error)),
             },
-            1002 => match pick_app_data(app, mtm) {
-                Ok(pick) if !available() || (pick.files.is_empty() && pick.folders.is_empty()) => continue,
-                Ok(pick) => check_app_data(app, pick, mtm),
-                Err(error) => Err(error),
-            },
-            1003 => { app.clear_assets(); continue; }
+            1002 => {
+                let result = pick_app_data(app, mtm).and_then(|pick| {
+                    if !available() || (pick.files.is_empty() && pick.folders.is_empty()) {
+                        return Ok(None);
+                    }
+                    check_app_data(app, pick, mtm)
+                });
+                if !available() {
+                    return None;
+                }
+                match result {
+                    Ok(Some(candidate)) => {
+                        let previous = std::mem::replace(app, candidate);
+                        undo = (count != 0).then_some(previous);
+                    }
+                    Ok(None) => {}
+                    Err(issue) => show_error_alert(&app_data_message(issue)),
+                }
+            }
+            1003 => {
+                app.clear_assets();
+                undo = None;
+            }
+            1004 => *app = undo.take()?,
             _ => return None,
-        };
-        if let Err(error) = result && available() {
-            show_error_alert(&machine_error(error));
         }
     }
     None
@@ -2018,7 +2121,7 @@ fn change_app_library(action: Action) {
     let available = || {
         !crate::lifecycle_producers::GLOBAL.closing()
             && panel_is_visible()
-            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && *SELECTED_NAV.lock().unwrap() == NAV_WINDOWS_APPS
             && machines::snapshot().can_change_app_library()
     };
     if !available() {
@@ -2050,7 +2153,7 @@ fn choose_heaven() {
     let available = || {
         !crate::lifecycle_producers::GLOBAL.closing()
             && panel_is_visible()
-            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && *SELECTED_NAV.lock().unwrap() == NAV_WINDOWS_APPS
             && machines::snapshot().can_pick_heaven()
     };
     if !available() {
@@ -2100,7 +2203,7 @@ fn choose_local_app() {
         let current = machines::snapshot();
         !crate::lifecycle_producers::GLOBAL.closing()
             && panel_is_visible()
-            && *SELECTED_NAV.lock().unwrap() == NAV_MACHINES
+            && *SELECTED_NAV.lock().unwrap() == NAV_WINDOWS_APPS
             && current.local_modes == installed
             && modes.iter().all(|&mode| current.can_pick_app(mode))
     };
@@ -2130,8 +2233,20 @@ fn choose_local_app() {
 pub(super) fn refresh() {
     send(Request::Refresh);
 }
-pub(super) fn inspect() {
-    send(Request::Inspect);
+pub(super) fn reload_apps() {
+    change_app_library(Action::ReloadAppLibrary);
+}
+
+pub(super) fn inspect_page(nav: usize) {
+    match nav {
+        NAV_MACHINES => send(Request::Inspect),
+        NAV_WINDOWS_APPS => {
+            // A Proton library is independent of any registered VM or helper.
+            // Opening this page never opens a picker or starts a guest.
+            let _ = machines::app_library(machines::AppLibrary::Reload);
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn dispatch(tag: usize) {

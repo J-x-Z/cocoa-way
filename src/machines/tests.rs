@@ -74,7 +74,7 @@ fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
     ] {
         view.begin_local(LocalTarget::X64(mode), Arc::default());
         view.finish_preview(Err(io::Error::other(raw)));
-        assert_eq!(view.error.as_deref(), Some(expected));
+        assert_eq!(view.local_app_error.as_deref(), Some(expected));
         assert_ne!(tr_for(Language::SimplifiedChinese, expected), expected);
         assert!(!view.summary(true).to_string().contains(expected));
         assert!(view.can_pick_app(mode));
@@ -82,7 +82,7 @@ fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
     view.begin_local(LocalTarget::X64(mode), Arc::default());
     let unsafe_message = format!("{shutdown}\n/private/game.exe");
     view.finish_preview(Err(io::Error::other(unsafe_message)));
-    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
     assert!(!view.summary(true).to_string().contains("private"));
 }
 
@@ -215,11 +215,11 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     assert!(take_finished(&mut owned, &old).is_none());
     view.stop_local(&old, || panic!("an old button reached a later session"));
     view.stop_local(&current, || Err(io::Error::other("/private/app.exe")));
-    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_STOP_FAILED));
+    assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_STOP_FAILED));
     assert_eq!(view.summary(true)[key]["state"], "active");
     view.stop_local(&current, || Ok(()));
     view.stop_local(&current, || panic!("duplicate stop"));
-    assert!(view.error.is_none() && view.needs_quit_confirmation());
+    assert!(view.local_app_error.is_none() && view.needs_quit_confirmation());
     assert!(!view.can_pick_app(mode));
     assert_eq!(view.summary(true)[key]["state"], "stopping");
     assert!(take_finished(&mut owned, &current).is_some());
@@ -237,7 +237,7 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     );
     view.begin_local(LocalTarget::X64(DX12_PREVIEW), Arc::default());
     view.finish_preview(Ok(Played::LocalApp(stats)));
-    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
     assert_eq!(view.summary(true)["local_dx12_preview"]["state"], "ready");
     assert_eq!(view.summary(true)["local_dx12_session"]["state"], "ready");
 }
@@ -311,7 +311,7 @@ fn heaven_uses_its_own_kit_and_result_but_shares_session_exclusion() {
     view.finish_preview(Ok(Played::LocalApp(stats)));
     view.begin_local(target, Arc::default());
     view.finish_preview(Ok(Played::LocalApp(session_stats(true))));
-    assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
+    assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
     assert_eq!(view.heaven, Some(Preview::Ready));
     assert_eq!(view.summary(true)["local_dx11_session"]["state"], "finished");
     view.set_heaven(false);
@@ -2198,6 +2198,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         app_library_selected: false,
         app_library_error: None,
         app_storage_error: None,
+        local_app_error: Some("private Windows app failure".into()),
         local_apps: [None, None],
         local_modes: Default::default(),
         heaven: None,

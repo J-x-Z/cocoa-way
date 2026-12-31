@@ -115,6 +115,7 @@ const NAV_ACTIVITY: usize = 7;
 const NAV_COMMANDS: usize = 8;
 const NAV_RUNNING: usize = 9;
 const NAV_MACHINES: usize = 10;
+const NAV_WINDOWS_APPS: usize = 11;
 
 const PANEL_MIN_WIDTH: f64 = 1000.0;
 const PANEL_MIN_HEIGHT: f64 = 568.0;
@@ -126,6 +127,7 @@ pub enum PanelPage {
     Applications,
     Displays,
     Machines,
+    WindowsApps,
     Diagnostics,
 }
 
@@ -4886,9 +4888,11 @@ declare_class!(
 
         #[method(reloadContainerMode:)]
         fn reload_container_mode(&self, _sender: &AnyObject) {
-            if *SELECTED_NAV.lock().unwrap() == NAV_MACHINES {
-                machine_page::refresh();
-                return;
+            let nav = *SELECTED_NAV.lock().unwrap();
+            match nav {
+                NAV_MACHINES => return machine_page::refresh(),
+                NAV_WINDOWS_APPS => return machine_page::reload_apps(),
+                _ => {}
             }
             invalidate_ui_command_cache();
             request_selected_runtime_container_details();
@@ -5644,9 +5648,7 @@ declare_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             let selected = tag.max(0) as usize;
             *SELECTED_NAV.lock().unwrap() = selected;
-            if selected == NAV_MACHINES {
-                machine_page::inspect();
-            }
+            machine_page::inspect_page(selected);
             if !matches!(selected, NAV_SESSIONS | NAV_RUNNING) {
                 *SELECTED_SESSION.lock().unwrap() = None;
             }
@@ -5706,6 +5708,7 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
         PanelPage::Applications => NAV_SESSIONS,
         PanelPage::Displays => NAV_DISPLAYS,
         PanelPage::Machines => NAV_MACHINES,
+        PanelPage::WindowsApps => NAV_WINDOWS_APPS,
         PanelPage::Diagnostics => NAV_ACTIVITY,
     };
     if *SELECTED_NAV.lock().unwrap() != nav {
@@ -5717,14 +5720,13 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
         *DETAIL_SCROLL_VIEW.lock().unwrap() = None;
         *SELECTED_NAV.lock().unwrap() = nav;
     }
-    if nav == NAV_MACHINES {
-        machine_page::inspect();
-    }
+    machine_page::inspect_page(nav);
     show(sender, mtm);
 }
 
 pub(crate) fn machines_changed() {
-    if *SELECTED_NAV.lock().unwrap() == NAV_MACHINES && panel_is_visible() {
+    let nav = *SELECTED_NAV.lock().unwrap();
+    if matches!(nav, NAV_MACHINES | NAV_WINDOWS_APPS) && panel_is_visible() {
         unsafe {
             refresh_window_without_focus();
         }
@@ -5880,8 +5882,8 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     let handler = unsafe { ensure_handler() };
     let selected_nav = *SELECTED_NAV.lock().unwrap();
 
-    if selected_nav == NAV_MACHINES {
-        machine_page::install(window, sessions.len(), handler, mtm);
+    if matches!(selected_nav, NAV_MACHINES | NAV_WINDOWS_APPS) {
+        machine_page::install(window, sessions.len(), selected_nav, handler, mtm);
         return;
     }
     schedule_automatic_profile_validation(&sessions);
@@ -12073,6 +12075,7 @@ fn nav_title(index: usize) -> &'static str {
         NAV_VOLUMES => "Volumes",
         NAV_DISPLAYS => "Displays",
         NAV_MACHINES => "Virtual Machines",
+        NAV_WINDOWS_APPS => "Windows Apps",
         NAV_APPLE_CONTAINER => "Apple Container",
         NAV_DOCKER => "Docker-compatible",
         NAV_ORBSTACK => "OrbStack",

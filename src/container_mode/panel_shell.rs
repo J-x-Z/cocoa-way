@@ -46,6 +46,7 @@ pub(super) fn split(nav: usize) -> bool {
         nav,
         NAV_DISPLAYS
             | NAV_MACHINES
+            | NAV_WINDOWS_APPS
             | NAV_APPLE_CONTAINER
             | NAV_DOCKER
             | NAV_ORBSTACK
@@ -518,6 +519,7 @@ fn sidebar(
             &[
                 (NAV_SESSIONS, "square.grid.2x2"),
                 (NAV_RUNNING, "play.circle"),
+                (NAV_WINDOWS_APPS, "gamecontroller"),
             ][..],
         ),
         (
@@ -670,7 +672,27 @@ impl WidePage {
             ui::constrain(&footer, edge, Some((&main, edge)), 0.0);
         }
         ui::constrain(&footer, Attribute::Height, None, FOOTER_HEIGHT);
-        if nav == NAV_MACHINES {
+        if nav == NAV_WINDOWS_APPS {
+            let view = crate::machines::snapshot();
+            let availability = |mode: crate::machines::LocalModes| {
+                tr(if view.working {
+                    "Checking"
+                } else if (mode.session || mode.preview) && view.app_storage_error.is_none() {
+                    "Ready"
+                } else {
+                    "Unavailable"
+                }).into_owned()
+            };
+            let grid = summary_grid(
+                [
+                    ("Host architecture", crate::machines::architecture().to_owned()),
+                    ("DX11 · x64", availability(view.local_modes[0])),
+                    ("DX12 · x64", availability(view.local_modes[1])),
+                ],
+                mtm,
+            );
+            attach_footer(&footer, &grid);
+        } else if nav == NAV_MACHINES {
             let view = crate::machines::snapshot();
             let count = |state| {
                 view.rows

@@ -356,11 +356,12 @@ fn queue_panel_command(page: Option<&str>, sender: &Sender<CompositorMessage>) -
         "applications" => container_mode::PanelPage::Applications,
         "displays" => container_mode::PanelPage::Displays,
         "machines" => container_mode::PanelPage::Machines,
+        "windows-apps" => container_mode::PanelPage::WindowsApps,
         "diagnostics" => container_mode::PanelPage::Diagnostics,
         _ => {
             return ControlResponse::failure(
                 "open-panel",
-                "page must be applications, displays, machines, or diagnostics",
+                "page must be applications, displays, machines, windows-apps, or diagnostics",
             );
         }
     };
@@ -1116,7 +1117,7 @@ mod tests {
     #[test]
     fn panel_requests_queue_only_allowlisted_nonmodal_pages() {
         let (sender, receiver) = crate::event_loop_signal::channel_with_waker(|| {});
-        for page in ["applications", "displays", "machines", "diagnostics"] {
+        for page in ["applications", "displays", "machines", "windows-apps", "diagnostics"] {
             let response = queue_panel_command(Some(page), &sender);
             assert!(response.ok);
             assert_eq!(response.data["accepted"], true);

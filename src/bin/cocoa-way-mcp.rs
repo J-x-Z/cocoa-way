@@ -494,9 +494,9 @@ fn control_tools() -> Vec<Value> {
     let mut catalog = vec![action_tool(
         "cocoa_way_open_panel",
         "Open Cocoa-Way panel",
-        "Queue opening an applications, displays, machines, or diagnostics panel. Opening a panel never boots a virtual machine. Queue acceptance is not completion or success.",
+        "Open applications, displays, machines, windows-apps (offline Proton library and local EXE picker), or diagnostics. No machine or app is started and no files are selected. Queue acceptance is not completion or success.",
         json!({"type": "object", "properties": {
-            "page": {"type": "string", "enum": ["applications", "displays", "machines", "diagnostics"], "default": "applications"}
+            "page": {"type": "string", "enum": ["applications", "displays", "machines", "windows-apps", "diagnostics"], "default": "applications"}
         }, "additionalProperties": false}),
     )];
     for (name, title, description) in [
@@ -892,7 +892,7 @@ fn onboarding(arguments: &Value, socket: &Path) -> Result<Value, String> {
             "inventory":control_data(socket,"machines")?,
             "next_steps":[
                 "Open Virtual Machines from the Cocoa-Way menu. Reload for host limits and errors. No container runtime or Waypipe is needed.",
-                "For a trusted standalone x64 EXE call cocoa_way_app_preview without arguments. The owner selects preview or session, a file and graphics API locally. Never send paths, files or arguments to MCP.",
+                "For a trusted standalone x64 EXE call cocoa_way_app_preview without arguments. The owner selects preview or session, a file and graphics API locally in Windows Apps (page: windows-apps). Never send paths, files or arguments to MCP.",
                 "For Scene12, Sopwith or LibreQuake call cocoa_way_game_preview. Only the local panel or CLI can launch. The optional prewarmed Windows window is for interactive play only. The LibreQuake x64 sustain check requires its own kit. Sopwith via Proton is a scripted check only.",
                 "LibreQuake x64 checks FTEPayload3, FTEPayload2, FTEVenus, then FTEJournal. Each installed kit needs its own matching play and QA entries. Repair an incomplete kit before launching.",
                 "Call cocoa_way_machine_plan. Use an EFI Linux ISO for host_arch, a compatible macOS restore IPSW on Apple silicon, or a matching Windows ISO or bootable FAT32 setup disk (.raw) for an experimental offline QEMU profile. Do not select an existing system disk or OCI archive.",
@@ -1380,6 +1380,9 @@ mod tests {
         let app = query("cocoa_way_app_preview", json!({})).unwrap();
         assert_eq!(app["library"]["storage"], "not_checked");
         assert_eq!(app["graphics_hint"]["mcp_reads_files"], false);
+        assert_eq!(app["panel"]["page"], "windows-apps");
+        assert_eq!(app["panel"]["requires_registered_vm"], false);
+        assert_eq!(app["panel"]["local_approval_required"], true);
         assert_eq!(app["graphics_hint"]["auto_run"], false);
         for key in ["vm_started", "network", "mcp_can_launch", "payload_verified", "persistent_disk"] {
             assert_eq!(app[key], false);
@@ -1896,6 +1899,18 @@ mod tests {
         ] {
             assert!(query(bad, true).is_err());
         }
+    }
+
+    #[test]
+    fn windows_apps_panel_requires_control_and_never_accepts_a_path() {
+        let name = "cocoa_way_open_panel";
+        assert!(!tools(false).iter().any(|tool| tool["name"] == name));
+        let panel = tools(true).into_iter().find(|tool| tool["name"] == name).unwrap();
+        let schema = &panel["inputSchema"];
+        assert!(validate_arguments(&json!({"page":"windows-apps"}), schema, name).is_ok());
+        assert!(validate_arguments(
+            &json!({"page":"windows-apps", "path":"demo.exe"}), schema, name,
+        ).is_err());
     }
 
     #[test]

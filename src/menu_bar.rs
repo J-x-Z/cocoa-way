@@ -144,6 +144,11 @@ declare_class!(
             open_panel(crate::container_mode::PanelPage::Machines);
         }
 
+        #[method(openWindowsApps:)]
+        fn open_windows_apps(&self, _sender: &AnyObject) {
+            open_panel(crate::container_mode::PanelPage::WindowsApps);
+        }
+
         #[method(machineShortcut:)]
         fn machine_shortcut(&self,sender:&AnyObject){
             let tag:isize=unsafe{msg_send![sender,tag]};
@@ -756,6 +761,12 @@ pub fn setup_menu(
             &handler,
             mtm,
         ));
+        container_menu.addItem(&action_item(
+            &tr("Windows Apps..."),
+            sel!(openWindowsApps:),
+            &handler,
+            mtm,
+        ));
         container_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         if container_sessions.is_empty() {
@@ -974,6 +985,7 @@ unsafe fn install_status_menu(
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     for (title, action) in [
         ("Applications...", sel!(openApplications:)),
+        ("Windows Apps...", sel!(openWindowsApps:)),
         ("Connect to Machine...", sel!(quickConnect:)),
         ("New Display Window", sel!(newDisplayWindow:)),
         ("Displays...", sel!(openDisplays:)),

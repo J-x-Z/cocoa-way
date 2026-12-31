@@ -68,19 +68,19 @@ pub(crate) fn app_preview(
         None if matched => ("entry_matched", "not_checked",
             "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example."),
         None if selected => ("selected_unavailable", "not_checked",
-            "Selected app runtime unavailable or incompatible. Reconnect the external drive or select a matching folder in Virtual Machines. Reset to check beside the app. No fallback was started."),
+            "Selected app runtime unavailable or incompatible. Reconnect the external drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
         None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
             "Local Windows x64 apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
         None if paired.is_some() => ("paired_unavailable", "not_checked",
-            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on the original external APFS drive, or select it in Virtual Machines."),
+            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on the original external APFS drive, or select it in Windows Apps."),
         None => ("no_entry", "not_checked",
-            "No matching offline Proton runtime. Select a prepared runtime folder on the external APFS drive in Virtual Machines or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
+            "No matching offline Proton runtime. Select a prepared runtime folder on the external APFS drive in Windows Apps or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
     };
     let mut next = advice.to_owned();
     if suggest && x64 {
-        next.push_str(" Select the EXE locally in Virtual Machines. Add data files or subfolders (up to 2,047 files, 8 GiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. Up to 64 large ordinary data files use read-only snapshots. The rest, including the EXE and SDL, must fit in 512 MiB. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
+        next.push_str(" Select the EXE locally in Windows Apps. Add data files or subfolders (up to 2,047 files, 8 GiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. Up to 64 large ordinary data files use read-only snapshots. The rest, including the EXE and SDL, must fit in 512 MiB. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
     } else if suggest {
-        next.push_str(" Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Virtual Machines. The owner starts it locally.");
+        next.push_str(" Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Windows Apps. The owner starts it locally.");
     }
     let sdl: Value = serde_json::from_str(include_str!("../native/guest/proton/sdl_pins.json"))
         .expect("bundled SDL inventory");
@@ -108,11 +108,12 @@ pub(crate) fn app_preview(
             }
         },
         "vm_started":false, "payload_verified":false, "mcp_can_launch":false,
+        "panel":{"page":"windows-apps","command":"cocoa-wayctl open-panel windows-apps","requires_registered_vm":false,"local_approval_required":true},
         "network":false, "persistent_disk":false, "audio":false, "max_seconds":78,
         "rx_to_presented":"Optional app-run result: host receipt to reported presentation of distinct frames in ns (P50/P95/P99). Not input latency. Check samples and truncated; missing means unavailable.",
         "observed_cadence":"Optional session result for a single root: first positive presentation of each distinct source frame, including startup. Average and 1% low are in millifps (divide by 1000). Low uses the slowest 1% of intervals, with at least 100 intervals. Not guest FPS or a benchmark score.",
         "max_data_files":2047, "max_total_bytes":8589934592_u64,
-        "panel_stop":"Stop also cancels file preparation in Virtual Machines, for both previews and sessions. Wait for cleanup before restarting.",
+        "panel_stop":"Stop also cancels file preparation in Windows Apps, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,
         "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
         "session":{
