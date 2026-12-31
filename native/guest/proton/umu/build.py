@@ -35,7 +35,7 @@ DLLS = {
 # Include dynamically loaded services and delayed imports. Input, audio and
 # Wayland drivers belong to the separate guest add-on, never the base kit.
 WINDOWS = set("""
-actxprxy.dll advapi32.dll advpack.dll apisetschema.dll bcrypt.dll bcryptprimitives.dll
+actxprxy.dll advapi32.dll advpack.dll apisetschema.dll avrt.dll bcrypt.dll bcryptprimitives.dll
 cabinet.dll cfgmgr32.dll cmd.exe combase.dll comctl32.dll comdlg32.dll coml2.dll compstui.dll
 conhost.exe crypt32.dll cryptbase.dll cryptnet.dll cryptsp.dll cryptui.dll d2d1.dll
 d3d10_1.dll d3d10core.dll d3d11.dll d3dcompiler_47.dll dbghelp.dll dhcpcsvc.dll dinput.dll
@@ -49,11 +49,11 @@ ntoskrnl.exe ole32.dll oleacc.dll oleaut32.dll olepro32.dll opengl32.dll plugpla
 powrprof.dll profapi.dll propsys.dll reg.exe regsvr32.exe rpcrt4.dll rpcss.exe rsaenh.dll
 rundll32.exe samlib.dll sechost.dll secur32.dll services.exe setupapi.dll shcore.dll
 shdocvw.dll shell32.dll shfolder.dll shlwapi.dll spoolss.dll spoolsv.exe start.exe stdole2.tlb
-stdole32.tlb svchost.exe ucrtbase.dll url.dll urlmon.dll user32.dll userenv.dll uxtheme.dll
+stdole32.tlb svchost.exe ucrtbase.dll uiautomationcore.dll url.dll urlmon.dll user32.dll userenv.dll uxtheme.dll
 vcruntime140.dll version.dll vulkan-1.dll wbemprox.dll wevtsvc.dll win32u.dll
 windows.storage.dll windowscodecs.dll wineboot.exe winebus.sys wined3d.dll winedevice.exe
 winevulkan.dll winhttp.dll wininet.dll winmm.dll winspool.drv winsta.dll wintrust.dll
-winusb.dll wldap32.dll wow64.dll wow64win.dll ws2_32.dll wtsapi32.dll xmllite.dll xtajit64.dll
+winusb.dll wldap32.dll wow64.dll wow64win.dll ws2_32.dll wsock32.dll wtsapi32.dll xmllite.dll xtajit64.dll
 """.split())
 SO = set("""
 wine wine-preloader ntdll.so win32u.so mountmgr.so nsiproxy.so bcrypt.so
@@ -309,7 +309,7 @@ def base_files(paths, manifest, seen):
                 with gzip.GzipFile(fileobj=f, mode="rb") as source:
                     collect(files, source, UMU + "/", runtime)
                 check((len(files) - before[0], sum(map(len, files.values())) - before[1])
-                      == (394, 219643394) and sum(n.startswith(PFX) for n in files) == 94,
+                      == (397, 222461442) and sum(n.startswith(PFX) for n in files) == 94,
                       "unexpected ARM64 release subset")
             elif name == UMU + ".sha512sum":
                 check(f.read().split() == [pins[UMU + ".tar.gz"]["sha512"].encode(),

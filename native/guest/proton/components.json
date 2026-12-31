@@ -6,7 +6,7 @@
     "runtime/g0-initramfs.img": [21501285, "86de2c15a1f7023c31442ff1838512cd6dd7bed5e66f4eb05e9fc1b763b24995"],
     "runtime/g2-host": [961696, "42e2c70afd6a7bff8b9b117b56d98edba8a775edc14f75002ca0caacff81369b"],
     "runtime/guest-inputs/.build/metal-vz-graphics-app-fte-ready-a1/cocoa-way-bridge": [7082160, "474a76fd329d455d4d297cfc3ed3bc46bc9d6f8a20f9f85acb7152f05c26c941"],
-    "runtime/guest-inputs/Ready/cw-proton-aarch64.tar.zst": [46356568, "46d50e9d4ef56486d05fe99342e01a9876eadc82f10a72e32579aef908fa7c98"],
+    "runtime/guest-inputs/Ready/cw-proton-aarch64.tar.zst": [46576396, "7b584c10be3b0ec7f85e20cad92df8f99f53ba275e93ffe4bf66179fcedba3bc"],
     "runtime/libvirglrenderer.1.dylib": [2606808, "be1d75a8772080dcfc5b4c94b755a51653479fff56adb47d98d44d839b86acec"],
     "runtime/provider/libvulkan.dylib": [10974064, "74c8b777f935ecafb87685bf1de37a95d4cf3cd0fc33a03e8cef3dd8f3ec2447"]
   },
