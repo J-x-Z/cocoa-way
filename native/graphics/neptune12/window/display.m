@@ -24,6 +24,7 @@ enum { DisplaySlots=2, AttachAttempts=4 };
     struct cwn_notice pending;
     CWFrameLedger frames;
     uint64_t streamLimit;
+    CFTimeInterval retryUntil;
     id<CAMetalDrawable> ready;
     bool fetching, closing, sealed, failed, stopping, rebind;
 }
@@ -44,6 +45,14 @@ void cwn_display_reserve_next(cwn_display *display, uint64_t fixed_frames)
 
 static void request_frame(CWNDisplay *s);
 
+/* Under the ledger lock. One retry for the whole fetch, including attachment,
+ * all priming attempts and resize. Never restart the guest's 5 s Present wait. */
+static void begin_fetch(CWNDisplay *s)
+{
+    s->fetching=true;
+    s->retryUntil=CACurrentMediaTime()+3.0;
+}
+
 /* Under the ledger lock. Both watch and receipt can be first; whichever
  * observes free credits starts at most one asynchronous drawable request. */
 static bool available(CWNDisplay *s, enum cwn_edge edge)
@@ -55,7 +64,7 @@ static bool available(CWNDisplay *s, enum cwn_edge edge)
     case CWN_FRAME: {
         uint32_t gate=cw_frame_gate_v1(&s->frames,s->streamLimit,s->fetching,s->ready!=nil);
         if (gate==CW_GATE_FETCH) {
-            s->fetching=true;
+            begin_fetch(s);
             request_frame(s);
         }
         return gate==CW_GATE_PRODUCE;
@@ -169,30 +178,82 @@ static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> device)
     return [device newRenderPipelineStateWithDescriptor:d error:NULL];
 }
 
-static id<CAMetalDrawable> next_frame(CWNDisplay *s)
+typedef void (^CWNFrameReady)(CWNDisplay *,id<CAMetalDrawable>);
+
+static const CFTimeInterval DrawableWaitReserve=1.0;
+
+/* While fetching, neither drain nor a new generation can pass. Consuming
+ * retryUntil does not release the ticket or signal a waiting producer. */
+static bool fetch_open_locked(CWNDisplay *s)
 {
-    id<CAMetalDrawable> frame=[s->layer nextDrawable];
+    return s->fetching && !s->ready && !s->failed && !s->stopping && !s->closing && !s->sealed;
+}
+
+static bool retry_current(CWNDisplay *s, CFTimeInterval deadline, CFTimeInterval reserve)
+{
+    os_unfair_lock_lock(&s->lock);
+    bool current=fetch_open_locked(s) && !s->retryUntil;
+    os_unfair_lock_unlock(&s->lock);
+    return current && CACurrentMediaTime()+reserve<deadline;
+}
+
+/* Runs only on fetch. Keep the same ticket outstanding while Metal has no
+ * drawable; a non-nil drawable failing any check is never retryable. */
+static void next_frame(CWNDisplay *s, CFTimeInterval deadline, CWNFrameReady deliver)
+{
+    if (!active(s)) return;
+    CAMetalLayer *layer=s->layer;
+    if (deadline && !retry_current(s,deadline,DrawableWaitReserve)) {
+        deliver(s,nil);
+        return;
+    }
+    id<CAMetalDrawable> frame=[layer nextDrawable];
+    if (!frame && !deadline && layer.allowsNextDrawableTimeout && s->pipeline.device &&
+        layer.device==s->pipeline.device && layer.pixelFormat==MTLPixelFormatBGRA8Unorm &&
+        layer.drawableSize.width>0 && layer.drawableSize.height>0) {
+        os_unfair_lock_lock(&s->lock);
+        CFTimeInterval until=s->retryUntil;
+        bool retry=fetch_open_locked(s) && CACurrentMediaTime()+DrawableWaitReserve<until;
+        if (retry) s->retryUntil=0;
+        os_unfair_lock_unlock(&s->lock);
+        if (retry) {
+            __weak CWNDisplay *weak=s;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_MSEC),s->fetch,^{
+                @autoreleasepool {
+                    CWNDisplay *live=weak;
+                    if (live) next_frame(live,until,deliver);
+                }
+            });
+            return;
+        }
+    }
     id<MTLTexture> t=frame.texture;
     if (!frame || frame.layer!=s->layer || t.device!=s->pipeline.device ||
         t.width!=s->layer.drawableSize.width || t.height!=s->layer.drawableSize.height ||
-        t.pixelFormat!=MTLPixelFormatBGRA8Unorm || t.sampleCount!=1) return nil;
-    return frame;
+        t.pixelFormat!=MTLPixelFormatBGRA8Unorm || t.sampleCount!=1 ||
+        (deadline && !retry_current(s,deadline,0))) frame=nil;
+    deliver(s,frame);
 }
 
-static void request_frame(CWNDisplay *s)
+static void fetch_frame(CWNDisplay *s, CWNFrameReady deliver)
 {
     dispatch_async(s->fetch,^{ @autoreleasepool {
-        if (!active(s)) return;
-        id<CAMetalDrawable> frame=next_frame(s);
+        next_frame(s,0,deliver);
+    }});
+}
+
+static void request_frame(CWNDisplay *display)
+{
+    fetch_frame(display,^(CWNDisplay *s,id<CAMetalDrawable> frame) {
         os_unfair_lock_lock(&s->lock);
         if (!s->stopping) {
-            if (!frame || !s->fetching || s->ready) s->failed=true;
-            else if (!s->failed) s->ready=frame;
+            if (!frame || !fetch_open_locked(s)) s->failed=true;
+            else s->ready=frame;
             s->fetching=false;
             progress(s);
         }
         os_unfair_lock_unlock(&s->lock);
-    }});
+    });
 }
 
 /* Only after a full drain. The ring keeps the fetch ticket while the
@@ -219,15 +280,14 @@ static void resize_frame(CWNDisplay *s, CGSize size)
 
 /* Prime only the new layer, never the borrowed CWSI queue or source. No
  * application drawable is replayed, even if its presentedTime is zero. */
-static void prime(CWNDisplay *s, id<MTLCommandQueue> previous, unsigned remaining)
+static void prime(CWNDisplay *display, id<MTLCommandQueue> previous, unsigned remaining)
 {
-    dispatch_async(s->fetch,^{ @autoreleasepool {
+    fetch_frame(display,^(CWNDisplay *s,id<CAMetalDrawable> bg) {
         if (!active(s)) return;
+        if (!bg) { fail(s); return; }
         id<MTLCommandQueue> queue=previous ?: [s->pipeline.device newCommandQueueWithMaxCommandBufferCount:1];
-        id<CAMetalDrawable> bg=next_frame(s);
-        if (!active(s)) return;
         id<MTLCommandBuffer> cb=[queue commandBuffer];
-        if (!bg || !cb) { fail(s); return; }
+        if (!cb) { fail(s); return; }
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture=bg.texture;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -267,7 +327,7 @@ static void prime(CWNDisplay *s, id<MTLCommandQueue> previous, unsigned remainin
         }];
         [cb presentDrawable:bg];
         [cb commit];
-    }});
+    });
 }
 
 @implementation CWNDisplay
@@ -489,7 +549,8 @@ int cwn_display_offer(void *user, cwsi_image *image, const cwsi_view *v, unsigne
                 resize=changed && (src.width!=s->layer.drawableSize.width ||
                                    src.height!=s->layer.drawableSize.height);
                 s->frames.generation=v->generation;
-                fetch=s->fetching=true;
+                begin_fetch(s);
+                fetch=true;
             }
         }
         os_unfair_lock_unlock(&s->lock);
