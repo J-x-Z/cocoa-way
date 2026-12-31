@@ -228,7 +228,7 @@ fn viewer_kit() -> Value {
     let mut kit = json!({
         "build":"python3 -B scripts/build-surface-kit.py",
         "default":false, "installed":false, "automatic_launch":false,
-        "requirements":"Source build on Apple silicon, macOS 14+, Metal. Use the matched worker and viewer in the printed kit directory, not the installed helper.",
+        "requirements":"Source kit only: Apple silicon, macOS 14+, Metal, an external checkout with 302 GiB free, cached dependencies and nightly Rust with the aarch64-unknown-linux-musl target. Use the matched worker and viewer in the printed kit directory. The VM preview already includes a kit.",
         "host":"cocoa-way-vm --run ABS_BUNDLE ID [--linux-rosetta] --surface-viewer",
         "on_demand":"Optional: append --on-demand after clipboard options and before --audio-output. One drawable worker per window, two drawables, VSync on. Omit to use the display link.",
         "lifetime":"Only a prepared, stopped Linux machine. Keep worker stdin open. One viewer per grant on guest request. Use show for the console. Not combined with installers.",
