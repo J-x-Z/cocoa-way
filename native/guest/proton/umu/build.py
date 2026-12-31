@@ -1,7 +1,7 @@
 """Offline ARM64 UMU 11 kit. Python 3.14+ (stdlib with compression.zstd).
 
-Put the original files named by sources.json in --inputs. --dxvk can point
-to the original Ubuntu amd64 .deb separately. --output is a private directory.
+Use --inputs for files named by sources.json, or map original local files
+individually with --input. --output is a private directory.
 Nothing from the inputs is executed or extracted onto the build filesystem.
 """
 import argparse
@@ -78,11 +78,15 @@ def stamp(st):
 
 
 @contextmanager
-def verified(path, pin):
+def verified(path, pin, *, seen=None):
     check(path.resolve(strict=True) == path, f"non-canonical input: {path.name}")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         st = os.fstat(f.fileno())
         check(stat.S_ISREG(st.st_mode) and st.st_size == pin["bytes"], f"bad input: {path.name}")
+        if seen is not None:
+            identity = st.st_dev, st.st_ino
+            check(identity not in seen, f"reused source file: {path.name}")
+            seen.add(identity)
         hashes = {k: hashlib.new(k) for k in ("sha256", "sha512") if k in pin}
         while chunk := f.read(1 << 20):
             for h in hashes.values():
@@ -268,18 +272,38 @@ def inspect(files):
                 check(lib in libs, f"{name}: missing guest library {lib}")
 
 
-def base_files(inputs, manifest):
-    pins = manifest["inputs"]
+def input_paths(pins, inputs, dxvk, mappings):
     expected = {"COPYING.LIB", "LICENSE.DXVK", "LICENSE.FEX", "LICENSE.proton",
                 "filelock.py", "proton", UMU + ".tar.gz", UMU + ".sha512sum", DXVK,
                 "libfontconfig1.deb", "libfreetype6.deb", "libpng16-16t64.deb", "libunwind8.deb",
                 "libpython3.12-minimal.deb", "python3.12-minimal.deb", "libpython3.12-stdlib.deb"}
     check(pins.keys() == expected, "wrong source list")
+    # Only change where bytes are read. The original manifest is packed verbatim
+    # in canonical form and remains the sole authority for names and digests.
+    paths = {}
+    if dxvk is not None:
+        mappings = (*mappings, f"{DXVK}={dxvk}")
+    for item in mappings:
+        name, sep, path = item.partition("=")
+        check(name and sep and path, "expected --input LOGICAL=PATH")
+        check(name in pins, f"unknown input name: {name}")
+        check(name not in paths, f"duplicate input mapping: {name}")
+        paths[name] = Path(path).absolute()
+    for name in pins:
+        if name not in paths:
+            check(inputs is not None, f"missing input: {name} (use --inputs or --input)")
+            paths[name] = inputs / name
+    check(len(set(paths.values())) == len(paths), "multiple inputs use the same path")
+    return paths
+
+
+def base_files(paths, manifest, seen):
     files = {"sources.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()}
+    pins = manifest["inputs"]
     for name, pin in pins.items():
         if name == DXVK:
             continue
-        with verified(inputs / name, pin) as f:
+        with verified(paths[name], pin, seen=seen) as f:
             if name == UMU + ".tar.gz":
                 before = len(files), sum(map(len, files.values()))
                 with gzip.GzipFile(fileobj=f, mode="rb") as source:
@@ -307,19 +331,21 @@ def base_files(inputs, manifest):
     return files
 
 
-def assemble(inputs, dxvk):
+def assemble(inputs, dxvk=None, *, mappings=()):
     manifest = json.loads(Path(__file__).with_name("sources.json").read_bytes())
+    paths = input_paths(manifest["inputs"], inputs, dxvk, mappings)
+    seen = set()
     # Non-hybrid DXVK 2.6 is a separate dependency of the x64 guest entry.
     # UMU's own ARM64EC DXVK cannot substitute for either of these files.
     files = {}
-    with verified(dxvk, manifest["inputs"][DXVK]) as f, deb_data(f.read()) as source:
+    with verified(paths[DXVK], manifest["inputs"][DXVK], seen=seen) as f, deb_data(f.read()) as source:
         collect(files, source, "", lambda n: support("dxvk-wine64", n))
     check(hashlib.sha256(files["notices/dxvk-wine64"]).hexdigest() ==
           "026f6384c140a69eddbdb0e16e8a9913e9fa705628389ef1735fba89bb2fc2a5",
           "wrong DXVK copyright")
     for dll, pin in DLLS.items():
         check(hashlib.sha256(files["dxvk26/" + dll]).hexdigest() == pin, "wrong DXVK " + dll)
-    files.update(base_files(inputs, manifest))
+    files.update(base_files(paths, manifest, seen))
     inspect(files)
     return files
 
@@ -375,12 +401,20 @@ def publish(directory, files):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--inputs", type=Path, required=True, help="local sources.json input directory")
-    parser.add_argument("--dxvk", type=Path, help="original dxvk-wine64 2.6+ds-1 amd64 deb")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog="Example: --inputs raw --input LICENSE.FEX=fex/LICENSE "
+                                            "--input LICENSE.DXVK=dxvk/LICENSE --output out")
+    parser.add_argument("--inputs", type=Path, action="append", default=[], metavar="DIR",
+                        help="directory for unmapped inputs (omit only if all are mapped)")
+    parser.add_argument("--input", action="append", default=[], metavar="LOGICAL=PATH",
+                        help="map one sources.json input to a local file; repeat for different names")
+    parser.add_argument("--dxvk", action="append", default=[], metavar="PATH",
+                        help="alias for --input dxvk-wine64.deb=PATH (original Ubuntu amd64 deb)")
     parser.add_argument("--output", type=Path, required=True, help="existing private 0700 directory")
     args = parser.parse_args()
-    inputs, out = args.inputs.absolute(), args.output.absolute()
+    check(len(args.inputs) <= 1 and len(args.dxvk) <= 1, "use --inputs and --dxvk at most once each")
+    inputs = args.inputs[0].absolute() if args.inputs else None
+    out = args.output.absolute()
     check(out.resolve(strict=True) == out, "non-canonical output directory")
     directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -388,7 +422,7 @@ def main():
         check(st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700,
               "expected private 0700 output directory")
         check(not os.path.lexists(out / NAME), "output already exists")
-        files = assemble(inputs, args.dxvk.absolute() if args.dxvk else inputs / DXVK)
+        files = assemble(inputs, args.dxvk[0] if args.dxvk else None, mappings=args.input)
         size, digest = publish(directory, files)
         print(f"{NAME} {size} {digest}")
     finally:
