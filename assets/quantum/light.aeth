@@ -1,0 +1,63 @@
+// Offline identity light, AetherLang 0.4.1. Like glass/field.aeth, each
+// sample starts from a fresh pure state; no shot noise or frame history.
+use quantum::{Complex64,QuantumState,QuantumGate,quantum_apply,Q_RY,Q_CX,Q_RZ,Q_RX};
+use quantum_pauli::{PauliTerm,quantum_observe};
+use result::Result;
+extern "C" {
+    fn cos(x:f64)->f64;
+    fn sqrt(x:f64)->f64;
+    fn puts(line:*u8)->i32;
+    fn printf(fmt:*u8,...)->i32;
+    fn fflush(stream:*void)->i32;
+}
+
+fn gate(s:*QuantumState,k:i32,q:u32,c:u32,a:f64)->Result<(),i32> {
+    let rc:i32=quantum_apply(s,QuantumGate{kind:k,target:q,control:c,angle:a});
+    if rc!=0 {return Result::Err(rc);}
+    Result::Ok(())
+}
+
+fn moment(s:*QuantumState,x:u64,z:u64)->Result<f64,i32> {
+    let op:PauliTerm=PauliTerm{x:x,z:z,weight:1.0};
+    quantum_observe(s,&op as *PauliTerm,1,0 as *f64,0)
+}
+
+fn sample(t:f64)->Result<(),i32> {
+    let mut v:[Complex64;16]=[Complex64{re:0.0,im:0.0};16];
+    v[0].re=1.0;
+    let mut state:QuantumState=QuantumState{qubits:4,length:16,amplitudes:&mut v[0] as *Complex64};
+    let s:*QuantumState=&mut state as *QuantumState;
+    let a:f64=6.283185307179586*t;
+    // Unequal GHZ branches. Sweep their relative phase over three half-turns
+    // for the three lobes of the mark, then tilt the last wire's Z readout.
+    gate(s,Q_RY,0,0,1.55-0.82*cos(a-0.30))?;
+    gate(s,Q_CX,1,0,0.0)?;
+    gate(s,Q_CX,2,1,0.0)?;
+    gate(s,Q_CX,3,2,0.0)?;
+    gate(s,Q_RZ,1,0,1.5*a+0.35)?;
+    gate(s,Q_RX,3,0,a+1.21)?;
+
+    // Pauli masks, low bit = q0. Read sqrt(P(q0=1)), <XXXX> and connected ZZ.
+    let norm:f64=moment(s,0,0)?;
+    let z0:f64=moment(s,0,1)?;
+    let amp:f64=sqrt(0.5*(1.0-z0));
+    let fringe:f64=moment(s,15,0)?;
+    let corr:f64=moment(s,0,9)?-z0*moment(s,0,8)?;
+    if !(norm>=0.999999999 && norm<=1.000000001 && amp>=0.0 && amp<=1.0 &&
+         fringe>= -1.0 && fringe<=1.0 && corr>= -1.0 && corr<=1.0) {return Result::Err(1);}
+    if printf("%.17g,%.9f,%.9f,%.9f\n",t,amp,fringe,corr)<0 {return Result::Err(2);}
+    Result::Ok(())
+}
+
+fn main()->i32 {
+    if puts("phase,amplitude,interference,correlation")<0 {return 2;}
+    let mut i:u32=0;
+    while i<=24 {
+        match sample((i as f64)/24.0) {
+            Result::Ok(_)=>{},
+            Result::Err(rc)=>{return rc;}
+        };
+        i+=1;
+    }
+    fflush(0 as *void)
+}

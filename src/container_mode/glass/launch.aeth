@@ -1,55 +1,44 @@
-// A single closed thread runs through three lobes. Each half-lobe follows a
-// circular shoulder, a straight run and a rounded turn. Use the same topology
-// in the app mark and the Fourier synthesis (no raster assets).
-use field::{Field,TAU,ease,clamp};
+// Trace one half of Fold in the 1024 unit Icon Composer coordinate space.
+// Mirror the other half to keep a single continuous contour for the light tails.
+use field::{Field,TAU,ease};
 extern "C" {fn sin(v:f64)->f64;fn cos(v:f64)->f64;}
-struct Spectra {re:[f64;31],im:[f64;31]}
 struct XY {x:f64,y:f64}
 
-fn mark(u:f64)->XY {
-    let sector:u32=(3.0*u) as u32;
-    let v:f64=6.0*u-2.0*(sector as f64);
-    let k:f64=if v>1.0 {2.0-v} else {v};
-    let mut x:f64=0.312;
-    let mut y:f64= -0.548;
-    if k<0.41 {
-        let a:f64=TAU*0.25*k/0.41;
-        x=0.312*sin(a);y-=0.312*cos(a);
-    } else if k<0.92 {
-        y+=0.618*(k-0.41)/0.51;
-    } else {
-        let a:f64=(k-0.92)/0.08;
-        x-=0.0954*a*a;y=0.07+0.2202*a-0.05505*a*a;
-    }
-    if v>1.0 {
-        let tmp:f64=x;
-        x=0.5*tmp+0.866025403784*y;y=0.866025403784*tmp-0.5*y;
-    }
-    let angle:f64= -TAU*(sector as f64)/3.0;
-    XY{x:x*cos(angle)-y*sin(angle),y:y*cos(angle)+x*sin(angle)}
+fn arc(t:f64,x:f64,y:f64,cx:f64,cy:f64,ex:f64,ey:f64)->XY {
+    let s:f64=1.0-t;
+    XY{x:s*s*x+2.0*s*t*cx+t*t*ex, y:s*s*y+2.0*s*t*cy+t*t*ey}
 }
 
-// 144-point discrete Fourier transform. Retain the 31 low, signed modes.
-// Threefold symmetry cancels all but the k == -1 (mod 3) harmonics.
-fn spectrum()->Spectra {
-    let mut s:Spectra=Spectra{re:[0.0;31],im:[0.0;31]};
-    let mut i:u32=0;
-    while i<144 {
-        let u:f64=(i as f64)/144.0;
-        let p:XY=mark(u);
-        let mut k:i32= -13;
-        while k<=14 {
-            let phase:f64=TAU*(k as f64)*u;
-            s.re[k+15]+=(p.x*cos(phase)+p.y*sin(phase))/144.0;
-            s.im[k+15]+=(p.y*cos(phase)-p.x*sin(phase))/144.0;
-            k+=3;
-        }
-        i+=1;
+fn upper(t:f64)->XY {
+    if t<6.0  {return XY{x:211.0,y:512.0-20.0*t};}
+    if t<12.0 {return arc((t-6.0)/6.0,211.0,392.0,211.0,319.0,271.0,287.0);}
+    if t<22.0 {return XY{x:271.0+18.7*(t-12.0),y:287.0-10.0*(t-12.0)};}
+    if t<27.0 {return arc((t-22.0)/5.0,458.0,187.0,512.0,158.0,566.0,187.0);}
+    if t<39.0 {
+        let k:f64=(t-27.0)/12.0;
+        return XY{x:566.0+223.0*k,y:187.0+118.0*k};
     }
-    s
+    if t<41.0 {return arc((t-39.0)/2.0,789.0,305.0,813.0,318.0,813.0,342.0);}
+    if t<44.0 {return XY{x:813.0,y:342.0+53.0*(t-41.0)/3.0};}
+    if t<45.0 {return arc(t-44.0,813.0,395.0,813.0,413.0,799.0,420.0);}
+    if t<47.0 {return XY{x:799.0-20.5*(t-45.0),y:420.0+10.5*(t-45.0)};}
+    if t<49.0 {return arc((t-47.0)/2.0,758.0,441.0,747.0,446.0,734.0,439.0);}
+    if t<62.0 {
+        let k:f64=(t-49.0)/13.0;
+        return XY{x:734.0-256.0*k,y:439.0-139.0*k};
+    }
+    if t<66.0 {return XY{x:478.0-19.75*(t-62.0),y:300.0+10.5*(t-62.0)};}
+    if t<70.0 {return arc((t-66.0)/4.0,399.0,342.0,354.0,366.0,354.0,432.0);}
+    XY{x:354.0,y:432.0+20.0*(t-70.0)}
+}
+
+fn mark(u:f64)->XY {
+    let k:f64=if u<=0.5 {u} else {1.0-u};
+    let p:XY=upper(148.0*k);
+    let y:f64=(p.y-512.0)/414.0;
+    XY{x:(p.x-512.0)/414.0, y:if u<=0.5 {y} else {-y}}
 }
 pub fn threads(out:*f32,f:*Field,x:*f64,steps:u32,count:u32) {
-    let s:Spectra=spectrum();
     let time:f64=x[10];
     let release:f64=x[11];
     let mut j:u32=0;
@@ -64,17 +53,10 @@ pub fn threads(out:*f32,f:*Field,x:*f64,steps:u32,count:u32) {
             let burst:f64=ease((release-0.11*ratio-0.19*(1.0-u))/0.70);
             let curl:f64=(1.0-start)*(1.0+0.48*(1.0-u));
             let t:f64=TAU*u+time*0.42+0.014*w+phase*curl*0.83;
-            let mut re:f64=0.0;
-            let mut im:f64=0.0;
-            let mut k:i32= -13;
-            while k<=14 {
-                let a:f64=(k as f64)*t;
-                let strength:f64=if k==2 {1.0} else {start};
-                re+=strength*(s.re[k+15]*cos(a)-s.im[k+15]*sin(a));
-                im+=strength*(s.re[k+15]*sin(a)+s.im[k+15]*cos(a));
-                k+=3;
-            }
-            let c:f64=0.092+0.014*w;
+            let p:XY=mark(u);
+            let mut re:f64=p.x*start+(1.0-start)*0.31*cos(2.0*t);
+            let mut im:f64=p.y*start+(1.0-start)*0.31*sin(2.0*t);
+            let c:f64=0.041+0.010*w;
             re+=c*cos(phase+3.0*t+time);
             im+=c*sin(phase+3.0*t+time);
             let a:f64=0.044*f.wave[7]-4.9*curl+burst*(1.0+0.58*w);

@@ -28,6 +28,8 @@ use crate::event_loop_signal::Sender;
 use crate::i18n::{tr, tr_format};
 use crate::messages::CompositorMessage;
 
+mod brand;
+
 // ── Global channel sender ─────────────────────────────────────────────────────
 static SENDER: Mutex<Option<Sender<CompositorMessage>>> = Mutex::new(None);
 
@@ -357,6 +359,7 @@ fn open_diagnostic_logs() {
 }
 
 pub fn remove_status_item(mtm: MainThreadMarker) {
+    brand::detach(mtm);
     NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();
         if let Some(item) = state.status_item.take() {
@@ -370,7 +373,6 @@ pub fn remove_status_item(mtm: MainThreadMarker) {
         state.update_item = None;
         state.update = None;
     });
-    let _ = mtm;
 }
 
 // ── Quick-connect dialog ──────────────────────────────────────────────────────
@@ -631,10 +633,21 @@ fn show_connection_save_error(message: &str, mtm: MainThreadMarker) {
     }
 }
 
+pub(crate) fn app_icon(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
+    thread_local! {
+        static ICON: std::cell::OnceCell<Option<Retained<NSImage>>> = const { std::cell::OnceCell::new() };
+    }
+    ICON.with(|icon| {
+        icon.get_or_init(|| {
+            let data = NSData::with_bytes(include_bytes!("../assets/AppIcon.icns"));
+            NSImage::initWithData(mtm.alloc::<NSImage>(), &data)
+        })
+        .clone()
+    })
+}
+
 fn install_application_icon(app: &NSApplication, mtm: MainThreadMarker) {
-    static ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
-    let data = NSData::with_bytes(ICON);
-    match NSImage::initWithData(mtm.alloc::<NSImage>(), &data) {
+    match app_icon(mtm) {
         Some(icon) => unsafe { app.setApplicationIconImage(Some(&icon)) },
         None => log::warn!("Failed to decode the embedded Cocoa-Way app icon"),
     }
@@ -712,7 +725,9 @@ pub fn setup_menu(
             .mainMenu()
             .and_then(|menu| menu_action_state(&menu, sel!(toggleHiDpi:)))
             .unwrap_or(0);
-        install_application_icon(&app, mtm);
+        if NATIVE_MENU.with(|state| state.borrow().status_item.is_none()) {
+            install_application_icon(&app, mtm);
+        }
         let root = NSMenu::new(mtm);
 
         // ── 1. App menu ("Cocoa-Way") ─────────────────────────────────────────
@@ -942,6 +957,7 @@ pub(crate) fn set_update(version: Option<Version>, mtm: MainThreadMarker) {
 
 pub(crate) fn refresh_machines(mtm: MainThreadMarker) {
     let view = crate::machines::snapshot();
+    brand::refresh(&view, mtm);
     NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();
         let (Some(menu), Some(handler)) = (state.machines.clone(), state.handler.clone()) else {
@@ -1131,18 +1147,8 @@ unsafe fn install_status_menu(
         });
         unsafe {
             if let Some(button) = item.button(mtm) {
-                if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str("display"),
-                    Some(&NSString::from_str(if preview { heading } else { "Cocoa-Way" })),
-                ) {
-                    image.setTemplate(true);
-                    image.setSize(objc2_foundation::NSSize {
-                        width: 18.0,
-                        height: 18.0,
-                    });
-                    button.setImage(Some(&image));
-                    button.setImagePosition(objc2_app_kit::NSCellImagePosition::NSImageLeft);
-                }
+                brand::attach(&button, mtm);
+                button.setImagePosition(objc2_app_kit::NSCellImagePosition::NSImageLeft);
                 if preview {
                     button.setToolTip(Some(&NSString::from_str(heading)));
                     if button.image().is_none() {

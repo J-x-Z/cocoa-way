@@ -1,4 +1,5 @@
-# Cocoa-Way
+<p align="center"><img src="assets/icon.png" width="104" height="104" alt=""></p>
+<h1 align="center">Cocoa-Way</h1>
 
 > **3.0 development branch** · [Roadmap and measured results](ROADMAP.md) · [DMA-BUF lab](experiments/dmabuf/README.md)
 >

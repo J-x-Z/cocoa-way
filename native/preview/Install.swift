@@ -198,6 +198,11 @@ private struct Installer {
 
 @MainActor
 private final class SetupDelegate: NSObject, NSApplicationDelegate {
+    let mark = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let mark { NSApp.applicationIconImage = mark }
+    }
     var active: Progress?
     var quitting = false
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -215,6 +220,28 @@ private struct SetupView: View {
     @State private var installing: Progress?
     @State private var issue: String?
     @State private var stopping = false
+    @State private var opening = false
+
+    private func openInstalled(_ path: URL) {
+        let target = path.appendingPathComponent("Cocoa-Way.app")
+        opening = true
+        issue = nil
+        Task { @MainActor in
+            defer { opening = false }
+            do {
+                let app = try await NSWorkspace.shared.openApplication(
+                    at: target, configuration: NSWorkspace.OpenConfiguration())
+                if app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path !=
+                    target.resolvingSymlinksInPath().standardizedFileURL.path {
+                    issue = t("An older copy is open. Quit it and try again.",
+                              "另一个版本正在运行，请先退出它再重试。")
+                }
+            } catch {
+                issue = t("Could not open Cocoa-Way. ", "无法打开 Cocoa-Way。") +
+                    error.localizedDescription
+            }
+        }
+    }
 
     private func choose() {
         do {
@@ -251,7 +278,8 @@ private struct SetupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 16) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 78, height: 78)
+                Image(nsImage: delegate.mark ?? NSApp.applicationIconImage)
+                    .resizable().interpolation(.high).frame(width: 78, height: 78)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Cocoa-Way 3.0").font(.system(size: 27, weight: .bold))
                     Text("Developer Preview  ·  Apple Silicon").foregroundStyle(.secondary)
@@ -264,14 +292,17 @@ private struct SetupView: View {
                 Text(t("Open the menu bar icon to manage machines and games.",
                        "打开后，点击屏幕右上方菜单栏图标，管理虚拟机和游戏。"))
                 Text(path.path).lineLimit(2).truncationMode(.middle).foregroundStyle(.secondary)
+                if let issue {
+                    Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Button(t("Show in Finder", "在访达中显示")) {
                         NSWorkspace.shared.activateFileViewerSelecting([path])
                     }
                     Spacer()
                     Button(t("Open Cocoa-Way", "打开 Cocoa-Way")) {
-                        NSWorkspace.shared.open(path.appendingPathComponent("Cocoa-Way.app"))
-                    }.keyboardShortcut(.defaultAction)
+                        openInstalled(path)
+                    }.disabled(opening).keyboardShortcut(.defaultAction)
                 }
             } else if let progress = installing {
                 Text(stopping ? t("Cleaning up…", "正在清理…") :

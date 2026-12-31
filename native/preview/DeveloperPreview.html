@@ -34,7 +34,7 @@ html[lang=en] .zh,html:not([lang=en]) .en{display:none}
 @media print{details>*{display:block}button{display:none}}
 </style>
 <header id="top">
-<b><svg viewBox="0 0 36 30" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" aria-hidden="true"><path d="M2 8h9c8 0 9 14 16 14h7M2 22h9c8 0 9-14 16-14h7"/></svg>Cocoa-Way</b>
+<b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.9 7.2 13.45 3.55Q12 2.73 10.55 3.55L5.5 6.37Q4 7.2 4 9.05V15Q4 16.8 5.5 17.63L10.55 20.45Q12 21.27 13.45 20.45L19.9 16.8"/></svg>Cocoa-Way</b>
 <span class="tag">3.0 &nbsp; / &nbsp; Developer Preview</span>
 <button type="button" onclick="document.documentElement.lang = document.documentElement.lang==='en'?'zh-Hans':'en'"><span class="zh">English</span><span class="en">简体中文</span></button>
 </header>
@@ -65,7 +65,7 @@ html[lang=en] .zh,html:not([lang=en]) .en{display:none}
 <section id="vm">
 <h2><span>03</span>创建和管理持久虚拟机</h2>
 <ol>
-<li>菜单栏 → <b>虚拟机</b> → <b>新建虚拟机</b>。第一次建议选择支持 ARM64 UEFI 的 Linux 安装映像。macOS 需要匹配的 IPSW。请选择与客体架构一致的镜像，x64 ISO 不是 ARM64 安装盘。</li>
+<li>菜单栏 → <b>虚拟机</b> → <b>管理虚拟机…</b> → <b>新建虚拟机</b>。第一次建议选择支持 ARM64 UEFI 的 Linux 安装映像。macOS 需要匹配的 IPSW。请选择与客体架构一致的镜像，x64 ISO 不是 ARM64 安装盘。</li>
 <li>在预览版目录之外选择空间充足的存放位置，检查 CPU、内存和磁盘容量。需要联网时检查网络选项；共享 NAT 不是 VPN 绕行。点击“创建并启动”，按系统安装界面完成安装。只操作新建的虚拟磁盘。</li>
 <li>完成后从磁盘启动。可暂停、恢复、关机。正常关机并等待停止，再更改本机新建的 Linux 或 Windows 虚拟机的“更多 → 编辑 CPU 和内存”。导入、状态不明或 macOS 虚拟机不提供此操作。</li>
 </ol>
@@ -120,7 +120,7 @@ cd "$HOME/.local/bin"
 <section id="manage">
 <h2><span>03</span>Manage a persistent machine</h2>
 <ol>
-<li>Choose <b>Virtual Machines → New Virtual Machine</b>. Start with an ARM64 UEFI Linux installer. Match your image to the guest architecture. A macOS guest needs a compatible restore IPSW.</li>
+<li>Choose <b>Virtual Machines → Manage Virtual Machines… → New Virtual Machine</b>. Start with an ARM64 UEFI Linux installer. Match your image to the guest architecture. A macOS guest needs a compatible restore IPSW.</li>
 <li>Choose storage outside the preview folder and review CPU, memory, disk and network settings. Shared NAT does not guarantee bypassing a VPN. Choose <b>Create &amp; Start</b>. Install only to the new virtual disk.</li>
 <li>Boot from disk after setup. You can pause, resume and shut down. Once a locally created Linux or Windows VM has stopped cleanly, use <b>More → Edit CPU &amp; Memory</b>. The editor excludes imported, uncertain and macOS machines.</li>
 </ol>

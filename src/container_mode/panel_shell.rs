@@ -361,30 +361,11 @@ fn sidebar(
     compact: bool,
     mtm: MainThreadMarker,
 ) -> ScrollStack {
-    use objc2_app_kit::{
-        NSApplication, NSBezierPath, NSCellImagePosition, NSImage, NSImageScaling,
-    };
+    use objc2_app_kit::{NSCellImagePosition, NSImageScaling};
     let logo = ui::button("Cocoa-Way", handler, sel!(replayPanelOpening:), 0, mtm);
     unsafe {
         logo.setBordered(false);
-        // The artwork already includes the margins used for its Dock icon.
-        let icon = NSApplication::sharedApplication(mtm)
-            .applicationIconImage()
-            .map(|source| {
-                NSImage::imageWithSize_flipped_drawingHandler(
-                    NSSize {
-                        width: 36.0,
-                        height: 36.0,
-                    },
-                    false,
-                    &block2::RcBlock::new(move |bounds: NSRect| {
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 9.0, 9.0)
-                            .addClip();
-                        source.drawInRect(rect(-4.0, -4.0, 44.0, 44.0));
-                        objc2::runtime::Bool::YES
-                    }),
-                )
-            });
+        let icon = crate::menu_bar::app_icon(mtm);
         logo.setImage(icon.as_deref());
         logo.setImagePosition(NSCellImagePosition::NSImageOnly);
         logo.setImageScaling(NSImageScaling::NSImageScaleProportionallyUpOrDown);
