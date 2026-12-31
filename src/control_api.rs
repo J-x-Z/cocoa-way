@@ -14,6 +14,8 @@ use crate::container_sessions::{self, ContainerSession};
 #[allow(dead_code)]
 #[path = "control_client.rs"]
 mod control_io;
+#[path = "preview_identity.rs"]
+mod preview_identity;
 use crate::control_protocol::{ControlRequest, ControlResponse};
 use crate::diagnostics;
 use crate::event_loop_signal::Sender;
@@ -505,6 +507,18 @@ fn resolve_session_in(
     Err(format!("session '{selector}' was not found"))
 }
 
+fn with_identity(mut data: Value, preview: bool) -> Value {
+    if preview {
+        data["version"] = json!(preview_identity::VERSION);
+        data["channel"] = json!("developer-preview");
+        data["version_label"] = json!(preview_identity::LABEL);
+        data["baseline_version"] = json!(preview_identity::BASELINE);
+    } else {
+        data["version"] = json!(preview_identity::BASELINE);
+    }
+    data
+}
+
 fn status_snapshot(path: &Path) -> Value {
     let config = inspect_profile_config();
     let active = active_sessions_json();
@@ -533,8 +547,7 @@ fn status_snapshot(path: &Path) -> Value {
             })
         },
     );
-    json!({
-        "version": env!("CARGO_PKG_VERSION"),
+    let status = json!({
         "pid": std::process::id(),
         "control_socket": path,
         "configured_sessions": config.sessions.len(),
@@ -547,7 +560,8 @@ fn status_snapshot(path: &Path) -> Value {
         "audio": crate::audio::snapshot(),
         "activity": container_mode::control_activity_snapshot(10),
         "tasks": container_mode::control_operation_tasks(20),
-    })
+    });
+    with_identity(status, preview_identity::is_preview())
 }
 
 fn debug_snapshot(path: &Path) -> Value {
@@ -786,13 +800,12 @@ fn orbstack_machines_snapshot(status: &Value, list_machines: impl FnOnce() -> Va
 fn environment_snapshot(path: &Path) -> Value {
     let child_path = build_child_path();
     redact_value(json!({
-        "cocoa_way": {
-            "version": env!("CARGO_PKG_VERSION"),
+        "cocoa_way": with_identity(json!({
             "pid": std::process::id(),
             "control_socket": path,
             "config_path": container_sessions::config_path(),
             "config_exists": container_sessions::config_path().is_file(),
-        },
+        }), preview_identity::is_preview()),
         "host": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -967,6 +980,25 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_identity_in_status_and_environment_preserves_the_baseline() {
+        let baseline = env!("CARGO_PKG_VERSION");
+        let data = json!({"pid": 42});
+        assert_eq!(
+            with_identity(data.clone(), false),
+            json!({"pid":42,"version":baseline})
+        );
+        let preview = with_identity(data, true);
+        assert_eq!(preview["pid"], 42);
+        assert_eq!(preview["version"], "3.0.0");
+        assert_eq!(preview["channel"], "developer-preview");
+        assert_eq!(preview["baseline_version"], baseline);
+        assert_eq!(
+            preview["version_label"],
+            format!("Cocoa-Way 3.0 Developer Preview (baseline {baseline})")
+        );
+    }
 
     fn identity_profile(name: &str) -> ContainerSession {
         let mut session: ContainerSession =

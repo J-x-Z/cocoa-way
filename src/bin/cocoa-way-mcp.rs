@@ -17,6 +17,8 @@ mod control_protocol;
 mod desktop_seat;
 #[path = "../guest_desktop.rs"]
 mod guest_desktop;
+#[path = "../preview_identity.rs"]
+mod preview_identity;
 #[path = "../runtime_guide.rs"]
 mod runtime_guide;
 #[path = "../transport_plan.rs"]
@@ -179,6 +181,20 @@ fn handle_message(
     }
 }
 
+fn server_info(preview: bool) -> Value {
+    let (title, version) = if preview {
+        (preview_identity::LABEL, preview_identity::VERSION)
+    } else {
+        ("Cocoa-Way Local Control", preview_identity::BASELINE)
+    };
+    json!({
+        "name": "cocoa-way-mcp",
+        "title": title,
+        "version": version,
+        "description": "Local diagnostics and guided setup, with explicitly opt-in bounded application/display controls."
+    })
+}
+
 fn initialize_result(params: &Value, allow_control: bool) -> Value {
     let requested = params
         .get("protocolVersion")
@@ -192,12 +208,7 @@ fn initialize_result(params: &Value, allow_control: bool) -> Value {
     json!({
         "protocolVersion": protocol,
         "capabilities": { "tools": {} },
-        "serverInfo": {
-            "name": "cocoa-way-mcp",
-            "title": "Cocoa-Way Local Control",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Local diagnostics and guided setup, with explicitly opt-in bounded application/display controls."
-        },
+        "serverInfo": server_info(preview_identity::is_preview()),
         "instructions": if allow_control {
             "Local control was explicitly enabled with --allow-control. Read-only diagnostics and templates remain available. Only the listed panel, profile check/launch/stop, and managed display controls are permitted. Profile actions require persistent 32-lowercase-hex IDs, never names, indices, commands, or config writes. Queue acceptance is not completion or success; inspect status, tasks, running, and displays afterward. No container/image/volume delete, shell execution, or file/network settings APIs are exposed."
         } else {
@@ -290,7 +301,7 @@ fn tools(allow_control: bool) -> Vec<Value> {
         read_only_tool(
             "cocoa_way_status",
             "Cocoa-Way status",
-            "Read compositor, transport, performance, and recent activity status.",
+            "Read the running app's version, preview channel and baseline when applicable, compositor, transport, performance, and recent activity.",
             empty_schema(),
         ),
         read_only_tool(
@@ -420,7 +431,7 @@ fn tools(allow_control: bool) -> Vec<Value> {
         read_only_tool(
             "cocoa_way_diagnostics",
             "Cocoa-Way diagnostics bundle",
-            "Collect a redacted, read-only diagnostics snapshot. Optionally include recent logs for one session.",
+            "Collect redacted, read-only diagnostics including the running app's version in status and environment.cocoa_way. Optionally include recent logs for one session.",
             diagnostics_schema(),
         ),
         read_only_tool(
@@ -1248,6 +1259,22 @@ fn fail(message: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_identity_in_mcp_handshake_keeps_server_name_and_baseline() {
+        let baseline = env!("CARGO_PKG_VERSION");
+        let stable = server_info(false);
+        assert_eq!(stable["version"], baseline);
+        assert_eq!(stable["title"], "Cocoa-Way Local Control");
+        let preview = server_info(true);
+        assert_eq!(preview["name"], "cocoa-way-mcp");
+        assert_eq!(preview["version"], "3.0.0");
+        assert_eq!(
+            preview["title"],
+            format!("Cocoa-Way 3.0 Developer Preview (baseline {baseline})")
+        );
+        assert_eq!(initialize_result(&json!({}), false)["serverInfo"], stable);
+    }
 
     #[test]
     fn initialize_negotiates_the_current_protocol() {
