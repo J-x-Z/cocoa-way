@@ -237,7 +237,12 @@ These results do not establish a faster Windows gaming route.
 
 ### 32-bit DX11 on the Linux guest
 
-A standalone x86 port of the indexed SquidRoom scene ran at 1280 x 720
+Use the [scene builder](native/guest/d3d12/multithreading/build.py) with
+`--dx11 x86` or `--dx11 x64` and a matching LLVM-MinGW sysroot. Select
+`City11.exe`, `SquidRoom.bin` and both compiled shaders for the DX11 session.
+Keep the licenses with the build.
+
+The standalone x86 port of the indexed SquidRoom scene ran at 1280 x 720
 in the WoW64 session on M4. The app completed 480 Presents and exited normally.
 The viewer merged 331 of 480 offered updates. Of 151 Metal submissions, 144
 had distinct positive presentation timestamps and 7 had none. These are

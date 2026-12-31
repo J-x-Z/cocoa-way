@@ -1,6 +1,7 @@
-"""Offline x64 MinGW build of Microsoft's D3D12Multithreading with Cocoa-Way indexed passes.
+"""Offline MinGW builds of Microsoft's multithreading scene for DX12 or DX11.
 
 python3 -IBS build.py --source FLAT_PORT --out NEW --prepare-only
+python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN --dx11 x86
 python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN \
     --vulkan-include INCLUDE [--aether-root SDK]
 python3 -IBS build.py --source MIRROR --from-upstream --out NEW --prepare-only
@@ -13,7 +14,10 @@ with their original relative paths and root LICENSEs, without converting line
 endings. This script never fetches them. --prepare-only retains src/ and does
 not run a compiler; upstream preparation stops at verified HLSL. A full upstream
 build uses the native/graphics/deps cw12 prefix to compile and check both CSOs.
-Run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
+For DX11, --dx11 x86 or --dx11 x64 builds a standalone City11.exe using the
+same pinned data and shaders. It renders 480 frames at 1280x720 without the
+Cocoa-Way DX12 proxy. This is a separate workload, not a DX12 timing baseline.
+For DX12, run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
 Wine/vkd3d-proton provider. The Windows application is never run by this build.
 """
 import argparse
@@ -67,7 +71,7 @@ def mingw_headers(src):
         b"#define PIXSetMarker(...) ((void)0)\n")
 
 
-def prepare(base, src, app, upstream):
+def prepare(base, src, app, upstream, *, dx11=False):
     paths = {}
     generated = ("MS_abi.h", "pix3.h")
     if upstream:
@@ -94,6 +98,9 @@ def prepare(base, src, app, upstream):
         for name in (*PINS["before_port"], *generated):
             verify(src / name, PINS["source"][name])
 
+    if dx11:
+        return
+
     # Apply only to the private snapshot. Both postimages must match exactly.
     patch(src, "indexed-1080.patch")
     for original, name in (("Main.cpp", "Main1080.cpp"),
@@ -118,6 +125,17 @@ def shaders(prefix, src, app):
 
 def build(args, src, app):
     tools = args.tools.resolve(strict=True)
+    if args.from_upstream:
+        shaders(args.vkd3d_prefix, src, app)
+    if args.dx11:
+        arch = "i686" if args.dx11 == "x86" else "x86_64"
+        cxx = tools / f"{arch}-w64-mingw32-clang++"
+        subprocess.run([cxx, "-std=c++17", "-O2", "-msse2", "-DUNICODE", "-D_UNICODE",
+                        "-static", "-mwindows", "-Wl,--no-insert-timestamp", "-iquote", src,
+                        HERE / "City11.cpp", "-o", app / "City11.exe",
+                        "-ld3d11", "-ldxgi", "-ldxguid", "-luser32", "-lgdi32", "-lole32"],
+                       cwd=src, check=True)
+        return
     vk = args.vulkan_include.resolve(strict=True)
     if not (vk / "vulkan/vulkan_core.h").is_file():
         raise ValueError("expected vulkan/vulkan_core.h below --vulkan-include")
@@ -127,8 +145,6 @@ def build(args, src, app):
     for tool in (cc, cxx, rc):
         if not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError(f"missing LLVM-MinGW tool: {tool.name}")
-    if args.from_upstream:
-        shaders(args.vkd3d_prefix, src, app)
     full = src.parent / "full"
     config = ["cmake", "-G", "Ninja", "-S", HERE.parent, "-B", full,
               "-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64",
@@ -160,9 +176,14 @@ def main():
     parser.add_argument("--tools", type=Path)
     parser.add_argument("--vulkan-include", type=Path)
     parser.add_argument("--aether-root", type=Path)
+    parser.add_argument("--dx11", choices=("x86", "x64"), help="build the standalone DX11 port instead of DX12")
     args = parser.parse_args()
-    if not args.prepare_only and not (args.tools and args.vulkan_include):
-        parser.error("building requires --tools and --vulkan-include")
+    if args.dx11 and (args.prepare_only or args.vulkan_include or args.aether_root):
+        parser.error("--dx11 builds from source without DX12 proxy options or --prepare-only")
+    if not args.prepare_only and not args.tools:
+        parser.error("building requires --tools")
+    if not (args.prepare_only or args.dx11 or args.vulkan_include):
+        parser.error("DX12 requires --vulkan-include")
     if args.from_upstream and not args.prepare_only and not args.vkd3d_prefix:
         parser.error("building from upstream requires --vkd3d-prefix")
     if args.vkd3d_prefix and not args.from_upstream:
@@ -176,7 +197,7 @@ def main():
         src, app = work / "src", work / "app"
         os.environ.update(TMPDIR=str(work), TMP=str(work), TEMP=str(work),
                           CMAKE_BUILD_PARALLEL_LEVEL="2", CCACHE_DISABLE="1")
-        prepare(args.source, src, app, args.from_upstream)
+        prepare(args.source, src, app, args.from_upstream, dx11=bool(args.dx11))
         if args.prepare_only:
             src.rename(app / "src")
         else:
