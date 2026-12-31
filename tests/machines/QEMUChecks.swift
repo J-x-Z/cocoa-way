@@ -38,6 +38,12 @@ enum QEMUChecks {
                   "ordinary start must not retain data media")
         try check(QEMUMachine.drives(uuid: uuid, media: .installer(raw: false))
             .contains("usb-storage,drive=install,bootindex=1"), "installer priority changed")
+        let allowsPort = QEMUMachine.diagnosticsDiskBoot(media:attachmentCount:prepared:)
+        try check(allowsPort(nil, 3, false) && allowsPort(.windowsDiagnosticsISO, 4, false),
+                  "diagnostics disk boot rejected")
+        try check(!allowsPort(nil, 4, false) && !allowsPort(.installerOnce, 4, false) &&
+                  !allowsPort(.dataISO, 4, false) && !allowsPort(.windowsDiagnosticsISO, 3, false) &&
+                  !allowsPort(.windowsDiagnosticsISO, 4, true), "unauthorized diagnostics disk boot")
         let scratch = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
             .appendingPathComponent("qemu-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
@@ -76,6 +82,8 @@ enum QEMUChecks {
                               event["min_cpus"] == nil, "no usable backend")
                 } else {
                     let system = ProcessInfo.processInfo
+                    try check(event["windows_diagnostics_iso"] as? Bool == (Host.arch == "arm64" && hvf == on),
+                              "diagnostics ISO must require ARM64 HVF")
                     try check(event["state"] as? String == "ready" &&
                               event["min_cpus"] as? Int == 1 &&
                               event["max_cpus"] as? Int == system.processorCount &&

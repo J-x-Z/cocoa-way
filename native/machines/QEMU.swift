@@ -37,7 +37,8 @@ enum WindowsQEMU {
                     throw WorkerError("Parent disconnected before QEMU startup.")
                 }
                 ProtocolIO.report("starting", limitations)
-                try QEMUSession.run(machine, parent: parent, diagnostics: diagnostics)
+                let usePort = diagnostics || machine.selectedMedia?.mode == .windowsDiagnosticsISO
+                try QEMUSession.run(machine, parent: parent, diagnostics: usePort)
                 ProtocolIO.report("stopped")
             }
         } catch {
@@ -170,7 +171,10 @@ struct QEMUMachine {
 
     init(bundle: String, id: String, profile: QEMUProfile, prepare: Bool, installer: Bool,
          selection: SelectedMedia.Grant? = nil) throws {
-        guard selection == nil || (!prepare && !installer) else { throw WorkerError("Invalid one-time media boot mode.") }
+        guard selection == nil || (!prepare && !installer),
+              selection?.mode != .windowsDiagnosticsISO || profile.arm else {
+            throw WorkerError("Invalid one-time media boot mode.")
+        }
         guard id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw WorkerError("Expected a 32-character lowercase hexadecimal machine ID.")
         }
@@ -190,7 +194,7 @@ struct QEMUMachine {
             guard try expected == "\(directory.inode()):\(disk.inode())" else {
                 throw WorkerError("Virtual machine files changed during setup.")
             }
-        } else if selection?.mode == .installerOnce {
+        } else if selection?.mode == .installerOnce || selection?.mode == .windowsDiagnosticsISO {
             throw WorkerError("Virtual machine files changed during setup.")
         }
         guard try disk.check() == spec.diskSize else {

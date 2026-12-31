@@ -317,18 +317,27 @@ private final class Disc {
 // The sole file grant is a descriptor inherited from the chooser. The argument
 // carries only its number and the version observed before queueing the request.
 struct SelectedMedia {
-    enum Mode: Sendable { case dataISO, installerOnce }
+    enum Mode: Sendable {
+        case dataISO, windowsDiagnosticsISO, installerOnce
+
+        var isDataISO: Bool { self == .dataISO || self == .windowsDiagnosticsISO }
+    }
 
     struct Grant: Sendable {
         let mode: Mode
         let token: String
 
-        // Standalone verbs cannot be combined with the saved installer, viewer
-        // or diagnostics. Validate before opening VM files can reuse a lost fd.
+        // Only the dedicated HVF verb authorizes both the ISO and the port.
+        // Validate before opening VM files can reuse a lost fd.
         static func parse(_ args: [String]) throws -> Grant? {
             let mode: Mode
             switch args.first {
             case "--run-data-iso-v1": mode = .dataISO
+            case "--run-windows-diagnostics-iso-v1":
+                guard args.count == 5, args[3] == "--windows-hvf" else {
+                    throw WorkerError("Windows Guest Tools with a data ISO require an ARM64 disk boot.")
+                }
+                mode = .windowsDiagnosticsISO
             case "--run-installer-once-v1": mode = .installerOnce
             default: return nil
             }
@@ -355,8 +364,8 @@ struct SelectedMedia {
               fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
               info.st_flags & UInt32(SF_DATALESS) == 0,
               fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
-              (65536...(Int64(mode == .dataISO ? 8 : 32) << 30)).contains(info.st_size),
-              info.st_size % (mode == .dataISO ? 2048 : 512) == 0 else {
+              (65536...(Int64(mode.isDataISO ? 8 : 32) << 30)).contains(info.st_size),
+              info.st_size % (mode.isDataISO ? 2048 : 512) == 0 else {
             throw invalid
         }
         return "\(fd):\(UInt32(bitPattern: info.st_dev)):\(info.st_ino):\(info.st_size):" +
@@ -378,7 +387,8 @@ struct SelectedMedia {
         let fd = try Self.descriptor(grant.token, mode: grant.mode)
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard bytes.withUnsafeMutableBufferPointer({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0,
+        guard grant.mode != .windowsDiagnosticsISO || (windows && arch == "arm64"),
+              bytes.withUnsafeMutableBufferPointer({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0,
               let path = bytes.withUnsafeBufferPointer({ String(validatingCString: $0.baseAddress!) }),
               path.hasPrefix("/"), path != installer || grant.mode == .installerOnce,
               path.lowercased().hasSuffix(".iso") ||
@@ -396,7 +406,7 @@ struct SelectedMedia {
         stamp = grant.token
         try Self.check(selected, stamp: grant.token, mode: grant.mode)
         switch grant.mode {
-        case .dataISO:
+        case .dataISO, .windowsDiagnosticsISO:
             rawInstaller = nil
             try checkLayout()
         case .installerOnce:

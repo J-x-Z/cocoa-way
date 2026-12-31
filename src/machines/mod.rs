@@ -53,6 +53,7 @@ pub(crate) enum Boot {
     DataIso,
     GuestTools,
     WindowsDiagnostics,
+    WindowsDiagnosticsIso,
     Viewer,
     ViewerClipboard,
     ViewerAudio { clipboard: bool },
@@ -89,7 +90,7 @@ impl Boot {
                 Err(invalid("Data ISO attachment requires a Linux or Windows disk boot.")),
             Boot::GuestTools if entry.spec.provider != Provider::Linux =>
                 Err(invalid("Guest Tools require a Linux disk boot.")),
-            Boot::WindowsDiagnostics if entry.spec.provider != Provider::WindowsHvf
+            Boot::WindowsDiagnostics | Boot::WindowsDiagnosticsIso if entry.spec.provider != Provider::WindowsHvf
                 || entry.spec.arch != "arm64" || entry.spec.translation != Translation::Native =>
                 Err(invalid("Windows diagnostics require an ARM64 disk boot.")),
             _ if self.is_viewer() => viewer::check_boot(entry),
@@ -609,6 +610,12 @@ impl View {
             && (entry.spec.provider == Provider::WindowsTcg || entry.spec.arch == limits.arch))
     }
 
+    pub fn windows_diagnostics_iso_available(&self, row: &Row) -> bool {
+        !self.working && row.can_choose_boot() && self.supports(&row.entry)
+            && Boot::WindowsDiagnosticsIso.check_provider(&row.entry).is_ok()
+            && self.limits.as_ref().is_some_and(Limits::supports_windows_diagnostics_iso)
+    }
+
     pub fn installer_once_available(&self, row: &Row) -> bool {
         !self.working && row.can_choose_boot() && self.supports(&row.entry)
             && self.limits.as_ref().is_some_and(|limits| limits.installer_once)
@@ -707,6 +714,7 @@ impl View {
                     "allocated_bytes":r.allocated,"installer_attached":r.installer,
                     "saved_installer_present":r.can_install,
                     "installer_once_available":self.installer_once_available(r),
+                    "windows_diagnostics_iso_available":self.windows_diagnostics_iso_available(r),
                     "viewer_clipboard_available":self.viewer_clipboard_available(r),
                     "viewer_playback_available":self.viewer_playback_available(r),
                     "viewer_playback_requested":r.viewer_playback(),
@@ -982,13 +990,13 @@ impl Owner {
         boot.check_provider(&entry)?;
         boot.check_options(self.view.limits.as_ref())?;
         let chose_options = boot.clipboard() || boot.playback();
-        if (boot == Boot::InstallerOnce || chose_options)
+        if (matches!(boot, Boot::InstallerOnce | Boot::WindowsDiagnosticsIso) || chose_options)
             && !self.view.rows.iter().any(|row| row.entry == entry && row.can_choose_boot())
         {
             return Err(invalid("The machine state changed. Reload and try again."));
         }
         let limits = if entry.offline
-            || chose_options || matches!(boot, Boot::DataIso | Boot::InstallerOnce)
+            || chose_options || matches!(boot, Boot::DataIso | Boot::InstallerOnce | Boot::WindowsDiagnosticsIso)
         {
             // The helper can be replaced while a chooser or confirmation is open.
             let current = self.helper.probe()?;
@@ -1010,6 +1018,12 @@ impl Owner {
                     cached.installer_once = false;
                 }
                 return Err(invalid("This VM helper does not support one-time installers."));
+            }
+            if boot == Boot::WindowsDiagnosticsIso && !current.supports_windows_diagnostics_iso() {
+                if let Some(cached) = self.view.limits.as_mut() {
+                    cached.windows_diagnostics_iso = false;
+                }
+                return Err(invalid("This VM helper does not support Windows diagnostics with a data ISO."));
             }
             if boot == Boot::DataIso && !current.data_iso {
                 if let Some(cached) = self.view.limits.as_mut() {
@@ -1046,7 +1060,8 @@ impl Owner {
                 installer,
                 data_iso_attached: false,
                 guest_catalog: GuestCatalog::initial(boot),
-                windows_graphics: (boot == Boot::WindowsDiagnostics).then_some(WindowsReport::WAITING),
+                windows_graphics: matches!(boot, Boot::WindowsDiagnostics | Boot::WindowsDiagnosticsIso)
+                    .then_some(WindowsReport::WAITING),
                 viewer: viewer::Viewer::initial(boot, limits.viewer_choices),
                 install_percent: None,
                 shutdown_requested: false,
@@ -2001,6 +2016,11 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     view.finish_preview(Err(io::Error::other("/private/selection.exe")));
     assert_eq!(view.error.as_deref(), Some(LOCAL_APP_FAILED));
     assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
+}
+
+pub(crate) fn start_with_diagnostics_iso(entry: Entry, path: &Path) -> Result<(), String> {
+    let media = worker::SelectedMedia::open_windows_diagnostics(path, &entry).map_err(|e| e.to_string())?;
+    request(Request::StartMedia(entry, media))
 }
 
 pub(crate) fn start_with_data_iso(entry: Entry, path: &Path) -> Result<(), String> {

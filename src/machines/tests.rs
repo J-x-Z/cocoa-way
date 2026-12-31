@@ -887,8 +887,8 @@ fn guest_tools_and_viewer_are_separate_one_shot_linux_disk_boots() {
             }
             match boot {
                 Boot::GuestTools => expected.push("--guest-tools".into()),
-                Boot::WindowsDiagnostics | Boot::DataIso | Boot::InstallerOnce | Boot::ViewerClipboard
-                | Boot::ViewerAudio { .. } => unreachable!(),
+                Boot::WindowsDiagnostics | Boot::WindowsDiagnosticsIso | Boot::DataIso
+                | Boot::InstallerOnce | Boot::ViewerClipboard | Boot::ViewerAudio { .. } => unreachable!(),
                 Boot::Viewer => expected.extend(["--surface-viewer", "--on-demand", "--manual-start"].map(String::from)),
                 Boot::Installer => expected.push("--installer".into()),
                 Boot::Disk => {}
@@ -1074,6 +1074,79 @@ fn data_iso_requires_explicit_live_worker_acknowledgement() {
     for state in ["starting", "failed", "stopped"] {
         let line = format!("{{\"state\":\"{state}\"}}\n");
         assert!(!read(Boot::DataIso, &line).unwrap().unwrap().data_iso_attached);
+    }
+}
+
+#[test]
+fn windows_diagnostics_iso_requires_a_paired_helper_and_a_dedicated_grant() {
+    let (_root, index, draft, mut limits) = fixture();
+    let mut entry = library::create(&index, draft, &limits, prepare).unwrap();
+    let path = index.with_file_name("private tools.iso");
+    File::create(&path).unwrap().set_len(65536).unwrap();
+    let helper = Helper(index.clone());
+    let boot = Boot::WindowsDiagnosticsIso;
+    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry).is_err());
+    entry.spec.provider = Provider::WindowsHvf;
+    entry.spec.arch = "arm64".into();
+    limits.arch = "arm64".into();
+    limits.windows_hvf.available = true;
+    limits.data_iso = true;
+    let grant = worker::SelectedMedia::open_windows_diagnostics(&path, &entry).unwrap();
+    assert_eq!(grant.boot(), boot);
+    assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
+    limits.windows_diagnostics_iso = true;
+    limits.data_iso = false;
+    assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
+    limits.data_iso = true;
+    limits.windows_hvf.available = false;
+    assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
+    limits.windows_hvf.available = true;
+    let ordinary = worker::SelectedMedia::open(&path, None).unwrap();
+    assert!(helper.run_command(&entry, boot, &limits, None).is_err());
+    assert!(helper.run_command(&entry, boot, &limits, Some(&ordinary)).is_err());
+    for other in [Boot::DataIso, Boot::WindowsDiagnostics, Boot::Installer, Boot::Disk] {
+        assert!(helper.run_command(&entry, other, &limits, Some(&grant)).is_err());
+    }
+    let cmd = helper.run_command(&entry, boot, &limits, Some(&grant)).unwrap();
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    assert_eq!(args.len(), 5);
+    assert_eq!(args[0], "--run-windows-diagnostics-iso-v1");
+    assert_eq!(args[3], "--windows-hvf");
+    assert_eq!(args[4].split(':').count(), 8);
+    assert!(!format!("{cmd:?} {grant:?}").contains("private tools"));
+    entry.spec.translation = Translation::Rosetta;
+    assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
+    entry.spec.translation = Translation::Native;
+    entry.spec.provider = Provider::WindowsTcg;
+    entry.spec.arch = "x86_64".into();
+    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry).is_err());
+}
+
+#[test]
+fn windows_diagnostics_iso_requires_both_live_acknowledgements_not_a_guest_report() {
+    let boot = Boot::WindowsDiagnosticsIso;
+    let read = |mode, line: &str| worker::read_event(&mut line.as_bytes(), mode, "arm64", false);
+    let live = "{\"state\":\"running\",\"data_iso_attached\":true,\"windows_diagnostics_iso\":true}\n";
+    let event = read(boot, live).unwrap().unwrap();
+    assert!(event.data_iso_attached && event.windows_graphics.is_none());
+    let report = live.replace('}', ",\"windows_graphics\":\"11_1\",\"windows_d3d12\":\"created\"}");
+    assert_eq!(read(boot, &report).unwrap().unwrap().windows_graphics, Some(WindowsReport {
+        d3d11: WindowsGraphics::Level111, d3d12: Some(WindowsD3D12::Created),
+    }));
+    for other in [Boot::Disk, Boot::WindowsDiagnostics, Boot::DataIso, Boot::InstallerOnce] {
+        assert!(read(other, live).is_err());
+    }
+    for invalid in [
+        "{\"state\":\"running\",\"data_iso_attached\":true}\n",
+        "{\"state\":\"running\",\"windows_diagnostics_iso\":true}\n",
+        "{\"state\":\"installing\",\"data_iso_attached\":true,\"windows_diagnostics_iso\":true}\n",
+        "{\"state\":\"running\",\"installer_once\":true,\"data_iso_attached\":true,\"windows_diagnostics_iso\":true}\n",
+    ] {
+        assert!(read(boot, invalid).is_err());
+    }
+    for state in ["starting", "failed", "stopped"] {
+        assert!(read(boot, &live.replace("running", state)).is_err());
+        assert!(read(boot, &format!("{{\"state\":\"{state}\"}}\n")).unwrap().is_some());
     }
 }
 

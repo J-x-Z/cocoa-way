@@ -315,6 +315,8 @@ chinese_catalog! {
     "The VM helper did not confirm the requested data ISO mode." => "虚拟机辅助程序未确认所请求的数据 ISO 挂载模式。",
     "Start + Diagnostics" => "启动并诊断",
     "Windows diagnostics require an ARM64 disk boot." => "Windows 诊断仅适用于从磁盘启动的 ARM64 虚拟机。",
+    "This VM helper does not support Windows diagnostics with a data ISO." => "此虚拟机辅助程序不支持在 Windows 诊断时同时挂载数据 ISO。",
+    "The VM helper did not confirm Windows diagnostics with a data ISO." => "虚拟机辅助程序未确认已同时启用 Windows 诊断并挂载数据 ISO。",
     "Windows: run cocoa-way-guest-windows-arm64.exe --virtio-diagnostics in the guest." => "等待 Windows 客体报告。请在虚拟机中运行 cocoa-way-guest-windows-arm64.exe --virtio-diagnostics。",
     "No valid Windows report. Check the ARM64 serial driver and Guest Tools." => "未收到有效的 Windows 报告。请检查 ARM64 串口驱动和客体工具。",
     "This version of Guest Tools does not support graphics reports." => "此版本的客体工具不支持图形诊断。",

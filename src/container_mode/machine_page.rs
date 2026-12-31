@@ -30,6 +30,7 @@ enum Action {
     ChooseHeaven,
     StopLocal(Arc<machines::PreviewToken>),
     DataIso(Entry),
+    WindowsDiagnosticsIso(Entry),
     InstallerOnce(Entry),
     ViewerOptions(Entry),
     ViewerGuide { media: bool, clipboard: bool, playback: bool },
@@ -52,7 +53,7 @@ impl Action {
     fn secondary(&self) -> Option<Secondary> {
         use Request::*;
         match self {
-            Self::DataIso(_) | Self::InstallerOnce(_) | Self::ViewerOptions(_)
+            Self::DataIso(_) | Self::WindowsDiagnosticsIso(_) | Self::InstallerOnce(_) | Self::ViewerOptions(_)
             | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
             | Self::Confirm(_, _, _, Start(_, Boot::Installer | Boot::ViewerClipboard)) => Some(Secondary::Boot),
             Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
@@ -1262,6 +1263,12 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
             if entry.spec.provider == Provider::WindowsHvf && entry.spec.arch == "arm64" {
                 items.push(("Start + Diagnostics", Action::Send(Request::Start(entry.clone(), Boot::WindowsDiagnostics))));
             }
+            if view.windows_diagnostics_iso_available(row) {
+                items.push((
+                    app_text("Start + Diagnostics & Tools ISO…", "启动并诊断（挂载工具 ISO）…"),
+                    Action::WindowsDiagnosticsIso(entry.clone()),
+                ));
+            }
             if entry.spec.provider == Provider::Linux {
                 items.push(("Start + Guest Tools", Action::Send(Request::Start(entry.clone(), Boot::GuestTools))));
                 if view.viewer_available() && entry.spec.arch == "arm64" {
@@ -1336,6 +1343,39 @@ fn send(req: Request) {
 
 fn app_text(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
+}
+
+fn choose_windows_diagnostics_iso(entry: Entry) {
+    // A modal picker can outlive the row or a change in helper capabilities.
+    let ready = || {
+        if crate::lifecycle_producers::GLOBAL.closing() || !panel_is_visible()
+            || *SELECTED_NAV.lock().unwrap() != NAV_MACHINES
+        {
+            return false;
+        }
+        let view = machines::snapshot();
+        if view.rows.iter().any(|row| row.entry == entry && view.windows_diagnostics_iso_available(row)) {
+            return true;
+        }
+        show_error_alert(&tr("The machine state changed. Reload and try again."));
+        false
+    };
+    if !ready() {
+        return;
+    }
+    let title = format!("{} · {}", entry.spec.name, app_text(
+        "Windows ARM Diagnostics", "Windows ARM 诊断",
+    ));
+    let notice = app_text(
+        "Choose a trusted local tools ISO (non-bootable ISO 9660, up to 8 GiB). Installed Windows starts from disk with diagnostics and read-only access to all ISO files for this session. Cocoa-Way does not boot from the ISO or install drivers.",
+        "请选择可信的本地工具光盘（不可引导的 ISO 9660，最大 8 GiB）。从系统盘启动已安装的 Windows 并启用诊断。仅本次以只读方式挂载，虚拟机可读取光盘全部文件。不会从光盘启动或安装驱动。",
+    );
+    if let Some(path) = choose_panel(&title, Some(&["iso"]), None, Some((notice, "Start")))
+        && ready()
+        && let Err(err) = machines::start_with_diagnostics_iso(entry, &path)
+    {
+        show_error_alert(&tr(&err));
+    }
 }
 
 fn viewer_guide_rows(media: bool, clipboard: bool, playback: bool) -> Vec<(&'static str, TextStyle)> {
@@ -2114,6 +2154,7 @@ pub(super) fn dispatch(tag: usize) {
                 }
             }
         }
+        Action::WindowsDiagnosticsIso(entry) => choose_windows_diagnostics_iso(entry),
         Action::DataIso(entry) => {
             let title = tr_format("Start {name} with a data ISO", &[("name", &entry.spec.name)]);
             let notice = tr("Choose a local, non-bootable ISO 9660 image (up to 8 GiB). The guest can read all its files for this session only.");
@@ -2708,6 +2749,9 @@ mod setup_tests {
         ));
         assert!(start(Boot::Installer).is_none());
         assert!(matches!(start(Boot::GuestTools), Some(Secondary::Boot)));
+        assert!(matches!(start(Boot::WindowsDiagnostics), Some(Secondary::Boot)));
+        assert!(matches!(Action::DataIso(entry.clone()).secondary(), Some(Secondary::Boot)));
+        assert!(matches!(Action::WindowsDiagnosticsIso(entry.clone()).secondary(), Some(Secondary::Boot)));
         assert!(matches!(
             Action::Send(Request::SetOffline(entry.clone(), true)).secondary(),
             Some(Secondary::Network)

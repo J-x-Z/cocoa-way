@@ -78,7 +78,13 @@ Example replies (opaque values abbreviated):
 ## Optional Windows ARM64 VirtIO port
 
 On an installed Windows ARM64 QEMU guest choose **Start + Diagnostics**.
-This is a one-boot option, not part of Start, installation or x64 emulation.
+If the executable is on a data CD, choose **More > Start + Diagnostics & Tools ISO…**
+instead. This boots the same installed system, attaches the CD read-only and
+enables the same diagnostic port. Choose a non-bootable ISO, not Windows Setup.
+The option requires a matching worker; check `windows_diagnostics_iso_available`
+in `cocoa-wayctl --json machines`. Attachment is not a guest response.
+
+Either choice lasts one boot, not part of Start, installation or x64 emulation.
 It adds a private VirtIO serial port. QMP stays separate. There is no TCP
 listener, shared directory, automatic driver installation or application launch.
 

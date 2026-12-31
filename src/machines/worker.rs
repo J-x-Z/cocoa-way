@@ -55,6 +55,8 @@ pub(crate) struct Limits {
     #[serde(default)]
     pub data_iso: bool,
     #[serde(default)]
+    pub windows_diagnostics_iso: bool,
+    #[serde(default)]
     pub linux_offline: bool,
     #[serde(default)]
     pub installer_once: bool,
@@ -65,8 +67,14 @@ pub(crate) struct Limits {
 pub(crate) struct SelectedMedia {
     file: Arc<File>,
     stamp: String,
-    // Only installation grants carry a pre-confirmation disk binding.
-    install_target: Option<String>,
+    purpose: MediaPurpose,
+}
+
+#[derive(Clone)]
+enum MediaPurpose {
+    Data,
+    Installer(String),
+    WindowsDiagnostics(String),
 }
 
 impl std::fmt::Debug for SelectedMedia {
@@ -92,10 +100,12 @@ impl SelectedMedia {
         if !path.is_absolute() || !(iso || raw && install.is_some_and(|e| e.spec.provider.windows())) {
             return Err(rejected());
         }
-        let install_target = install.map(|entry| {
+        let purpose = if let Some(entry) = install {
             Boot::InstallerOnce.check_provider(entry)?;
-            entry.storage_binding()
-        }).transpose()?;
+            MediaPurpose::Installer(entry.storage_binding()?)
+        } else {
+            MediaPurpose::Data
+        };
         let min = if raw { 256u64 << 20 } else { 65536 };
         let max = if install.is_some() { 32u64 << 30 } else { 8u64 << 30 };
         let sector = if raw { 512 } else { 2048 };
@@ -121,15 +131,28 @@ impl SelectedMedia {
         {
             return Err(rejected());
         }
-        Ok(Self { file: Arc::new(file), stamp, install_target })
+        Ok(Self { file: Arc::new(file), stamp, purpose })
+    }
+
+    pub(super) fn open_windows_diagnostics(path: &Path, entry: &Entry) -> io::Result<Self> {
+        Boot::WindowsDiagnosticsIso.check_provider(entry)?;
+        let storage = entry.storage_binding()?;
+        let mut grant = Self::open(path, None)?;
+        grant.purpose = MediaPurpose::WindowsDiagnostics(storage);
+        Ok(grant)
     }
 
     pub(super) fn boot(&self) -> Boot {
-        if self.install_target.is_some() { Boot::InstallerOnce } else { Boot::DataIso }
+        match &self.purpose {
+            MediaPurpose::Data => Boot::DataIso,
+            MediaPurpose::Installer(_) => Boot::InstallerOnce,
+            MediaPurpose::WindowsDiagnostics(_) => Boot::WindowsDiagnosticsIso,
+        }
     }
 
     fn inherit(&self, cmd: &mut Command, storage: &str) -> io::Result<()> {
-        if self.install_target.as_deref().is_some_and(|target| target != storage) {
+        if matches!(&self.purpose, MediaPurpose::Installer(target) | MediaPurpose::WindowsDiagnostics(target)
+                    if target.as_str() != storage) {
             return Err(invalid("Virtual machine files changed during setup."));
         }
         if Self::stamp(&self.file.metadata()?) != self.stamp {
@@ -201,7 +224,12 @@ impl Limits {
         limits.viewer_choices = limits.supports_viewer_choices();
         limits.viewer_clipboard &= limits.viewer_choices;
         limits.viewer_playback &= limits.viewer_choices;
+        limits.windows_diagnostics_iso = limits.supports_windows_diagnostics_iso();
         Ok(limits)
+    }
+
+    pub(super) fn supports_windows_diagnostics_iso(&self) -> bool {
+        self.windows_diagnostics_iso && self.data_iso && self.supports(Provider::WindowsHvf, Translation::Native)
     }
 
     fn supports_viewer_choices(&self) -> bool {
@@ -253,6 +281,8 @@ pub(super) struct Event {
     pub state: State,
     #[serde(default)]
     pub data_iso_attached: bool,
+    #[serde(default)]
+    windows_diagnostics_iso: bool,
     #[serde(default)]
     pub linux_offline: bool,
     #[serde(default)]
@@ -350,6 +380,9 @@ impl Helper {
         if boot == Boot::DataIso && !limits.data_iso {
             return Err(invalid("This VM helper does not support data ISO attachment."));
         }
+        if boot == Boot::WindowsDiagnosticsIso && !limits.supports_windows_diagnostics_iso() {
+            return Err(invalid("This VM helper does not support Windows diagnostics with a data ISO."));
+        }
         if boot == Boot::InstallerOnce && !limits.installer_once {
             return Err(invalid("This VM helper does not support one-time installers."));
         }
@@ -358,6 +391,7 @@ impl Helper {
         // Older workers must reject these verbs, not silently boot the saved media.
         cmd.arg(match boot {
             Boot::DataIso => "--run-data-iso-v1",
+            Boot::WindowsDiagnosticsIso => "--run-windows-diagnostics-iso-v1",
             Boot::InstallerOnce => "--run-installer-once-v1",
             _ => "--run",
         })
@@ -372,7 +406,7 @@ impl Helper {
             cmd.arg("--linux-offline-v1");
         }
         match boot {
-            Boot::Disk | Boot::DataIso | Boot::InstallerOnce => {}
+            Boot::Disk | Boot::DataIso | Boot::WindowsDiagnosticsIso | Boot::InstallerOnce => {}
             Boot::Installer => { cmd.arg("--installer"); }
             Boot::GuestTools => { cmd.arg("--guest-tools"); }
             Boot::WindowsDiagnostics => { cmd.arg("--windows-diagnostics"); }
@@ -393,7 +427,7 @@ impl Helper {
         }
         match (boot, media) {
             (_, Some(grant)) if boot == grant.boot() => grant.inherit(&mut cmd, &storage)?,
-            (Boot::DataIso | Boot::InstallerOnce, None) | (_, Some(_)) =>
+            (Boot::DataIso | Boot::WindowsDiagnosticsIso | Boot::InstallerOnce, None) | (_, Some(_)) =>
                 return Err(invalid("Invalid one-time media boot mode.")),
             _ => {}
         }
@@ -473,12 +507,17 @@ pub(super) fn read_event(
         || (boot == Boot::InstallerOnce && event.state == State::Installing) {
         return Err(invalid("The VM helper did not confirm one-time installer mode."));
     }
-    if event.data_iso_attached != (boot == Boot::DataIso && live) || (boot == Boot::DataIso && event.state == State::Installing) {
+    let combined = boot == Boot::WindowsDiagnosticsIso;
+    let data_iso = boot == Boot::DataIso || combined;
+    if event.data_iso_attached != (data_iso && live) || (data_iso && event.state == State::Installing) {
         return Err(invalid("The VM helper did not confirm the requested data ISO mode."));
+    }
+    if event.windows_diagnostics_iso != (combined && live) || (combined && (guest_arch != "arm64" || offline)) {
+        return Err(invalid("The VM helper did not confirm Windows diagnostics with a data ISO."));
     }
     if boot == Boot::GuestTools {
         event.guest_catalog = GuestCatalog::decode(&line, guest_arch);
-    } else if boot == Boot::WindowsDiagnostics && guest_arch == "arm64" {
+    } else if (boot == Boot::WindowsDiagnostics || (combined && live)) && guest_arch == "arm64" {
         event.windows_graphics = read_windows_report(&line);
     } else if boot.is_viewer() && guest_arch == "arm64"
         && event.state == State::Running && !event.shutdown_requested

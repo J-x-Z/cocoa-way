@@ -415,6 +415,11 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
             item["guest_diagnostics"] = json!({
                 "default": false, "disk_boot_only": true, "mcp_can_start": false,
                 "panel": "Virtual Machines > Start + Diagnostics. Use an installed ARM64 Windows VM with a signed VirtIO serial driver and the matching guest executable.",
+                "tools_iso": {
+                    "panel":"More > Start + Diagnostics & Tools ISO… boots the installed system with a read-only data CD. Run the matching guest executable yourself; this neither installs drivers nor boots the CD.",
+                    "preflight":"Reload Virtual Machines and check machines[].windows_diagnostics_iso_available. The helper must advertise limits.windows_diagnostics_iso. data_iso_attached confirms attachment only.",
+                    "mcp_can_attach":false, "read_only":true, "persistent":false
+                },
                 "guest": "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics",
                 "guest_with_d3d12": "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics-d3d12",
                 "result": "Choose one command per boot. Read machines[].windows_graphics.d3d11. Only the extended command also reports d3d12: missing_runtime, no_candidate, untested, failed or created. Waiting means no reply yet. Missing d3d12 means no result, not failure. Creation is not proof of feature level 12, rendering, host acceleration or presentation."

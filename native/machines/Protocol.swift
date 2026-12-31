@@ -76,6 +76,7 @@ enum ProtocolIO {
         }
         event["state"] = "ready"
         event["data_iso"] = true
+        event["windows_diagnostics_iso"] = Host.arch == "arm64" && hvf["available"] as? Bool == true
         event["installer_once"] = true
         return event
     }
@@ -103,7 +104,8 @@ enum ProtocolIO {
             }
             if !terminal && state != "starting" {
                 if linuxOffline { event["linux_offline"] = true }
-                if media == .dataISO { event["data_iso_attached"] = true }
+                if media?.isDataISO == true { event["data_iso_attached"] = true }
+                if media == .windowsDiagnosticsISO { event["windows_diagnostics_iso"] = true }
                 if media == .installerOnce { event["installer_once"] = true }
             }
             if let viewerOffer {

@@ -510,7 +510,12 @@ enum WindowsMediaTests {
             let fd = dup(source.handle.fileDescriptor)
             guard fd >= 3 else { throw WorkerError("Missing test descriptor.") }
             let token = try SelectedMedia.version(fd, mode: mode)
-            let verb = mode == .dataISO ? "--run-data-iso-v1" : "--run-installer-once-v1"
+            let verb: String
+            switch mode {
+            case .dataISO: verb = "--run-data-iso-v1"
+            case .windowsDiagnosticsISO: verb = "--run-windows-diagnostics-iso-v1"
+            case .installerOnce: verb = "--run-installer-once-v1"
+            }
             let options = windows ? [arch == "arm64" ? "--windows-hvf" : "--windows-tcg"] : []
             guard let grant = try SelectedMedia.Grant.parse([verb, "bundle", "id"] + options + [token]),
                   grant.mode == mode else { throw WorkerError("Missing media grant.") }
@@ -547,6 +552,31 @@ enum WindowsMediaTests {
         outside[20 * sector + 77] = 32
         try reject("file beyond volume") { _ = try mount(outside) }
         try reject("boot disc") { _ = try mount(torito(arm)) }
+        try reject("diagnostics with boot disc") {
+            _ = try mount(torito(arm), mode: .windowsDiagnosticsISO, windows: true)
+        }
+        try reject("diagnostics with configured installer") {
+            _ = try mount(plain, sameInstaller: true, mode: .windowsDiagnosticsISO, windows: true)
+        }
+        do {
+            let attached = try mount(plain, mode: .windowsDiagnosticsISO, windows: true)
+            try attached.check()
+            let token = try SelectedMedia.version(attached.file.handle.fileDescriptor)
+            let prefix = ["--run-windows-diagnostics-iso-v1", "bundle", "id"]
+            let invalidOptions: [[String]] = [
+                [], ["--windows-tcg"], ["--linux-rosetta"], ["--windows-hvf", "--installer"],
+                ["--windows-hvf", "--windows-diagnostics"], ["--windows-hvf", "--guest-tools"],
+            ]
+            for options in invalidOptions {
+                try reject("mixed diagnostics ISO") {
+                    _ = try SelectedMedia.Grant.parse(prefix + options + [token])
+                }
+            }
+            try reject("plain ISO with diagnostics flag") {
+                _ = try SelectedMedia.Grant.parse(["--run-data-iso-v1", "bundle", "id",
+                                                   "--windows-hvf", "--windows-diagnostics", token])
+            }
+        }
         try reject("data as installer") { _ = try mount(plain, mode: .installerOnce) }
         try reject("installer is system disk") { _ = try mount(torito(arm), sameDisk: true, mode: .installerOnce) }
         try reject("wrong EFI") { _ = try mount(torito(x64), mode: .installerOnce) }

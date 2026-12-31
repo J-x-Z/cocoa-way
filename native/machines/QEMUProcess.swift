@@ -23,13 +23,20 @@ extension QEMUMachine {
             }
         }
         let media: Removable
-        if selectedMedia?.mode == .dataISO { media = .data }
+        if selectedMedia?.mode.isDataISO == true { media = .data }
         else if attachments.count == 4 { media = .installer(raw: rawInstaller != nil) }
         else { media = .none }
         return args + Self.drives(uuid: uuid, media: media)
     }
 
     enum Removable { case none, data, installer(raw: Bool) }
+
+    // A fourth attachment alone does not distinguish a data disc from an installer.
+    static func diagnosticsDiskBoot(media: SelectedMedia.Mode?, attachmentCount: Int, prepared: Bool) -> Bool {
+        guard !prepared else { return false }
+        return (media == nil && attachmentCount == 3) ||
+            (media == .windowsDiagnosticsISO && attachmentCount == 4)
+    }
 
     static func drives(uuid: UUID, media: Removable) -> [String] {
         var args = ["-drive", "if=pflash,id=firmware,unit=0,file=/dev/fdset/0,format=raw,readonly=on",
@@ -87,10 +94,15 @@ final class QEMUChild {
         }
         // No inherited loader, QEMU, search path or parent configuration overrides.
         var arguments = machine.arguments(headless: headless)
+        let media = machine.selectedMedia?.mode
+        guard media != .windowsDiagnosticsISO || guestPort != nil else {
+            throw WorkerError("Windows Guest Tools diagnostics port is missing.")
+        }
         if let guestPort {
+            let diskBoot = machine.rawInstaller == nil && QEMUMachine.diagnosticsDiskBoot(
+                media: media, attachmentCount: machine.attachments.count, prepared: !machine.preparedInodes.isEmpty)
             arguments += try guestPort.attach(to: &actions, arm: machine.profile.arm,
-                                              diskBoot: machine.attachments.count == 3 && machine.preparedInodes.isEmpty,
-                                              headless: headless)
+                                              diskBoot: diskBoot, headless: headless)
         }
         let argv = arguments.map { strdup($0) } + [nil]
         let env = [strdup("LC_ALL=C"), nil]

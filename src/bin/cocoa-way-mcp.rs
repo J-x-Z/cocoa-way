@@ -1598,6 +1598,11 @@ mod tests {
         assert_eq!(diagnostics["mcp_can_start"], false);
         assert_eq!(diagnostics["disk_boot_only"], true);
         assert_eq!(diagnostics["guest"], "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics");
+        assert_eq!(diagnostics["tools_iso"]["mcp_can_attach"], false);
+        assert_eq!(diagnostics["tools_iso"]["read_only"], true);
+        assert_eq!(diagnostics["tools_iso"]["persistent"], false);
+        assert!(diagnostics["tools_iso"]["preflight"].as_str().unwrap()
+            .contains("windows_diagnostics_iso_available"));
         assert_eq!(diagnostics["guest_with_d3d12"], "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics-d3d12");
         let tcg = query("cocoa_way_machine_plan", json!({"profile":"windows-tcg"})).unwrap();
         assert!(tcg["profiles"][0].get("guest_diagnostics").is_none());
