@@ -115,7 +115,8 @@ fn reset_rate(s:*Rate, now:u64, offers:u64)->u32 {
     2
 }
 
-fn observe_rate(s:*Rate, now:u64, offers:u64, nominal:u64, mapped:bool)->u32 {
+#[no_mangle]
+pub fn cw_display_budget_v1(s:*Rate, now:u64, offers:u64, nominal:u64)->u32 {
     if (s as u64)==0 {return 2;}
     if s.last==0 || now<=s.last || offers<s.offers {
         return reset_rate(s,now,offers);
@@ -137,7 +138,6 @@ fn observe_rate(s:*Rate, now:u64, offers:u64, nominal:u64, mapped:bool)->u32 {
         if d<2*t-slack || d>2*t+slack || s.misses!=0 {
             return reset_rate(s,now,offers);
         }
-        if mapped {return reset_rate(s,now,offers);}
         s.misses=1;
     }
     s.last=now;
@@ -148,15 +148,7 @@ fn observe_rate(s:*Rate, now:u64, offers:u64, nominal:u64, mapped:bool)->u32 {
         // a slow GPU may offer no surplus even at two frames per callback.
         let cycles:u64=(span+t/2)/t;
         let received:u64=offers-s.at_anchor;
-        // Allow the shared channel to enter at 3:2, hold down to 5:4.
-        // Hysteresis prevents an extra offer near a window boundary from
-        // toggling the limit every eight refreshes.
-        let mut extra:u64=cycles;
-        if mapped {
-            extra=(cycles+1)/2;
-            if s.good==2 {extra=(cycles+3)/4;}
-        }
-        if received<cycles+extra {
+        if received<cycles*2 {
             s.good=0;
         } else if s.good<2 {
             if s.misses!=0 {s.good=0;}
@@ -168,14 +160,4 @@ fn observe_rate(s:*Rate, now:u64, offers:u64, nominal:u64, mapped:bool)->u32 {
     }
     if s.good==2 {return 1;}
     2
-}
-
-#[no_mangle]
-pub fn cw_display_budget_v1(s:*Rate, now:u64, offers:u64, nominal:u64)->u32 {
-    observe_rate(s,now,offers,nominal,false)
-}
-
-#[no_mangle]
-pub fn cw_shared_budget_v1(s:*Rate, now:u64, offers:u64, nominal:u64)->u32 {
-    observe_rate(s,now,offers,nominal,true)
 }

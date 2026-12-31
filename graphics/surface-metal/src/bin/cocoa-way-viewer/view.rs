@@ -140,11 +140,7 @@ impl Admission {
             if old.learn {
                 self.single = self
                     .budget
-                    .observe_stream::<{ cfg!(feature = "game-slot") }>(
-                        ns,
-                        old.offers,
-                        self.nominal.unwrap_or(0),
-                    )
+                    .observe(ns, old.offers, self.nominal.unwrap_or(0))
                     == 1;
                 #[cfg(feature = "game-slot")]
                 {
