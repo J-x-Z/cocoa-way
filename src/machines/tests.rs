@@ -778,6 +778,124 @@ fn prepare(folder: &Path, id: ProfileId) -> io::Result<[u64; 2]> {
 }
 
 #[test]
+fn stopped_resources_require_a_clean_reaped_row() {
+    let (_dir, index, draft, limits) = fixture();
+    let vm = library::create(&index, draft, &limits, prepare).unwrap();
+    let mut owner = Owner {
+        helper: Helper(index.with_extension("missing-helper")),
+        index,
+        sender: mpsc::sync_channel(1).0,
+        sessions: HashMap::new(),
+        installer_failure: None,
+        serial: 0,
+        preview: None,
+        view: View { limits: Some(limits), ..View::default() },
+    };
+    owner.scan_catalog().unwrap();
+    let row = &mut owner.view.rows[0];
+    assert!(row.can_edit_resources());
+    for state in [State::Starting, State::Running, State::Paused, State::Stopping, State::Failed] {
+        row.state = state;
+        assert!(!row.can_edit_resources());
+    }
+    row.state = State::Stopped;
+    row.busy = true;
+    assert!(!row.can_edit_resources());
+    row.busy = false;
+    row.generation = Some(1);
+    assert!(!row.can_edit_resources());
+    let request = Request::SetResources(vm, Resources { cpus: 4, memory_mib: 4096 });
+    let error = owner.action(request, |_| {}).unwrap_err();
+    assert_eq!(error.to_string(), "The machine state changed. Reload and try again.");
+}
+
+#[test]
+fn stopped_resources_change_only_the_approved_pair() {
+    let (_dir, index, mut draft, mut limits) = fixture();
+    draft.offline = true;
+    limits.linux_offline = true;
+    let vm = library::create(&index, draft, &limits, prepare).unwrap();
+    let machine = vm.bundle.join("machine.json");
+    let mut legacy = serde_json::to_value(&vm.spec).unwrap();
+    legacy.as_object_mut().unwrap().remove("provider");
+    legacy.as_object_mut().unwrap().remove("translation");
+    fs::write(&machine, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let storage = || ["Disk.raw", "MachineID.bin", "EFI.bin"].map(|name| {
+        let m = vm.bundle.join(name).metadata().unwrap();
+        (m.ino(), m.len(), m.modified().unwrap())
+    });
+    let before = storage();
+    let original = [index.clone(), machine.clone()].map(|p| p.metadata().unwrap().ino());
+    let save = |cpus, memory_mib| Library::set_resources(&index, &vm, Resources { cpus, memory_mib }, &limits);
+    save(2, 2048).unwrap();
+    assert_eq!([&index, &machine].map(|p| p.metadata().unwrap().ino()), original);
+    fs::remove_file(vm.spec.installer.as_ref().unwrap()).unwrap();
+    save(4, 4096).unwrap();
+    let mut expected = vm.clone();
+    expected.spec.cpus = 4;
+    expected.spec.memory_mib = 4096;
+    legacy["cpus"] = 4.into();
+    legacy["memory_mib"] = 4096.into();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&machine).unwrap()).unwrap(), legacy);
+    assert_eq!(Library::load(&index).unwrap().entries, [expected.clone()]);
+    assert!(expected.inspect().unwrap().owned);
+    assert!(!fs::read_to_string(&index).unwrap().contains("pending_resources"));
+    assert_eq!(storage(), before);
+    assert!(save(3, 3072).is_err()); // stale dialog
+    assert!(expected.inspect().is_ok());
+}
+
+#[test]
+fn stopped_resources_refuse_busy_unowned_changed_or_out_of_range() {
+    let (_dir, index, draft, limits) = fixture();
+    let vm = library::create(&index, draft, &limits, prepare).unwrap();
+    let machine = vm.bundle.join("machine.json");
+    let before = fs::read(&machine).unwrap();
+    let catalog = fs::read(&index).unwrap();
+    let values = Resources { cpus: 4, memory_mib: 4096 };
+    for path in [vm.bundle.clone(), vm.bundle.join("MachineID.bin")] {
+        let lease = File::open(path).unwrap();
+        lease.try_lock().unwrap();
+        assert!(Library::set_resources(&index, &vm, values, &limits).is_err());
+        lease.unlock().unwrap();
+    }
+    for (cpus, memory_mib) in [(0, 2048), (9, 2048), (2, 511), (2, 8193)] {
+        assert!(Library::set_resources(&index, &vm, Resources { cpus, memory_mib }, &limits).is_err());
+    }
+    let second = index.with_file_name("import.json");
+    Library::edit(&second, |s| s.register(&vm.bundle, None)).unwrap();
+    let imported = Library::load(&second).unwrap().entries.remove(0);
+    assert!(Library::set_resources(&second, &imported, values, &limits).is_err());
+    assert_eq!(fs::read(&machine).unwrap(), before);
+    fs::write(vm.bundle.join("MachineID.bin"), "changed").unwrap();
+    assert!(Library::set_resources(&index, &vm, values, &limits).is_err());
+    assert_eq!(fs::read(&machine).unwrap(), before);
+    assert_eq!(fs::read(&index).unwrap(), catalog);
+}
+
+#[test]
+fn stopped_resources_interruption_only_recognizes_the_two_exact_images() {
+    let (_dir, index, draft, limits) = fixture();
+    let vm = library::create(&index, draft, &limits, prepare).unwrap();
+    let machine = vm.bundle.join("machine.json");
+    let mut intent: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    intent["entries"][0]["pending_resources"] = serde_json::json!({"cpus":4,"memory_mib":4096});
+    fs::write(&index, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let load = || Library::load(&index).unwrap().entries.remove(0);
+    assert_eq!(load(), vm);
+    let mut next = vm.clone();
+    next.spec.cpus = 4;
+    fs::write(&machine, serde_json::to_vec(&next.spec).unwrap()).unwrap();
+    assert!(load().inspect().is_err()); // not a valid partial commit
+    next.spec.memory_mib = 4096;
+    fs::write(&machine, serde_json::to_vec(&next.spec).unwrap()).unwrap();
+    assert_eq!(load(), next);
+    Library::edit(&index, |s| s.current(&next).map(|_| ())).unwrap();
+    assert!(!fs::read_to_string(&index).unwrap().contains("pending_resources"));
+    assert_eq!(load(), next);
+}
+
+#[test]
 fn only_fresh_validated_storage_is_created() {
     let (_dir, index, spec, limits) = fixture();
     for bad in [

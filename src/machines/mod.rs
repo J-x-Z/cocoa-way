@@ -29,7 +29,7 @@ pub(crate) use app_stage::AppStage;
 pub(crate) use guest_catalog::GuestCatalog;
 use library::Library;
 pub(crate) use library::{architecture, CREATION_MARGIN_GIB};
-pub(crate) use library::{Draft, Entry, Provider, Translation};
+pub(crate) use library::{Draft, Entry, Provider, Resources, Translation};
 pub(crate) use viewer::{ViewerAction, ViewerPhase};
 pub(crate) use worker::Limits;
 use worker::{Helper, Process};
@@ -186,6 +186,11 @@ impl Row {
 
     pub fn active(&self) -> bool {
         self.generation.is_some()
+    }
+    pub fn can_edit_resources(&self) -> bool {
+        self.state == State::Stopped && !self.active() && !self.busy
+            && !self.attention_required() && self.owned && self.allocated.is_some()
+            && self.entry.editable_resources()
     }
     fn can_choose_boot(&self) -> bool {
         // Failed is an idle recovery state only after the child has been reaped.
@@ -881,6 +886,7 @@ pub(crate) enum Request {
     Create(Draft),
     Register(PathBuf, Option<Entry>),
     SetOffline(Entry, bool),
+    SetResources(Entry, Resources),
     Forget(Entry),
     Trash(Entry),
     Start(Entry, Boot),
@@ -992,6 +998,10 @@ impl Owner {
                 _ => (kit, Preview::Ready),
             });
         }
+        self.scan_catalog()
+    }
+
+    fn scan_catalog(&mut self) -> io::Result<()> {
         let mut previous = HashMap::new();
         let catalog = Library::load(&self.index)?;
         for row in self
@@ -1311,6 +1321,14 @@ impl Owner {
                 }
                 Library::edit(&self.index, |catalog| catalog.set_offline(&entry, offline))?;
             }
+            Request::SetResources(entry, resources) => {
+                self.idle(&entry)?;
+                if !self.view.rows.iter().any(|r| r.entry == entry && r.can_edit_resources()) {
+                    return Err(invalid("The machine state changed. Reload and try again."));
+                }
+                let limits = self.helper.probe()?;
+                Library::set_resources(&self.index, &entry, resources, &limits)?;
+            }
             Request::Forget(entry) => {
                 self.idle(&entry)?;
                 Library::edit(&self.index, |catalog| catalog.remove(&entry))?;
@@ -1483,6 +1501,7 @@ impl Owner {
                 }
                 Some(Message::Action(request)) => {
                     let local = matches!(request, Request::LocalApp(..));
+                    let resources_only = matches!(request, Request::SetResources(..));
                     let refresh = !matches!(request, Request::Control(..) | Request::Viewer(..)
                         | Request::Play(_) | Request::LocalApp(..));
                     let previous = if matches!(request, Request::Inspect) {
@@ -1497,7 +1516,7 @@ impl Owner {
                     }
                     let mut result = self.action(request, &publish);
                     if refresh {
-                        result = result.and(self.scan());
+                        result = result.and(if resources_only { self.scan_catalog() } else { self.scan() });
                         self.view.working = false;
                     }
                     if local {

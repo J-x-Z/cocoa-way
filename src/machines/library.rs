@@ -174,8 +174,18 @@ pub(crate) struct Entry {
     // Host preference, not a change to the registered image or machine.json.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offline: bool,
-    // Authority to trash is local to this catalog and not portable.
+    // Authority to edit or trash is local to this catalog and not portable.
     owned_inodes: Option<[u64; 2]>,
+    // Only present between the two catalog writes of an explicit resource edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_resources: Option<Resources>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Resources {
+    pub cpus: u32,
+    pub memory_mib: u64,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -357,6 +367,7 @@ impl Entry {
                 seal,
                 offline: false,
                 owned_inodes,
+                pending_resources: None,
             },
             disk.blocks().saturating_mul(512),
         ))
@@ -385,7 +396,8 @@ impl Entry {
 
     fn verify(&self) -> io::Result<(u64, bool)> {
         let (fresh, bytes) = Self::read(&self.bundle, true)?;
-        if self.spec != fresh.spec
+        if self.pending_resources.is_some()
+            || self.spec != fresh.spec
             || self.seal != fresh.seal
             || (self.owned_inodes.is_some() && self.owned_inodes != fresh.owned_inodes)
         {
@@ -394,6 +406,37 @@ impl Entry {
             ));
         }
         Ok((bytes, self.owned_inodes == fresh.owned_inodes))
+    }
+
+    pub(super) fn editable_resources(&self) -> bool {
+        // Restore-image-specific macOS minimums are not part of the host probe.
+        self.owned_inodes.is_some() && self.pending_resources.is_none()
+            && self.spec.provider != Provider::MacOS
+    }
+
+    fn with_resources(&self, resources: Resources) -> io::Result<Self> {
+        if !self.editable_resources() {
+            return Err(invalid("The machine state changed. Reload and try again."));
+        }
+        let mut next = self.clone();
+        next.spec.cpus = resources.cpus;
+        next.spec.memory_mib = resources.memory_mib;
+        next.spec.validate()?;
+        Ok(next)
+    }
+
+    // A crash can leave the intent in the index. Resolve only an exact, owned
+    // before/after image; never write to the bundle on load or guess if missing.
+    fn resolve_resources(&mut self) -> io::Result<()> {
+        if let Some(resources) = self.pending_resources.take() {
+            let next = self.with_resources(resources)?;
+            if next.verify().is_ok() {
+                *self = next;
+            } else if self.verify().is_err() {
+                self.pending_resources = Some(resources);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn inspect(&self) -> io::Result<Inspection> {
@@ -458,7 +501,7 @@ impl Library {
         let Some(text) = text else {
             return Ok(Self::default());
         };
-        let shelf: Self = serde_json::from_str(text).map_err(invalid)?;
+        let mut shelf: Self = serde_json::from_str(text).map_err(invalid)?;
         if shelf.entries.len() > MAX_MACHINES
             || shelf.folder.as_deref().is_some_and(|p| !p.is_absolute())
         {
@@ -477,6 +520,9 @@ impl Library {
                     "Invalid or duplicate virtual machine registration.",
                 ));
             }
+        }
+        for entry in &mut shelf.entries {
+            entry.resolve_resources()?;
         }
         Ok(shelf)
     }
@@ -517,6 +563,64 @@ impl Library {
         Ok(())
     }
 
+    pub(super) fn set_resources(
+        path: &Path,
+        expected: &Entry,
+        resources: Resources,
+        limits: &super::worker::Limits,
+    ) -> io::Result<()> {
+        let _lock = ConfigLock::acquire(path)?;
+        let original = config_file::read(path)?
+            .ok_or_else(|| invalid("The machine list has changed. Reload and try again."))?;
+        let mut shelf = Self::decode(Some(&original))?;
+        let i = shelf.position(expected)?;
+        let next = expected.with_resources(resources)?;
+        next.spec.check_host(limits)?;
+        if next.offline && !limits.linux_offline {
+            return Err(invalid("This VM helper does not support offline Linux."));
+        }
+        let _lease = expected.lock()?;
+        let machine = expected.bundle.join(FILES[0]);
+        let before = config_file::read(&machine)?
+            .ok_or_else(|| invalid("The machine state changed. Reload and try again."))?;
+        if !expected.verify()?.1
+            || serde_json::from_str::<Spec>(&before).map_err(invalid)? != expected.spec
+        {
+            return Err(invalid("The machine state changed. Reload and try again."));
+        }
+        if next == *expected {
+            return Ok(());
+        }
+
+        // Preserve omitted fields in older v1 bundles.
+        let mut document: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&before).map_err(invalid)?;
+        document.insert("cpus".into(), resources.cpus.into());
+        document.insert("memory_mib".into(), resources.memory_mib.into());
+        let after = serde_json::to_string_pretty(&document).map_err(invalid)?;
+        // Both native backends bound their metadata read to 64 KiB.
+        if after.len() > 64 * 1024 {
+            return Err(invalid("Invalid virtual machine configuration."));
+        }
+
+        // The catalog and bundle may be on different volumes. Durably record
+        // the approved pair first; the machine.json rename is the commit point.
+        shelf.entries[i].pending_resources = Some(resources);
+        let intent = serde_json::to_string_pretty(&shelf).map_err(invalid)?;
+        shelf.entries[i] = next;
+        let committed = serde_json::to_string_pretty(&shelf).map_err(invalid)?;
+        config_file::atomic_write(path, Some(&original), &intent)?;
+        if let Err(error) = config_file::atomic_write(&machine, Some(&before), &after) {
+            // A directory sync can fail *after* rename. Only undo the intent
+            // if the old machine is still there, otherwise keep it recoverable.
+            if expected.verify().is_ok() {
+                let _ = config_file::atomic_write(path, Some(&intent), &original);
+            }
+            return Err(error);
+        }
+        config_file::atomic_write(path, Some(&intent), &committed)
+    }
+
     pub fn remove(&mut self, expected: &Entry) -> io::Result<Entry> {
         let i = self.position(expected)?;
         Ok(self.entries.remove(i))
@@ -548,7 +652,7 @@ impl Library {
         let (mut found, _) = Entry::read(path, false)?;
         let _lease = found.lock()?;
         if let Some(old) = previous {
-            if old.seal != found.seal || old.spec != found.spec {
+            if old.pending_resources.is_some() || old.seal != found.seal || old.spec != found.spec {
                 return Err(invalid("This is not the original virtual machine."));
             }
             if old.bundle != found.bundle && old.bundle.try_exists()? && old.verify().is_ok() {

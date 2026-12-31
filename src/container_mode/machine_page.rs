@@ -41,6 +41,7 @@ enum Action {
     ViewerOptions(Entry),
     ViewerGuide { media: bool, clipboard: bool, playback: bool },
     EditSetup,
+    EditResources(Entry),
     Import,
     Locate(Entry),
     GuestApps((ProfileId, u64)),
@@ -63,7 +64,7 @@ impl Action {
             | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
             | Self::Confirm(_, _, _, Start(_, Boot::Installer | Boot::ViewerClipboard)) => Some(Secondary::Boot),
             Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
-            Self::Confirm(_, _, _, Forget(_) | Trash(_) | Control(_, _, Op::Force)) =>
+            Self::EditResources(_) | Self::Confirm(_, _, _, Forget(_) | Trash(_) | Control(_, _, Op::Force)) =>
                 Some(Secondary::Maintenance),
             _ => None,
         }
@@ -1428,6 +1429,12 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
         if row.allocated.is_some() && matches!(row.state, State::Stopped | State::Failed) {
             items.extend(network_action(entry, view));
         }
+        if !view.working && row.can_edit_resources() && view.supports(entry) {
+            items.push((
+                app_text("Edit CPU & Memory…", "编辑 CPU 和内存…"),
+                Action::EditResources(entry.clone()),
+            ));
+        }
         let mut notice = format!("{name}\n{}", tr("The machine and its disks will stay on this Mac."));
         if entry.offline {
             notice.push_str(&format!("\n{}", tr(OFFLINE_SCOPE)));
@@ -2672,6 +2679,7 @@ pub(super) fn dispatch(tag: usize) {
                 edit_setup(draft);
             }
         }
+        Action::EditResources(entry) => edit_resources(entry),
         Action::GuestApps(source) => show_guest_apps(source),
         Action::Send(request) => send(request),
         Action::Confirm(title, text, button, request) => {
@@ -2929,6 +2937,71 @@ declare_class!(
     }
 );
 
+fn checked_resources(host: &machines::Limits, cpu: &str, ram: &str) -> Option<machines::Resources> {
+    let cpus = cpu.parse::<u32>().ok()?;
+    let memory_mib = ram.parse::<u64>().ok()?;
+    ((host.min_cpus..=host.max_cpus).contains(&cpus)
+        && (host.min_memory_mib.max(512)..=host.max_memory_mib).contains(&memory_mib))
+        .then_some(machines::Resources { cpus, memory_mib })
+}
+
+fn edit_resources(entry: Entry) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let current = || {
+        if crate::lifecycle_producers::GLOBAL.closing() || !panel_is_visible()
+            || *SELECTED_NAV.lock().unwrap() != NAV_MACHINES
+        {
+            return None;
+        }
+        let view = machines::snapshot();
+        if !view.working && view.supports(&entry)
+            && view.rows.iter().any(|row| row.entry == entry && row.can_edit_resources())
+        {
+            return view.limits;
+        }
+        show_error_alert(&tr("The machine state changed. Reload and try again."));
+        None
+    };
+    let Some(host) = current() else { return };
+    let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 320., 54.)) };
+    let field = |x: f64, caption: &str, value: &str| {
+        add_label(&view, caption, rect(x, 32., 150., 18.), mtm, TextStyle::Caption);
+        add_text_field(&view, rect(x, 2., 150., 25.), "", value, mtm)
+    };
+    let cpu = field(0., "vCPU", &entry.spec.cpus.to_string());
+    let ram = field(170., "RAM (MiB)", &entry.spec.memory_mib.to_string());
+    let ranges = |limits: &machines::Limits| format!(
+        "vCPU: {}–{}   RAM: {}–{} MiB",
+        limits.min_cpus, limits.max_cpus, limits.min_memory_mib.max(512), limits.max_memory_mib,
+    );
+    let title = format!("{} · {}", entry.spec.name, app_text("CPU & Memory", "CPU 和内存"));
+    let info = format!("{}\n{}", app_text(
+        "Applies at next start. Disk size stays unchanged.",
+        "下次启动时生效，磁盘大小不变。",
+    ), ranges(&host));
+    let alert = unsafe { NSAlert::new(mtm) };
+    unsafe {
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&info));
+        alert.setAccessoryView(Some(&view));
+        alert.addButtonWithTitle(&NSString::from_str(app_text("Save", "保存")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+    }
+    while unsafe { alert.runModal() } == 1000 {
+        let Some(host) = current() else { return };
+        if let Some(values) = checked_resources(&host, &field_string(&cpu), &field_string(&ram)) {
+            if (values.cpus, values.memory_mib) != (entry.spec.cpus, entry.spec.memory_mib) {
+                send(Request::SetResources(entry, values));
+            }
+            return;
+        }
+        let error = format!("{}\n{}", app_text(
+            "Enter whole numbers within these limits:", "请输入以下范围内的整数：",
+        ), ranges(&host));
+        unsafe { alert.setInformativeText(&NSString::from_str(&error)) };
+    }
+}
+
 fn edit_setup(mut draft: Draft) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let provider = draft.provider;
@@ -3099,16 +3172,13 @@ fn checked_setup(
     }
     let name = name.trim();
     check_name(name, registered_names(view))?;
-    if let (Ok(cpus), Ok(memory_mib), Ok(disk_gib)) =
-        (cpu.parse::<u32>(), ram.parse::<u64>(), disk.parse::<u64>())
-        && (host.min_cpus..=host.max_cpus).contains(&cpus)
-        && (host.min_memory_mib.max(512)..=host.max_memory_mib).contains(&memory_mib)
+    if let (Some(resources), Ok(disk_gib)) = (checked_resources(host, cpu, ram), disk.parse::<u64>())
         && (1..=16_384).contains(&disk_gib)
     {
         Ok(Draft {
             name: name.to_owned(),
-            cpus,
-            memory_mib,
+            cpus: resources.cpus,
+            memory_mib: resources.memory_mib,
             disk_gib,
             ..draft.clone()
         })
@@ -3407,6 +3477,17 @@ mod setup_tests {
             assert!(!offline_available(provider, view.limits.as_ref()));
             assert!(network_action(&entry, &view).is_none());
             assert_eq!(network_label(provider, false) == "Network: Offline", provider.windows());
+        }
+    }
+
+    #[test]
+    fn stopped_resources_menu_and_integer_limits() {
+        let (view, _) = linux_setup();
+        let host = view.limits.unwrap();
+        assert!(matches!(Action::EditResources(linux_entry()).secondary(), Some(Secondary::Maintenance)));
+        assert_eq!(checked_resources(&host, "4", "512"), Some(machines::Resources { cpus: 4, memory_mib: 512 }));
+        for (cpu, ram) in [("", "512"), ("2", "511"), ("5", "512"), ("1.5", "4096"), ("2", "8193")] {
+            assert!(checked_resources(&host, cpu, ram).is_none());
         }
     }
 
