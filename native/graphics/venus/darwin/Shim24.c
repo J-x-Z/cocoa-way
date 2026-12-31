@@ -64,7 +64,7 @@ static const uint64_t wayland_1080_budget = 42 * 1024 * 1024;
 static const uint64_t bridge_720_budget = 28 * 1024 * 1024;
 static const uint64_t bridge_1080_budget = 58 * 1024 * 1024;
 static const uint64_t app_1080_budget = 90 * 1024 * 1024;
-static const uint64_t game_budget = 192 * 1024 * 1024;
+static const uint64_t game_budget = CW_VENUS_GAME_BYTES;
 
 static bool graphics_profile(uint64_t bytes)
 {
@@ -319,7 +319,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
     if (!id || !bytes || bytes % (uint64_t)getpagesize()) return EINVAL;
     if (flags != VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) return ENOTSUP;
     if (lookup(r, id)) return EEXIST;
-    uint64_t per_blob = r->budget == game_budget && blob ? 64 * budget :
+    uint64_t per_blob = r->budget == game_budget && blob ? CW_VENUS_DEVICE_BYTES :
                         graphics_profile(r->budget) ? 8 * budget : budget;
 #if G2_GAME_SLOT
     if (context == r->display_owner) return EINVAL;
@@ -335,7 +335,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
         r->counts.refused_size++;
         return ENOSPC;
     }
-    if (bytes > r->budget || r->counts.bytes > r->budget - bytes) {
+    if (!cw_venus_room(r->counts.bytes, bytes, r->budget)) {
         r->counts.refused_bytes++;
         return ENOSPC;
     }

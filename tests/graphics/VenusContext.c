@@ -274,6 +274,16 @@ static void multiple_rings(void) {
 }
 
 int main(void) {
+    const uint64_t heap = UINT64_C(128) << 20;
+    assert(heap <= CW_VENUS_DEVICE_BYTES);
+    assert(cw_venus_room(197001216, heap, CW_VENUS_GAME_BYTES));
+    assert(cw_venus_room(CW_VENUS_GAME_BYTES - heap, heap, CW_VENUS_GAME_BYTES));
+    assert(!cw_venus_room(CW_VENUS_GAME_BYTES - heap + 1, heap, CW_VENUS_GAME_BYTES));
+    assert(!cw_venus_room(0, UINT64_MAX, CW_VENUS_GAME_BYTES));
+    assert(!cw_venus_room(UINT64_MAX, 1, CW_VENUS_GAME_BYTES));
+    assert(!cw_venus_room(0, 0, CW_VENUS_GAME_BYTES));
+    assert(CW_VENUS_APERTURE_BYTES >= CW_VENUS_GAME_BYTES);
+    assert((CW_VENUS_APERTURE_BYTES & (CW_VENUS_APERTURE_BYTES - 1)) == 0);
     ring_commands();
     interleaved_blobs();
     multiple_rings();

@@ -1,5 +1,6 @@
 #import "receipt.h"
 #include <errno.h>
+#include "../../../graphics/core/venus_limits.h"
 #if READY_QA || !READY_UMU
 #error Local applications require the interactive UMU supervisor
 #endif
@@ -87,8 +88,8 @@ BOOL CWProvider(NSString *log) {
             return;
         }
         valid = [e[@"event"] isEqual:@"g2_app_provider_checked"] && [e[@"profile"] isEqual:@"game"] &&
-            [e[@"namespace"] isEqual:CW_NS] && number(e[@"budget"]) == 192*MIB &&
-            number(e[@"aperture"]) == 256*MIB && boolean(e[@"opposite_rejected"], YES) &&
+            [e[@"namespace"] isEqual:CW_NS] && number(e[@"budget"]) == CW_VENUS_GAME_BYTES &&
+            number(e[@"aperture"]) == CW_VENUS_APERTURE_BYTES && boolean(e[@"opposite_rejected"], YES) &&
             boolean(e[@"image_opened"], NO) && boolean(e[@"vm_created"], NO) && e.count == 8;
     });
     return parsed && quiet && valid && n == 2 && loaded(log);
@@ -451,7 +452,7 @@ static BOOL replyValid(NSDictionary *e, uint64_t *submissions, uint64_t *fences,
     if (cmd == 0x10c) {
         uint64_t size = number(e[@"blob_size"]), ident = number(e[@"blob_id"]);
         BOOL frame = CW_GAME_SLOT && !ident && size == CW_VENUS_FRAME_BYTES;
-        if (ident == UINT64_MAX || !size || (!frame && size > (ident ? 64 : 8)*MIB)) return NO;
+        if (ident == UINT64_MAX || !size || (!frame && size > (ident ? CW_VENUS_DEVICE_BYTES : 8*MIB))) return NO;
         if (ident && size == 32*MIB) *staging = YES;
     }
     if (cmd == 0x207) {
@@ -466,10 +467,10 @@ static BOOL replyValid(NSDictionary *e, uint64_t *submissions, uint64_t *fences,
 
 static BOOL mapping(NSDictionary *e, BOOL opening, NSMutableSet *seen, NSMutableDictionary *live) {
     id key = e[@"serial"];
-    if (number(key) == UINT64_MAX || !boolean(e[@"success"], YES) || number(e[@"aperture"]) != 256*MIB)
+    if (number(key) == UINT64_MAX || !boolean(e[@"success"], YES) || number(e[@"aperture"]) != CW_VENUS_APERTURE_BYTES)
         return NO;
     uint64_t b = number(e[@"bytes"]), off = number(e[@"offset"]), t = number(e[@"monotonic_ns"]);
-    if (!b || b > 256*MIB || off > 256*MIB - b || t == UINT64_MAX || number(e[@"host_pointer"]) == UINT64_MAX)
+    if (!cw_venus_room(off,b,CW_VENUS_APERTURE_BYTES) || t == UINT64_MAX || number(e[@"host_pointer"]) == UINT64_MAX)
         return NO;
     if (opening) {
         if ([seen containsObject:key]) return NO;
@@ -637,7 +638,7 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
                     p->begins==1 && p->active==1 && !p->resources)) return NO;
             } else if (c->frameSlot || (c->created<2 &&
                        (device || n!=(c->created==0 ? 147456 : MIB)))) return NO;
-            if (n>192*MIB-p->bytesLive ||
+            if (!cw_venus_room(p->bytesLive,n,CW_VENUS_GAME_BYTES) ||
                 !cw_venus_blob_create(&p->blobs,c,resource,n,device)) return NO;
             if (frame) {
                 c->frameSlot=true;
@@ -879,7 +880,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
         } else if ([name isEqual:@"g2_venus_driver_ok"]) {
             ++driver;
             if (number(e[@"device_id"]) != 16 || number(e[@"capset_id"]) != 4 ||
-                number(e[@"blob_alignment"]) != 16384 || number(e[@"region_bytes"]) != 256*MIB) ok = NO;
+                number(e[@"blob_alignment"]) != 16384 || number(e[@"region_bytes"]) != CW_VENUS_APERTURE_BYTES) ok = NO;
         } else if ([name isEqual:@"g2_venus_span"]) {
             if (driver!=1 || stopped || totals || !actionSpan(&epoch,e,&submissions,&fences)) ok=NO;
             else {
@@ -956,7 +957,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
                 !epoch.waiting && !epoch.attachDue &&
                 epoch.maps==seen.count && epoch.maps==epoch.mapReplies && epoch.maps==epoch.unmaps;
             peak = number(e[@"peak_blob_bytes"]);
-            if (!peak || peak!=epoch.peakBytes || peak > 192*MIB || number(e[@"replies"]) != replies ||
+            if (!peak || peak!=epoch.peakBytes || peak > CW_VENUS_GAME_BYTES || number(e[@"replies"]) != replies ||
                 number(e[@"submissions"]) != submissions || number(e[@"gpu_context_fences"]) != fences) ok = NO;
         }
     });

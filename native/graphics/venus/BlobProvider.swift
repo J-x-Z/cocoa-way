@@ -49,7 +49,8 @@ final class OwnedBlobBacking {
     // must not munmap its storage or synthesize another Metal allocation.
     init(borrowing pointer: UnsafeMutableRawPointer, size: Int, counts: BlobAllocationCounts, maximumSize: Int = 1024 * 1024,
          release: @escaping () -> Bool) throws {
-        let standard = maximumSize == 1024 * 1024 || maximumSize == 8 * 1024 * 1024 || maximumSize == 64 * 1024 * 1024
+        let standard = maximumSize == 1024 * 1024 || maximumSize == 8 * 1024 * 1024
+            || maximumSize == Int(CW_VENUS_DEVICE_MIB) << 20
 #if CW_GAME_SLOT
         let allowed = standard || (maximumSize == Self.gameSlotBytes && size == Self.gameSlotBytes)
 #else
@@ -126,8 +127,9 @@ final class OwnedBlobContext {
     func claim(blobID: UInt64, size: UInt64, resourceID: UInt32 = 0) throws -> BlobExportLease {
         guard live else { throw GPUCode.invalidContext }
         if let resolver, exports[blobID] == nil {
-            guard resourceID != 0, size > 0, size <= UInt64(maximumBytes), size % UInt64(granule) == 0,
-                  counts.snapshot["bytes"]! <= maximumBytes - Int(size) else { throw GPUCode.invalidParameter }
+            guard resourceID != 0, size > 0, size % UInt64(granule) == 0 else { throw GPUCode.invalidParameter }
+            guard size <= UInt64(maximumBytes), counts.snapshot["bytes"]! <= maximumBytes - Int(size)
+            else { throw GPUCode.outOfMemory }
             // An ephemeral export is owned only by its resource lease. Native
             // renderer validation, not a host-created fake allocation, resolves ID 0
             // (standard transport SHM) or an actual stream-created VkDeviceMemory.

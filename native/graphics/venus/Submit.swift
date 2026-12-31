@@ -6,13 +6,12 @@ import QuartzCore
 
 struct RendererNativeError: Error { let operation: String; let status: Int32 }
 
-enum VenusGraphicsProfile: UInt64 {
+enum VenusGraphicsProfile {
     // The smaller, incompatible scene profile is rejected by the provider.
-    case peScene = 32
-    case game = 192
+    case peScene, game
 
-    var budget: UInt64 { rawValue * 1024 * 1024 }
-    var aperture: UInt64 { self == .game ? 256 * 1024 * 1024 : budget }
+    var budget: UInt64 { (self == .game ? UInt64(CW_VENUS_GAME_MIB) : 32) << 20 }
+    var aperture: UInt64 { self == .game ? UInt64(CW_VENUS_APERTURE_MIB) << 20 : budget }
 }
 
 enum VenusConfiguration {
@@ -143,9 +142,9 @@ final class VenusWireOwner {
         }
         resources[resource] = hold
         do {
-            let graphics = VenusGraphicsProfile(rawValue: maximumBytes >> 20)?.budget == maximumBytes
+            let graphics = maximumBytes == VenusGraphicsProfile.game.budget || maximumBytes == VenusGraphicsProfile.peScene.budget
             let gameAllocation = maximumBytes == VenusGraphicsProfile.game.budget && blob != 0
-            let limit = (gameAllocation ? 64 : (graphics ? 8 : 1)) * 1024 * 1024
+            let limit = (gameAllocation ? Int(CW_VENUS_DEVICE_MIB) : (graphics ? 8 : 1)) << 20
 #if CW_GAME_SLOT
             let maximumSize = gameSlot ? OwnedBlobBacking.gameSlotBytes : limit
 #else
