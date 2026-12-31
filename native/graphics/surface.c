@@ -32,7 +32,9 @@ static a0_s2 a0_f77(a0_s2 a0_v78,a0_s2 a0_v79);
 uint32_t cw_damage_v1(a0_s2* a0_v133,uint32_t a0_v135,int32_t a0_v136,int32_t a0_v137,a0_s2* a0_v138);
 void cw_bgra_v1(uint32_t* a0_v320,uint32_t a0_v321,uint32_t a0_v322,uint32_t a0_v323);
 static uint32_t a0_f443(a0_s433* a0_v445,uint64_t a0_v446,uint64_t a0_v447);
-uint32_t cw_display_budget_v1(a0_s433* a0_v480,uint64_t a0_v481,uint64_t a0_v482,uint64_t a0_v483);
+static uint32_t a0_f479(a0_s433* a0_v480,uint64_t a0_v481,uint64_t a0_v482,uint64_t a0_v483,bool a0_v485);
+uint32_t cw_display_budget_v1(a0_s433* a0_v746,uint64_t a0_v747,uint64_t a0_v748,uint64_t a0_v749);
+uint32_t cw_shared_budget_v1(a0_s433* a0_v760,uint64_t a0_v761,uint64_t a0_v762,uint64_t a0_v763);
 static int32_t a0_f9(int32_t a0_v10,int32_t a0_v11) {
 int32_t a0_t14 = a0_v10;
 int32_t a0_t15 = a0_v11;
@@ -525,281 +527,334 @@ __builtin_memcpy(a0_p474,&a0_t475,sizeof(a0_t475));
 uint32_t a0_t477 = (uint32_t)(2ULL);
 return a0_t477;
 }
-uint32_t cw_display_budget_v1(a0_s433* a0_v480,uint64_t a0_v481,uint64_t a0_v482,uint64_t a0_v483) {
-a0_s433* a0_t485 = a0_v480;
-uint64_t a0_t486 = (uint64_t)(uintptr_t)a0_t485;
-uint64_t a0_t487 = (uint64_t)(0ULL);
-bool a0_t488 = a0_t486==a0_t487;
-if (a0_t488) {
-uint32_t a0_t490 = (uint32_t)(2ULL);
-return a0_t490;
+static uint32_t a0_f479(a0_s433* a0_v480,uint64_t a0_v481,uint64_t a0_v482,uint64_t a0_v483,bool a0_v485) {
+a0_s433* a0_t487 = a0_v480;
+uint64_t a0_t488 = (uint64_t)(uintptr_t)a0_t487;
+uint64_t a0_t489 = (uint64_t)(0ULL);
+bool a0_t490 = a0_t488==a0_t489;
+if (a0_t490) {
+uint32_t a0_t492 = (uint32_t)(2ULL);
+return a0_t492;
 }
-a0_s433* a0_t493 = a0_v480;
-void *a0_p494 = (uint8_t*)a0_t493 + 0ULL;
-uint64_t a0_t494;
-__builtin_memcpy(&a0_t494,a0_p494,sizeof(a0_t494));
-uint64_t a0_t495 = (uint64_t)(0ULL);
-bool a0_t496 = a0_t494==a0_t495;
-bool a0_t501 = a0_t496;
-if (!a0_t501) {
-uint64_t a0_t497 = a0_v481;
-a0_s433* a0_t498 = a0_v480;
-void *a0_p499 = (uint8_t*)a0_t498 + 0ULL;
-uint64_t a0_t499;
-__builtin_memcpy(&a0_t499,a0_p499,sizeof(a0_t499));
-bool a0_t500 = a0_t497<=a0_t499;
-a0_t501 = a0_t500;
+a0_s433* a0_t495 = a0_v480;
+void *a0_p496 = (uint8_t*)a0_t495 + 0ULL;
+uint64_t a0_t496;
+__builtin_memcpy(&a0_t496,a0_p496,sizeof(a0_t496));
+uint64_t a0_t497 = (uint64_t)(0ULL);
+bool a0_t498 = a0_t496==a0_t497;
+bool a0_t503 = a0_t498;
+if (!a0_t503) {
+uint64_t a0_t499 = a0_v481;
+a0_s433* a0_t500 = a0_v480;
+void *a0_p501 = (uint8_t*)a0_t500 + 0ULL;
+uint64_t a0_t501;
+__builtin_memcpy(&a0_t501,a0_p501,sizeof(a0_t501));
+bool a0_t502 = a0_t499<=a0_t501;
+a0_t503 = a0_t502;
 }
-bool a0_t506 = a0_t501;
-if (!a0_t506) {
-uint64_t a0_t502 = a0_v482;
-a0_s433* a0_t503 = a0_v480;
-void *a0_p504 = (uint8_t*)a0_t503 + 32ULL;
-uint64_t a0_t504;
-__builtin_memcpy(&a0_t504,a0_p504,sizeof(a0_t504));
-bool a0_t505 = a0_t502<a0_t504;
-a0_t506 = a0_t505;
+bool a0_t508 = a0_t503;
+if (!a0_t508) {
+uint64_t a0_t504 = a0_v482;
+a0_s433* a0_t505 = a0_v480;
+void *a0_p506 = (uint8_t*)a0_t505 + 32ULL;
+uint64_t a0_t506;
+__builtin_memcpy(&a0_t506,a0_p506,sizeof(a0_t506));
+bool a0_t507 = a0_t504<a0_t506;
+a0_t508 = a0_t507;
 }
-if (a0_t506) {
-a0_s433* a0_t510 = a0_v480;
-uint64_t a0_t511 = a0_v481;
-uint64_t a0_t512 = a0_v482;
-uint32_t a0_t509 = a0_f443(a0_t510,a0_t511,a0_t512);
-return a0_t509;
+if (a0_t508) {
+a0_s433* a0_t512 = a0_v480;
+uint64_t a0_t513 = a0_v481;
+uint64_t a0_t514 = a0_v482;
+uint32_t a0_t511 = a0_f443(a0_t512,a0_t513,a0_t514);
+return a0_t511;
 }
-uint64_t a0_t515 = a0_v481;
-a0_s433* a0_t516 = a0_v480;
-void *a0_p517 = (uint8_t*)a0_t516 + 0ULL;
-uint64_t a0_t517;
-__builtin_memcpy(&a0_t517,a0_p517,sizeof(a0_t517));
-uint64_t a0_t518 = (uint64_t)((uint64_t)a0_t515-(uint64_t)a0_t517);
-uint64_t a0_v519 = a0_t518;
-uint64_t a0_t520 = a0_v519;
-uint64_t a0_t521 = (uint64_t)(1000000ULL);
-bool a0_t522 = a0_t520<a0_t521;
-bool a0_t526 = a0_t522;
-if (!a0_t526) {
-uint64_t a0_t523 = a0_v519;
-uint64_t a0_t524 = (uint64_t)(125000000ULL);
-bool a0_t525 = a0_t523>a0_t524;
-a0_t526 = a0_t525;
+uint64_t a0_t517 = a0_v481;
+a0_s433* a0_t518 = a0_v480;
+void *a0_p519 = (uint8_t*)a0_t518 + 0ULL;
+uint64_t a0_t519;
+__builtin_memcpy(&a0_t519,a0_p519,sizeof(a0_t519));
+uint64_t a0_t520 = (uint64_t)((uint64_t)a0_t517-(uint64_t)a0_t519);
+uint64_t a0_v521 = a0_t520;
+uint64_t a0_t522 = a0_v521;
+uint64_t a0_t523 = (uint64_t)(1000000ULL);
+bool a0_t524 = a0_t522<a0_t523;
+bool a0_t528 = a0_t524;
+if (!a0_t528) {
+uint64_t a0_t525 = a0_v521;
+uint64_t a0_t526 = (uint64_t)(125000000ULL);
+bool a0_t527 = a0_t525>a0_t526;
+a0_t528 = a0_t527;
 }
-if (a0_t526) {
-a0_s433* a0_t530 = a0_v480;
-uint64_t a0_t531 = a0_v481;
-uint64_t a0_t532 = a0_v482;
-uint32_t a0_t529 = a0_f443(a0_t530,a0_t531,a0_t532);
-return a0_t529;
+if (a0_t528) {
+a0_s433* a0_t532 = a0_v480;
+uint64_t a0_t533 = a0_v481;
+uint64_t a0_t534 = a0_v482;
+uint32_t a0_t531 = a0_f443(a0_t532,a0_t533,a0_t534);
+return a0_t531;
 }
-a0_s433* a0_t535 = a0_v480;
-void *a0_p536 = (uint8_t*)a0_t535 + 8ULL;
-uint64_t a0_t536;
-__builtin_memcpy(&a0_t536,a0_p536,sizeof(a0_t536));
-uint64_t a0_t537 = (uint64_t)(0ULL);
-bool a0_t538 = a0_t536==a0_t537;
-if (a0_t538) {
-uint64_t a0_t540 = a0_v483;
-uint64_t a0_t541 = (uint64_t)(1000000ULL);
-bool a0_t542 = a0_t540>=a0_t541;
-bool a0_t546 = a0_t542;
-if (a0_t546) {
-uint64_t a0_t543 = a0_v483;
-uint64_t a0_t544 = (uint64_t)(125000000ULL);
-bool a0_t545 = a0_t543<=a0_t544;
-a0_t546 = a0_t545;
+a0_s433* a0_t537 = a0_v480;
+void *a0_p538 = (uint8_t*)a0_t537 + 8ULL;
+uint64_t a0_t538;
+__builtin_memcpy(&a0_t538,a0_p538,sizeof(a0_t538));
+uint64_t a0_t539 = (uint64_t)(0ULL);
+bool a0_t540 = a0_t538==a0_t539;
+if (a0_t540) {
+uint64_t a0_t542 = a0_v483;
+uint64_t a0_t543 = (uint64_t)(1000000ULL);
+bool a0_t544 = a0_t542>=a0_t543;
+bool a0_t548 = a0_t544;
+if (a0_t548) {
+uint64_t a0_t545 = a0_v483;
+uint64_t a0_t546 = (uint64_t)(125000000ULL);
+bool a0_t547 = a0_t545<=a0_t546;
+a0_t548 = a0_t547;
 }
-bool a0_t554 = a0_t546;
-if (a0_t554) {
-uint64_t a0_t547 = a0_v519;
-uint64_t a0_t548 = a0_v483;
-uint64_t a0_t549 = a0_v483;
-uint64_t a0_t550 = (uint64_t)(4ULL);
-uint64_t a0_t551 = (uint64_t)a0_udiv(a0_t549,a0_t550,64,0);
-uint64_t a0_t552 = (uint64_t)((uint64_t)a0_t548+(uint64_t)a0_t551);
-bool a0_t553 = a0_t547>a0_t552;
-a0_t554 = a0_t553;
+bool a0_t556 = a0_t548;
+if (a0_t556) {
+uint64_t a0_t549 = a0_v521;
+uint64_t a0_t550 = a0_v483;
+uint64_t a0_t551 = a0_v483;
+uint64_t a0_t552 = (uint64_t)(4ULL);
+uint64_t a0_t553 = (uint64_t)a0_udiv(a0_t551,a0_t552,64,0);
+uint64_t a0_t554 = (uint64_t)((uint64_t)a0_t550+(uint64_t)a0_t553);
+bool a0_t555 = a0_t549>a0_t554;
+a0_t556 = a0_t555;
 }
-if (a0_t554) {
-a0_s433* a0_t558 = a0_v480;
-uint64_t a0_t559 = a0_v481;
-uint64_t a0_t560 = a0_v482;
-uint32_t a0_t557 = a0_f443(a0_t558,a0_t559,a0_t560);
-return a0_t557;
+if (a0_t556) {
+a0_s433* a0_t560 = a0_v480;
+uint64_t a0_t561 = a0_v481;
+uint64_t a0_t562 = a0_v482;
+uint32_t a0_t559 = a0_f443(a0_t560,a0_t561,a0_t562);
+return a0_t559;
 }
-a0_s433* a0_t563 = a0_v480;
-void *a0_p564 = (uint8_t*)a0_t563 + 8ULL;
-uint64_t a0_t565 = a0_v519;
-__builtin_memcpy(a0_p564,&a0_t565,sizeof(a0_t565));
+a0_s433* a0_t565 = a0_v480;
+void *a0_p566 = (uint8_t*)a0_t565 + 8ULL;
+uint64_t a0_t567 = a0_v521;
+__builtin_memcpy(a0_p566,&a0_t567,sizeof(a0_t567));
 }
-a0_s433* a0_t568 = a0_v480;
-void *a0_p569 = (uint8_t*)a0_t568 + 8ULL;
-uint64_t a0_t569;
-__builtin_memcpy(&a0_t569,a0_p569,sizeof(a0_t569));
-uint64_t a0_v570 = a0_t569;
-uint64_t a0_t571 = a0_v570;
-uint64_t a0_t572 = (uint64_t)(12ULL);
-uint64_t a0_t573 = (uint64_t)a0_udiv(a0_t571,a0_t572,64,0);
-uint64_t a0_v574 = a0_t573;
-uint64_t a0_t575 = a0_v519;
-uint64_t a0_t576 = a0_v570;
-uint64_t a0_t577 = a0_v574;
-uint64_t a0_t578 = (uint64_t)((uint64_t)a0_t576-(uint64_t)a0_t577);
-bool a0_t579 = a0_t575<a0_t578;
-bool a0_t585 = a0_t579;
-if (!a0_t585) {
-uint64_t a0_t580 = a0_v519;
-uint64_t a0_t581 = a0_v570;
-uint64_t a0_t582 = a0_v574;
-uint64_t a0_t583 = (uint64_t)((uint64_t)a0_t581+(uint64_t)a0_t582);
-bool a0_t584 = a0_t580>a0_t583;
-a0_t585 = a0_t584;
+a0_s433* a0_t570 = a0_v480;
+void *a0_p571 = (uint8_t*)a0_t570 + 8ULL;
+uint64_t a0_t571;
+__builtin_memcpy(&a0_t571,a0_p571,sizeof(a0_t571));
+uint64_t a0_v572 = a0_t571;
+uint64_t a0_t573 = a0_v572;
+uint64_t a0_t574 = (uint64_t)(12ULL);
+uint64_t a0_t575 = (uint64_t)a0_udiv(a0_t573,a0_t574,64,0);
+uint64_t a0_v576 = a0_t575;
+uint64_t a0_t577 = a0_v521;
+uint64_t a0_t578 = a0_v572;
+uint64_t a0_t579 = a0_v576;
+uint64_t a0_t580 = (uint64_t)((uint64_t)a0_t578-(uint64_t)a0_t579);
+bool a0_t581 = a0_t577<a0_t580;
+bool a0_t587 = a0_t581;
+if (!a0_t587) {
+uint64_t a0_t582 = a0_v521;
+uint64_t a0_t583 = a0_v572;
+uint64_t a0_t584 = a0_v576;
+uint64_t a0_t585 = (uint64_t)((uint64_t)a0_t583+(uint64_t)a0_t584);
+bool a0_t586 = a0_t582>a0_t585;
+a0_t587 = a0_t586;
 }
-if (a0_t585) {
-uint64_t a0_t587 = a0_v519;
-uint64_t a0_t588 = (uint64_t)(2ULL);
-uint64_t a0_t589 = a0_v570;
-uint64_t a0_t590 = (uint64_t)((uint64_t)a0_t588*(uint64_t)a0_t589);
-uint64_t a0_t591 = a0_v574;
-uint64_t a0_t592 = (uint64_t)((uint64_t)a0_t590-(uint64_t)a0_t591);
-bool a0_t593 = a0_t587<a0_t592;
-bool a0_t601 = a0_t593;
-if (!a0_t601) {
-uint64_t a0_t594 = a0_v519;
-uint64_t a0_t595 = (uint64_t)(2ULL);
-uint64_t a0_t596 = a0_v570;
-uint64_t a0_t597 = (uint64_t)((uint64_t)a0_t595*(uint64_t)a0_t596);
-uint64_t a0_t598 = a0_v574;
-uint64_t a0_t599 = (uint64_t)((uint64_t)a0_t597+(uint64_t)a0_t598);
-bool a0_t600 = a0_t594>a0_t599;
-a0_t601 = a0_t600;
+if (a0_t587) {
+uint64_t a0_t589 = a0_v521;
+uint64_t a0_t590 = (uint64_t)(2ULL);
+uint64_t a0_t591 = a0_v572;
+uint64_t a0_t592 = (uint64_t)((uint64_t)a0_t590*(uint64_t)a0_t591);
+uint64_t a0_t593 = a0_v576;
+uint64_t a0_t594 = (uint64_t)((uint64_t)a0_t592-(uint64_t)a0_t593);
+bool a0_t595 = a0_t589<a0_t594;
+bool a0_t603 = a0_t595;
+if (!a0_t603) {
+uint64_t a0_t596 = a0_v521;
+uint64_t a0_t597 = (uint64_t)(2ULL);
+uint64_t a0_t598 = a0_v572;
+uint64_t a0_t599 = (uint64_t)((uint64_t)a0_t597*(uint64_t)a0_t598);
+uint64_t a0_t600 = a0_v576;
+uint64_t a0_t601 = (uint64_t)((uint64_t)a0_t599+(uint64_t)a0_t600);
+bool a0_t602 = a0_t596>a0_t601;
+a0_t603 = a0_t602;
 }
-bool a0_t606 = a0_t601;
-if (!a0_t606) {
-a0_s433* a0_t602 = a0_v480;
-void *a0_p603 = (uint8_t*)a0_t602 + 48ULL;
-uint64_t a0_t603;
-__builtin_memcpy(&a0_t603,a0_p603,sizeof(a0_t603));
-uint64_t a0_t604 = (uint64_t)(0ULL);
-bool a0_t605 = a0_t603!=a0_t604;
-a0_t606 = a0_t605;
+bool a0_t608 = a0_t603;
+if (!a0_t608) {
+a0_s433* a0_t604 = a0_v480;
+void *a0_p605 = (uint8_t*)a0_t604 + 48ULL;
+uint64_t a0_t605;
+__builtin_memcpy(&a0_t605,a0_p605,sizeof(a0_t605));
+uint64_t a0_t606 = (uint64_t)(0ULL);
+bool a0_t607 = a0_t605!=a0_t606;
+a0_t608 = a0_t607;
 }
-if (a0_t606) {
-a0_s433* a0_t610 = a0_v480;
-uint64_t a0_t611 = a0_v481;
-uint64_t a0_t612 = a0_v482;
-uint32_t a0_t609 = a0_f443(a0_t610,a0_t611,a0_t612);
-return a0_t609;
+if (a0_t608) {
+a0_s433* a0_t612 = a0_v480;
+uint64_t a0_t613 = a0_v481;
+uint64_t a0_t614 = a0_v482;
+uint32_t a0_t611 = a0_f443(a0_t612,a0_t613,a0_t614);
+return a0_t611;
 }
-a0_s433* a0_t615 = a0_v480;
-void *a0_p616 = (uint8_t*)a0_t615 + 48ULL;
-uint64_t a0_t617 = (uint64_t)(1ULL);
-__builtin_memcpy(a0_p616,&a0_t617,sizeof(a0_t617));
-}
-a0_s433* a0_t620 = a0_v480;
-void *a0_p621 = (uint8_t*)a0_t620 + 0ULL;
+bool a0_t617 = a0_v485;
+if (a0_t617) {
+a0_s433* a0_t621 = a0_v480;
 uint64_t a0_t622 = a0_v481;
-__builtin_memcpy(a0_p621,&a0_t622,sizeof(a0_t622));
-a0_s433* a0_t624 = a0_v480;
-void *a0_p625 = (uint8_t*)a0_t624 + 32ULL;
-uint64_t a0_t626 = a0_v482;
-__builtin_memcpy(a0_p625,&a0_t626,sizeof(a0_t626));
-uint64_t a0_t628 = a0_v481;
-a0_s433* a0_t629 = a0_v480;
-void *a0_p630 = (uint8_t*)a0_t629 + 16ULL;
-uint64_t a0_t630;
-__builtin_memcpy(&a0_t630,a0_p630,sizeof(a0_t630));
-uint64_t a0_t631 = (uint64_t)((uint64_t)a0_t628-(uint64_t)a0_t630);
-uint64_t a0_v632 = a0_t631;
-uint64_t a0_t633 = a0_v632;
-uint64_t a0_t634 = (uint64_t)(8ULL);
-uint64_t a0_t635 = a0_v570;
-uint64_t a0_t636 = (uint64_t)((uint64_t)a0_t634*(uint64_t)a0_t635);
-uint64_t a0_t637 = a0_v574;
-uint64_t a0_t638 = (uint64_t)((uint64_t)a0_t636-(uint64_t)a0_t637);
-bool a0_t639 = a0_t633>=a0_t638;
-if (a0_t639) {
-uint64_t a0_t641 = a0_v632;
-uint64_t a0_t642 = a0_v570;
-uint64_t a0_t643 = (uint64_t)(2ULL);
-uint64_t a0_t644 = (uint64_t)a0_udiv(a0_t642,a0_t643,64,0);
-uint64_t a0_t645 = (uint64_t)((uint64_t)a0_t641+(uint64_t)a0_t644);
-uint64_t a0_t646 = a0_v570;
-uint64_t a0_t647 = (uint64_t)a0_udiv(a0_t645,a0_t646,64,0);
-uint64_t a0_v648 = a0_t647;
-uint64_t a0_t649 = a0_v482;
-a0_s433* a0_t650 = a0_v480;
-void *a0_p651 = (uint8_t*)a0_t650 + 24ULL;
-uint64_t a0_t651;
-__builtin_memcpy(&a0_t651,a0_p651,sizeof(a0_t651));
-uint64_t a0_t652 = (uint64_t)((uint64_t)a0_t649-(uint64_t)a0_t651);
-uint64_t a0_v653 = a0_t652;
-uint64_t a0_t654 = a0_v653;
-uint64_t a0_t655 = a0_v648;
-uint64_t a0_t656 = (uint64_t)(2ULL);
-uint64_t a0_t657 = (uint64_t)((uint64_t)a0_t655*(uint64_t)a0_t656);
-bool a0_t658 = a0_t654<a0_t657;
-if (a0_t658) {
-a0_s433* a0_t660 = a0_v480;
-void *a0_p661 = (uint8_t*)a0_t660 + 40ULL;
-uint64_t a0_t662 = (uint64_t)(0ULL);
-__builtin_memcpy(a0_p661,&a0_t662,sizeof(a0_t662));
+uint64_t a0_t623 = a0_v482;
+uint32_t a0_t620 = a0_f443(a0_t621,a0_t622,a0_t623);
+return a0_t620;
+}
+a0_s433* a0_t626 = a0_v480;
+void *a0_p627 = (uint8_t*)a0_t626 + 48ULL;
+uint64_t a0_t628 = (uint64_t)(1ULL);
+__builtin_memcpy(a0_p627,&a0_t628,sizeof(a0_t628));
+}
+a0_s433* a0_t631 = a0_v480;
+void *a0_p632 = (uint8_t*)a0_t631 + 0ULL;
+uint64_t a0_t633 = a0_v481;
+__builtin_memcpy(a0_p632,&a0_t633,sizeof(a0_t633));
+a0_s433* a0_t635 = a0_v480;
+void *a0_p636 = (uint8_t*)a0_t635 + 32ULL;
+uint64_t a0_t637 = a0_v482;
+__builtin_memcpy(a0_p636,&a0_t637,sizeof(a0_t637));
+uint64_t a0_t639 = a0_v481;
+a0_s433* a0_t640 = a0_v480;
+void *a0_p641 = (uint8_t*)a0_t640 + 16ULL;
+uint64_t a0_t641;
+__builtin_memcpy(&a0_t641,a0_p641,sizeof(a0_t641));
+uint64_t a0_t642 = (uint64_t)((uint64_t)a0_t639-(uint64_t)a0_t641);
+uint64_t a0_v643 = a0_t642;
+uint64_t a0_t644 = a0_v643;
+uint64_t a0_t645 = (uint64_t)(8ULL);
+uint64_t a0_t646 = a0_v572;
+uint64_t a0_t647 = (uint64_t)((uint64_t)a0_t645*(uint64_t)a0_t646);
+uint64_t a0_t648 = a0_v576;
+uint64_t a0_t649 = (uint64_t)((uint64_t)a0_t647-(uint64_t)a0_t648);
+bool a0_t650 = a0_t644>=a0_t649;
+if (a0_t650) {
+uint64_t a0_t652 = a0_v643;
+uint64_t a0_t653 = a0_v572;
+uint64_t a0_t654 = (uint64_t)(2ULL);
+uint64_t a0_t655 = (uint64_t)a0_udiv(a0_t653,a0_t654,64,0);
+uint64_t a0_t656 = (uint64_t)((uint64_t)a0_t652+(uint64_t)a0_t655);
+uint64_t a0_t657 = a0_v572;
+uint64_t a0_t658 = (uint64_t)a0_udiv(a0_t656,a0_t657,64,0);
+uint64_t a0_v659 = a0_t658;
+uint64_t a0_t660 = a0_v482;
+a0_s433* a0_t661 = a0_v480;
+void *a0_p662 = (uint8_t*)a0_t661 + 24ULL;
+uint64_t a0_t662;
+__builtin_memcpy(&a0_t662,a0_p662,sizeof(a0_t662));
+uint64_t a0_t663 = (uint64_t)((uint64_t)a0_t660-(uint64_t)a0_t662);
+uint64_t a0_v664 = a0_t663;
+uint64_t a0_t665 = a0_v659;
+uint64_t a0_v666 = a0_t665;
+bool a0_t667 = a0_v485;
+if (a0_t667) {
+void *a0_p669 = (void*)&a0_v666;
+uint64_t a0_t670 = a0_v659;
+uint64_t a0_t671 = (uint64_t)(1ULL);
+uint64_t a0_t672 = (uint64_t)((uint64_t)a0_t670+(uint64_t)a0_t671);
+uint64_t a0_t673 = (uint64_t)(2ULL);
+uint64_t a0_t674 = (uint64_t)a0_udiv(a0_t672,a0_t673,64,0);
+__builtin_memcpy(a0_p669,&a0_t674,sizeof(a0_t674));
+a0_s433* a0_t676 = a0_v480;
+void *a0_p677 = (uint8_t*)a0_t676 + 40ULL;
+uint64_t a0_t677;
+__builtin_memcpy(&a0_t677,a0_p677,sizeof(a0_t677));
+uint64_t a0_t678 = (uint64_t)(2ULL);
+bool a0_t679 = a0_t677==a0_t678;
+if (a0_t679) {
+void *a0_p681 = (void*)&a0_v666;
+uint64_t a0_t682 = a0_v659;
+uint64_t a0_t683 = (uint64_t)(3ULL);
+uint64_t a0_t684 = (uint64_t)((uint64_t)a0_t682+(uint64_t)a0_t683);
+uint64_t a0_t685 = (uint64_t)(4ULL);
+uint64_t a0_t686 = (uint64_t)a0_udiv(a0_t684,a0_t685,64,0);
+__builtin_memcpy(a0_p681,&a0_t686,sizeof(a0_t686));
+}
+}
+uint64_t a0_t690 = a0_v664;
+uint64_t a0_t691 = a0_v659;
+uint64_t a0_t692 = a0_v666;
+uint64_t a0_t693 = (uint64_t)((uint64_t)a0_t691+(uint64_t)a0_t692);
+bool a0_t694 = a0_t690<a0_t693;
+if (a0_t694) {
+a0_s433* a0_t696 = a0_v480;
+void *a0_p697 = (uint8_t*)a0_t696 + 40ULL;
+uint64_t a0_t698 = (uint64_t)(0ULL);
+__builtin_memcpy(a0_p697,&a0_t698,sizeof(a0_t698));
 }
 else {
-a0_s433* a0_t665 = a0_v480;
-void *a0_p666 = (uint8_t*)a0_t665 + 40ULL;
-uint64_t a0_t666;
-__builtin_memcpy(&a0_t666,a0_p666,sizeof(a0_t666));
-uint64_t a0_t667 = (uint64_t)(2ULL);
-bool a0_t668 = a0_t666<a0_t667;
-if (a0_t668) {
-a0_s433* a0_t670 = a0_v480;
-void *a0_p671 = (uint8_t*)a0_t670 + 48ULL;
-uint64_t a0_t671;
-__builtin_memcpy(&a0_t671,a0_p671,sizeof(a0_t671));
-uint64_t a0_t672 = (uint64_t)(0ULL);
-bool a0_t673 = a0_t671!=a0_t672;
-if (a0_t673) {
-a0_s433* a0_t675 = a0_v480;
-void *a0_p676 = (uint8_t*)a0_t675 + 40ULL;
-uint64_t a0_t677 = (uint64_t)(0ULL);
-__builtin_memcpy(a0_p676,&a0_t677,sizeof(a0_t677));
+a0_s433* a0_t701 = a0_v480;
+void *a0_p702 = (uint8_t*)a0_t701 + 40ULL;
+uint64_t a0_t702;
+__builtin_memcpy(&a0_t702,a0_p702,sizeof(a0_t702));
+uint64_t a0_t703 = (uint64_t)(2ULL);
+bool a0_t704 = a0_t702<a0_t703;
+if (a0_t704) {
+a0_s433* a0_t706 = a0_v480;
+void *a0_p707 = (uint8_t*)a0_t706 + 48ULL;
+uint64_t a0_t707;
+__builtin_memcpy(&a0_t707,a0_p707,sizeof(a0_t707));
+uint64_t a0_t708 = (uint64_t)(0ULL);
+bool a0_t709 = a0_t707!=a0_t708;
+if (a0_t709) {
+a0_s433* a0_t711 = a0_v480;
+void *a0_p712 = (uint8_t*)a0_t711 + 40ULL;
+uint64_t a0_t713 = (uint64_t)(0ULL);
+__builtin_memcpy(a0_p712,&a0_t713,sizeof(a0_t713));
 }
 else {
 {
-a0_s433* a0_t681 = a0_v480;
-void *a0_p682 = (uint8_t*)a0_t681 + 40ULL;
-uint64_t a0_t682;
-__builtin_memcpy(&a0_t682,a0_p682,sizeof(a0_t682));
-uint64_t a0_t683 = (uint64_t)(1ULL);
-uint64_t a0_t684 = (uint64_t)((uint64_t)a0_t682+(uint64_t)a0_t683);
-__builtin_memcpy(a0_p682,&a0_t684,sizeof(a0_t684));
+a0_s433* a0_t717 = a0_v480;
+void *a0_p718 = (uint8_t*)a0_t717 + 40ULL;
+uint64_t a0_t718;
+__builtin_memcpy(&a0_t718,a0_p718,sizeof(a0_t718));
+uint64_t a0_t719 = (uint64_t)(1ULL);
+uint64_t a0_t720 = (uint64_t)((uint64_t)a0_t718+(uint64_t)a0_t719);
+__builtin_memcpy(a0_p718,&a0_t720,sizeof(a0_t720));
 }
 }
 }
 }
-a0_s433* a0_t686 = a0_v480;
-void *a0_p687 = (uint8_t*)a0_t686 + 16ULL;
-uint64_t a0_t688 = a0_v481;
-__builtin_memcpy(a0_p687,&a0_t688,sizeof(a0_t688));
-a0_s433* a0_t690 = a0_v480;
-void *a0_p691 = (uint8_t*)a0_t690 + 24ULL;
-uint64_t a0_t692 = a0_v482;
-__builtin_memcpy(a0_p691,&a0_t692,sizeof(a0_t692));
-a0_s433* a0_t694 = a0_v480;
-void *a0_p695 = (uint8_t*)a0_t694 + 48ULL;
-uint64_t a0_t696 = (uint64_t)(0ULL);
-__builtin_memcpy(a0_p695,&a0_t696,sizeof(a0_t696));
+a0_s433* a0_t722 = a0_v480;
+void *a0_p723 = (uint8_t*)a0_t722 + 16ULL;
+uint64_t a0_t724 = a0_v481;
+__builtin_memcpy(a0_p723,&a0_t724,sizeof(a0_t724));
+a0_s433* a0_t726 = a0_v480;
+void *a0_p727 = (uint8_t*)a0_t726 + 24ULL;
+uint64_t a0_t728 = a0_v482;
+__builtin_memcpy(a0_p727,&a0_t728,sizeof(a0_t728));
+a0_s433* a0_t730 = a0_v480;
+void *a0_p731 = (uint8_t*)a0_t730 + 48ULL;
+uint64_t a0_t732 = (uint64_t)(0ULL);
+__builtin_memcpy(a0_p731,&a0_t732,sizeof(a0_t732));
 }
-a0_s433* a0_t699 = a0_v480;
-void *a0_p700 = (uint8_t*)a0_t699 + 40ULL;
-uint64_t a0_t700;
-__builtin_memcpy(&a0_t700,a0_p700,sizeof(a0_t700));
-uint64_t a0_t701 = (uint64_t)(2ULL);
-bool a0_t702 = a0_t700==a0_t701;
-if (a0_t702) {
-uint32_t a0_t704 = (uint32_t)(1ULL);
-return a0_t704;
+a0_s433* a0_t735 = a0_v480;
+void *a0_p736 = (uint8_t*)a0_t735 + 40ULL;
+uint64_t a0_t736;
+__builtin_memcpy(&a0_t736,a0_p736,sizeof(a0_t736));
+uint64_t a0_t737 = (uint64_t)(2ULL);
+bool a0_t738 = a0_t736==a0_t737;
+if (a0_t738) {
+uint32_t a0_t740 = (uint32_t)(1ULL);
+return a0_t740;
 }
-uint32_t a0_t707 = (uint32_t)(2ULL);
-return a0_t707;
+uint32_t a0_t743 = (uint32_t)(2ULL);
+return a0_t743;
+}
+uint32_t cw_display_budget_v1(a0_s433* a0_v746,uint64_t a0_v747,uint64_t a0_v748,uint64_t a0_v749) {
+a0_s433* a0_t753 = a0_v746;
+uint64_t a0_t754 = a0_v747;
+uint64_t a0_t755 = a0_v748;
+uint64_t a0_t756 = a0_v749;
+bool a0_t757 = false;
+uint32_t a0_t752 = a0_f479(a0_t753,a0_t754,a0_t755,a0_t756,a0_t757);
+return a0_t752;
+}
+uint32_t cw_shared_budget_v1(a0_s433* a0_v760,uint64_t a0_v761,uint64_t a0_v762,uint64_t a0_v763) {
+a0_s433* a0_t767 = a0_v760;
+uint64_t a0_t768 = a0_v761;
+uint64_t a0_t769 = a0_v762;
+uint64_t a0_t770 = a0_v763;
+bool a0_t771 = true;
+uint32_t a0_t766 = a0_f479(a0_t767,a0_t768,a0_t769,a0_t770,a0_t771);
+return a0_t766;
 }

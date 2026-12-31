@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> u32;
     fn cw_bgra_v1(pixels: *mut u32, count: u32, channels: u32, fill: u32);
     fn cw_display_budget_v1(rate: *mut u64, now: u64, offers: u64, nominal: u64) -> u32;
+    fn cw_shared_budget_v1(rate: *mut u64, now: u64, offers: u64, nominal: u64) -> u32;
 }
 
 #[cfg(not(feature = "std"))]
@@ -77,12 +78,26 @@ impl DisplayBudget {
     /// Observe ordered drawable feedback (zero if unconfirmed). The offer
     /// counter belongs to the submitted sample, not to the callback time.
     pub fn observe(&mut self, presented_ns: u64, offered: u64, nominal_ns: u64) -> u32 {
+        self.observe_stream::<false>(presented_ns, offered, nominal_ns)
+    }
+
+    /// The policy is fixed for the lifetime of the negotiated transport.
+    pub fn observe_stream<const SHARED: bool>(
+        &mut self,
+        presented_ns: u64,
+        offered: u64,
+        nominal_ns: u64,
+    ) -> u32 {
         #[cfg(all(feature = "std", cw_aether_surface))]
         if engine() != "rust" {
             // SAFETY: Rate is seven contiguous u64s, exclusively owned by
             // this call. The integer kernel retains no reference to them.
             return unsafe {
-                cw_display_budget_v1(self.0.as_mut_ptr(), presented_ns, offered, nominal_ns)
+                if SHARED {
+                    cw_shared_budget_v1(self.0.as_mut_ptr(), presented_ns, offered, nominal_ns)
+                } else {
+                    cw_display_budget_v1(self.0.as_mut_ptr(), presented_ns, offered, nominal_ns)
+                }
             };
         }
         let _ = (presented_ns, offered, nominal_ns);
@@ -118,6 +133,35 @@ fn display_budget_requires_stable_surplus_and_valid_feedback() {
     }
     assert_eq!(gate.observe(25 * T, 42, T), 2);
     assert_eq!(gate.observe(26 * T, 1, T), 2);
+}
+
+#[cfg(all(test, feature = "std", cw_aether_surface))]
+#[test]
+fn shared_admission_has_hysteresis_and_reopens_after_one_miss() {
+    const T: u64 = 13_333_333;
+    let mut shared = DisplayBudget::default();
+    let mut inline = DisplayBudget::default();
+    let limit = if engine() == "rust" { 2 } else { 1 };
+    let mut next = |tick, n| {
+        assert_eq!(inline.observe(tick * T, n, T), 2);
+        shared.observe_stream::<true>(tick * T, n, T)
+    };
+    for i in 0..=16 {
+        assert_eq!(next(i + 1, 3 * i / 2), if i == 16 { limit } else { 2 });
+    }
+    for i in 1..=8 {
+        assert_eq!(next(17 + i, 24 + 5 * i / 4), limit);
+    }
+    assert_eq!(next(27, 37), 2);
+    for i in 1..=16 {
+        assert_eq!(
+            next(27 + i, 37 + 3 * i / 2),
+            if i == 16 { limit } else { 2 }
+        );
+    }
+    for i in 1..=8 {
+        assert_eq!(next(43 + i, 61 + i), if i == 8 { 2 } else { limit });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

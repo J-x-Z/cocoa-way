@@ -75,6 +75,10 @@ struct Admission {
     pending: [Option<Sample>; 2],
     nominal: Option<u64>,
     single: bool,
+    #[cfg(feature = "game-slot")]
+    observed: u64,
+    #[cfg(feature = "game-slot")]
+    limited: u64,
 }
 
 #[cfg(feature = "display-credit")]
@@ -109,6 +113,10 @@ impl Admission {
         // A late callback is not a screen change.
         *self = Self {
             nominal: self.nominal,
+            #[cfg(feature = "game-slot")]
+            observed: self.observed,
+            #[cfg(feature = "game-slot")]
+            limited: self.limited,
             ..Self::default()
         };
     }
@@ -129,8 +137,17 @@ impl Admission {
             if old.learn {
                 self.single = self
                     .budget
-                    .observe(ns, old.offers, self.nominal.unwrap_or(0))
+                    .observe_stream::<{ cfg!(feature = "game-slot") }>(
+                        ns,
+                        old.offers,
+                        self.nominal.unwrap_or(0),
+                    )
                     == 1;
+                #[cfg(feature = "game-slot")]
+                {
+                    self.observed += 1;
+                    self.limited += u64::from(self.single);
+                }
             }
             self.pending[0] = self.pending[1].take();
         }
@@ -783,6 +800,14 @@ impl Drop for View {
                 "CW_DIRECT frames={} bytes={}",
                 l.shared_frames,
                 l.shared_bytes
+            );
+            #[cfg(feature = "game-slot")]
+            let _ = writeln!(
+                io::stdout(),
+                "CW_BUDGET feedback={} single={} nominal_ns={}",
+                self.display.observed,
+                self.display.limited,
+                self.display.nominal.unwrap_or(0)
             );
         }
     }
