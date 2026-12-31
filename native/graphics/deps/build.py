@@ -2,9 +2,12 @@
 
 python3 -IBS build.py cw12 --archives DIR --wine DIR --headers DIR --out NEW
 python3 -IBS build.py dxmt --archives DIR --out NEW
+python3 -IBS build.py vkd3d-borrow --wine DIR --headers DIR --out NEW
 
 sources.json names the raw archives, local first-party C/ObjC inputs and SDK
 header sets. --wine holds Bison and Wine vkd3d; --archives holds the rest.
+vkd3d-borrow is static only, for an isolated cooperative producer linked
+with the matching CWSI owner. It is not a CW12 or server input bundle.
 No guest, renderer, signing tool, package manager or graphics device is used.
 """
 import argparse
@@ -31,6 +34,13 @@ NATIVE = Path("dxmt/include/native")
 MVK = "@loader_path/libMoltenVK.dylib"
 EXPORTS = {"_D3D12CreateDevice", "_D3D12SerializeRootSignature",
            "_D3D12SerializeVersionedRootSignature"}
+BORROW_INPUTS = {
+    "vkd3d-1.18-borrow.patch": "7b785a7f60fbe91a86ef98b71782ef7e99b31d0ab26b6357768718b498175c2e",
+    "vkd3d-intent.inc": "b83581a73237b88955aa9b51068e5eb21b11676f4c8a1c216fc1bbba5df926ba",
+    "borrow.h": "7306000b91397e13eb726c7e551644e29cd7f631e0a008ca76b4800030362edd",
+    "scanout.h": "551af4115e26ed39e2bd458c19077f6c377d93361687ce10985cbe460d33e61b",
+}
+BORROW_RESOURCE = "456e97f3db8c508744b96643349a6aea33adc8985988bf9b9656a3c80eb441d4"
 
 
 def require(ok, message):
@@ -107,9 +117,31 @@ def sdk_headers(root, include):
         require(sha.hexdigest() == pin, f"expected 1.4.363.0 headers: {folder}")
 
 
-def vkd3d(root, run, wine):
+def patch_borrow(root, run):
+    notices = root / "result/notices"
+    lib = root / "wine/libs/vkd3d"
+    for name, expected in BORROW_INPUTS.items():
+        source = HERE.parent / "neptune12" / name
+        require(source.is_file() and not source.is_symlink(), "missing borrow input: " + name)
+        data = source.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == expected, "changed borrow input: " + name)
+        (notices / name).write_bytes(data)
+        if not name.endswith(".patch"):
+            with (lib / name).open("xb") as dest:
+                dest.write(data)
+    run("/usr/bin/patch", "-f", "-F", "0", "-p1", "-i", notices / "vkd3d-1.18-borrow.patch", cwd="wine")
+    require(digest(lib / "resource.c") == BORROW_RESOURCE, "unexpected patched vkd3d resource implementation")
+    shutil.copyfile(HERE.parents[2] / "LICENSE", notices / "Cocoa-Way-GPL-3.0-only")
+    (notices / "CW-MODIFIED.txt").write_text(
+        "Modified Wine vkd3d 1.18: Cocoa-Way Metal export intent and committed image witness.\n"
+        "Static cooperative-producer variant only. No display or resource grant is included.\n")
+
+
+def vkd3d(root, run, wine, *, borrow=False):
     unpack(wine / "bison-3.8.2.tar.xz", root / "bison")
     unpack(wine / "vkd3d-1.18.tar.xz", root / "wine")
+    if borrow:
+        patch_borrow(root, run)
     flags = dict(CFLAGS="-O1", M4="/usr/bin/m4")
     run("./configure", "--quiet", "--disable-nls", "--disable-dependency-tracking",
         cwd="bison", **flags)
@@ -139,6 +171,38 @@ def vkd3d(root, run, wine):
         shutil.copyfile(h, headers / h.name)
     for notice in ("COPYING", "LICENSE", "AUTHORS"):
         shutil.copyfile(root / "wine" / notice, root / "result/notices" / ("vkd3d-" + notice))
+
+
+def validate_borrow(root, run):
+    result = root / "result"
+    lib = result / "lib"
+    archives = [lib / f"libvkd3d{s}.a" for s in ("", "-shader", "-common")]
+    require(set(lib.iterdir()) == set(archives), "expected only the three static libraries")
+    witness = ["_cwsi_committed_image"]
+    owner = ["_cwsi_allows_export", "_cwsi_export_extent"]
+
+    def check_pair(path, resource):
+        for option, expected in (("-gU", witness), ("-gu", owner)):
+            names = sorted(re.findall(r"(?m)\b_cwsi_\w+$", run("nm", option, path)))
+            require(names == (expected if resource else []), "wrong CWSI pairing: " + path.name)
+
+    for path in archives:
+        require(run("lipo", "-archs", path).strip() == "arm64", "not arm64: " + path.name)
+        check_pair(path, path == archives[0])
+    # An unrelated object defining the witness is not sufficient: the actual
+    # resource implementation must reference both owner checks itself.
+    member = "libvkd3d_la-resource.o"
+    require(run("ar", "-t", archives[0]).splitlines().count(member) == 1, "missing or duplicate resource object")
+    run("ar", "-x", archives[0], member)
+    check_pair(root / member, True)
+    report = dict(variant="vkd3d-1.18-borrow", arch="arm64", static_only=True, linked=False,
+                  inputs=BORROW_INPUTS, resource_sha256=BORROW_RESOURCE, resource_member=member,
+                  defines=witness, requires_owner=owner, recipe=digest(HERE / "build.py"),
+                  files={p.relative_to(result).as_posix(): digest(p)
+                         for p in sorted(result.rglob("*")) if p.is_file()})
+    receipt = result / "receipt.json"
+    receipt.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    return digest(receipt)
 
 
 def cw12(root, run, args):
@@ -254,10 +318,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     targets = parser.add_subparsers(dest="target", required=True)
     cw = targets.add_parser("cw12")
-    cw.add_argument("--wine", type=Path, required=True)
-    cw.add_argument("--headers", type=Path, required=True)
-    for sub in (cw, targets.add_parser("dxmt")):
+    dx = targets.add_parser("dxmt")
+    borrow = targets.add_parser("vkd3d-borrow", help="isolated arm64 static libraries, not a renderer")
+    for sub in (cw, borrow):
+        sub.add_argument("--wine", type=Path, required=True)
+        sub.add_argument("--headers", type=Path, required=True)
+    for sub in (cw, dx):
         sub.add_argument("--archives", type=Path, required=True)
+    for sub in (cw, dx, borrow):
         sub.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     require(sys.platform == "darwin" and platform.machine() == "arm64" and SDK.is_dir(),
@@ -273,6 +341,15 @@ def main():
         notices = result / "notices"
         notices.mkdir()
         shutil.copyfile(HERE / "sources.json", notices / "sources.json")
+        if args.target == "vkd3d-borrow":
+            run = runner(root, "27.0")
+            sdk_headers(root, args.headers)
+            vkd3d(root, run, args.wine, borrow=True)
+            pin = validate_borrow(root, run)
+            require(not os.path.lexists(out), "output path appeared during build")
+            result.rename(out)
+            print("vkd3d-1.18-borrow receipt.json", pin)
+            return
         unpack(args.archives / "dxmt.tar.gz", root / "dxmt")
         unpack(args.archives / "directx.tar.gz", root / NATIVE / "directx")
         unpack(args.archives / "dxn-dxmt.tar.gz", root / DXN)
