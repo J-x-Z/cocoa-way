@@ -175,10 +175,22 @@ def preview_report(raw, frames, expected_slots=None, *, terminal=False):
 
 
 def build(tmp, example="bridge", metal=False, arch=ARCH, preview=False, tty_reference=False, viewer=False,
-          diff_replay=False, panel_keymap=False, app_slot=False):
+          diff_replay=False, panel_keymap=False, app_slot=False, guest_rustc=None):
     if app_slot and not (viewer and panel_keymap and arch == ARCH):
         raise ValueError("the offline slot lab needs its own ARM64 viewer kit")
     env = dict(os.environ, TMPDIR=str(tmp), CARGO_TARGET_DIR=str(PROBE))
+    linux = dict(env, CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0")
+    linux.pop("MACOSX_DEPLOYMENT_TARGET", None)
+    if guest_rustc is None:
+        guest_rustc = Path(subprocess.check_output(
+            ["rustup", "which", "--toolchain", "nightly", "rustc"], text=True, env=linux).strip())
+    elif not guest_rustc.is_absolute() or not all(
+            tool.is_file() and os.access(tool, os.X_OK) for tool in (guest_rustc, guest_rustc.with_name("cargo"))):
+        raise ValueError("--guest-rustc requires an absolute executable path with cargo alongside it")
+    linux.update(RUSTC=str(guest_rustc), RUSTDOC=str(guest_rustc.with_name("rustdoc")))
+    linux[f"CARGO_TARGET_{arch.upper().replace('-', '_')}_LINKER"] = "rust-lld"
+    engine = runpy.run_path(str(ROOT / "native/guest/proton/engine.py"))
+    engine["check_target"](ROOT, linux, arch)
     cmd = ["build", "--offline", "--locked", "--release",
            "--manifest-path", CRATE / "Cargo.toml", "-j1"]
     extra = ["--features", "metal-check"] if metal else ["--features", "preview"] if preview else []
@@ -191,17 +203,13 @@ def build(tmp, example="bridge", metal=False, arch=ARCH, preview=False, tty_refe
                         "--bin", "cocoa-way-viewer"], check=True, cwd=ROOT, env=env)
     else:
         subprocess.run(["cargo", *cmd, "--example", example, *extra], check=True, cwd=ROOT, env=env)
-    compiler = Path(subprocess.check_output(
-        ["rustup", "which", "--toolchain", "nightly", "rustc"], text=True).strip())
-    env.update(RUSTC=str(compiler), RUSTDOC=str(compiler.with_name("rustdoc")))
-    env[f"CARGO_TARGET_{arch.upper().replace('-', '_')}_LINKER"] = "rust-lld"
     target = ["--example", "bridge"] if example == "bridge" else ["--bin", "cocoa-way-bridge"]
     if panel_keymap:
         target += ["--features", "panel-keymap,app-slot" if app_slot else "panel-keymap"]
     if example == "pointer" or tty_reference:
         target.extend(["--example", example])
-    subprocess.run([compiler.with_name("cargo"), *cmd, *target, "--target", arch],
-                   check=True, cwd=ROOT, env=env)
+    subprocess.run([guest_rustc.with_name("cargo"), *cmd, *target, "--target", arch],
+                   check=True, cwd=ROOT, env=linux)
 
 
 def check_gtk(sent, acked, width, height, light, dark, restored, *, resized=False):
@@ -907,6 +915,8 @@ def main():
     parser.add_argument("--rosetta-modules", type=Path,
                         help="translate Debian x86_64 Weston with the pinned Arch fuse and virtiofs modules")
     parser.add_argument("--x86-bridge", action="store_true", help="translate the bridge as well as the client")
+    parser.add_argument("--guest-rustc", type=Path,
+                        help="absolute guest rustc path with sibling cargo and the selected musl target (default: nightly)")
     parser.add_argument("--metal", action="store_true", help="verify full and partial Weston frames on the host GPU")
     parser.add_argument("--preview", action="store_true", help="passive AppKit preview and Metal presentation receipts")
     parser.add_argument("--paced", action="store_true", help="match PTY preview key intervals without AppKit")
@@ -986,7 +996,8 @@ def main():
     # is only initialized by the explicit --preview launch argument.
     preview_build = opts.preview or (opts.terminal and opts.abba and sys.platform == "darwin")
     build(run, example, opts.metal, arch, preview_build, tty_reference, viewer=opts.viewer,
-          diff_replay=opts.diff_replay, panel_keymap=opts.firefox and opts.viewer_manual)
+          diff_replay=opts.diff_replay, panel_keymap=opts.firefox and opts.viewer_manual,
+          guest_rustc=opts.guest_rustc)
     if not opts.kernel:
         return
     guest = PROBE / arch / "release" / ("examples/bridge" if example == "bridge" else "cocoa-way-bridge")

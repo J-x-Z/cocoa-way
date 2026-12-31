@@ -118,7 +118,7 @@ def app_viewer(folder, viewer, run):
                     for path in sorted(contents.rglob("*")) if path.is_file()}
 
 
-def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
+def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, guest_rustc=None):
     if app_slot and (gtk_fixture or guest_tools or panel):
         raise ValueError("the disposable app-slot kit is not a panel or catalog build")
     if panel and gtk_fixture:
@@ -132,7 +132,8 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="surface-kit-", dir=TARGET))
     print(folder, flush=True)
-    bridge["build"](folder, "gtk", viewer=True, panel_keymap=True, app_slot=app_slot)
+    bridge["build"](folder, "gtk", viewer=True, panel_keymap=True, app_slot=app_slot,
+                    guest_rustc=guest_rustc)
     viewer, guest, worker = (folder / name for name in ("cocoa-way-viewer", "cocoa-way-bridge", "cocoa-way-vm"))
     for program, source in [(viewer, bridge["PROBE"]), (guest, bridge["PROBE"] / bridge["ARCH"])]:
         path = source / "release" / program.name
@@ -220,8 +221,11 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--guest-tools", action="store_true", help="include the Linux read-only catalog helper")
+    parser.add_argument("--guest-rustc", type=Path,
+                        help="absolute guest rustc path with sibling cargo and aarch64-unknown-linux-musl (default: nightly)")
     parser.add_argument("--panel", action="store_true", help="include the Mac development panel")
     parser.add_argument("--app-slot", action="store_true", help="G2 offline staging lab only")
     args = parser.parse_args()
     os.umask(0o077)
-    build(guest_tools=args.guest_tools, panel=args.panel, app_slot=args.app_slot)
+    build(guest_tools=args.guest_tools, panel=args.panel, app_slot=args.app_slot,
+          guest_rustc=args.guest_rustc)

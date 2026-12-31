@@ -1,6 +1,6 @@
 # Cocoa-Way 3.0 development map
 
-**2026-12-30 · Developer Preview source snapshot · not a release.**
+**2026-12-31 · Developer Preview source snapshot · not a release.**
 For everyday use, stay on [main](https://github.com/J-x-Z/cocoa-way/tree/main).
 The default renderer is still Metal. Nothing here enables a new graphics
 driver in existing containers or replaces the Waypipe SSH path.
@@ -63,7 +63,33 @@ selecting another directory is not permission to run an arbitrary helper.
   For the ARM64 driver, [stage the pinned Wayland inputs](native/guest/proton/wayland/inputs.py)
   and pass the resulting `sysroot` and `aarch64-unix` directories to
   [the builder](native/guest/proton/wayland/build.py) as `--sysroot` and `--wine-unix`.
-* To include Linux app windows, pass `--surface-kit` and
+  The [Wayland data builder](native/guest/proton/wayland-data/build.py)
+  accepts either `--sources DIR` with `wine/` and `umu/`, or separate
+  `--wine-source DIR --umu-source DIR`. Supply the matching native and
+  PE drivers with `--unix` and `--pe`; for a source-built driver pass
+  `--driver-receipt-sha256` with the reviewed digest of its `receipt.json`.
+* For a source-built library use `--guest-builds UMU WAYLAND DATA VKD3D`
+  with `--arch-kit DIR --arch-sha256 HASH --renderer-kit DIR`. Add
+  `--wow64-builds WOW64 WINE32 DXVK` for the 32-bit catalog. The directories
+  are the [UMU](native/guest/proton/umu/build.py), Wayland driver and data,
+  VKD3D, WoW64 archive, Wine32 and DXVK build outputs, **not** an installed
+  Windows or Steam directory. The UMU builder accepts `--inputs DIR` for
+  the names in [sources.json](native/guest/proton/umu/sources.json) or repeated
+  `--input LOGICAL=PATH` for the original files in separate directories.
+  Mapped inputs use the same required sizes and digests. `--offline` requires
+  the locked Cargo sources and Rust targets to be present before assembly.
+  By default use the pinned Aether topology DLLs. Without the SDK, use
+  `--topology-c` for both the VKD3D build and preparation, omitting
+  `--aether-sdk`. The C pair has independent pins; the two builds are not
+  interchangeable. `--shared-frames` enables the dedicated 9 MiB transfer
+  slot. To try timeline notifications, pass `--fence-wake` to **both**
+  the renderer builder and the preparation command.
+* Build the Linux window kit with [build-surface-kit.py](scripts/build-surface-kit.py)
+  and `--guest-tools`. To use a toolchain other than Rustup's nightly,
+  pass `--guest-rustc /absolute/path/to/rustc` with Cargo next to it and
+  the `aarch64-unknown-linux-musl` target installed. This only selects
+  the guest compiler; the Mac viewer uses the host toolchain.
+  To include Linux app windows, pass `--surface-kit` and
   `--surface-kit-sha256` for the generated kit and its reviewed `kit.json`.
   On an installed ARM64 Linux VM, choose **Start + App Windows**. Use the
   bridge from the read-only **COCOA_WAY** disk, not a host directory share.
@@ -83,13 +109,33 @@ selecting another directory is not permission to run an arbitrary helper.
   Cmd+Shift+V sends text to Linux,
   Cmd+Shift+C replaces the Mac clipboard from Linux. Add Option for PNG.
   Paste separately; nothing syncs in the background.
-* In **Virtual Machines**, select a Windows .exe and review its files before
+* Open **Windows Apps** from the menu bar or sidebar, or use
+  `cocoa-wayctl open-panel windows-apps`. No Windows installation or
+  existing VM is required. Select a Windows .exe and review its files before
   launching. A DX11/DX12 hint from the executable's imports is not a compatibility
   test. Pick a mode manually if detection is inconclusive. For a file-only check,
   use `cocoa-wayctl --json app-inspect --directx FILE.exe`.
+  For x64, select only the files that belong to the app. Above 512 MiB,
+  up to 64 large data files are projected as read-only snapshots. The EXE,
+  approved DLLs and remaining files must still fit in 512 MiB; the combined
+  limit is 8 GiB. The guest never gets the host installation directory.
   The guest is offline and session changes are discarded. Use the
   bundled `cocoa-wayctl --json app-preview` to check the local runtime and
   storage. `cocoa_way_app_preview` provides read-only guidance, not execution.
+* For an **installed** Windows ARM64 VM, build the [diagnostics CD](scripts/build-windows-tools.py)
+  with `--windows-tools` alongside `--preview-app` and the Linux surface kit,
+  or build the ISO separately. In the machine's **More** menu, choose
+  **Start + Diagnostics & Tools ISO…**. Select the data ISO and manually
+  run `Diagnostics.cmd` inside Windows. The CD does not install a serial
+  driver; see [Guest Tools](guest-tools/) for the prerequisites.
+* [Neptune host assembly](scripts/build-winarm-neptune.py) is a separate
+  Windows graphics lab. `--build-host` rebuilds the server and sponsor from
+  the pinned dependency outputs. `--assemble-host` checks the result against
+  a source-built VMM. Pass `--bridge-archive SOURCE.tar` with
+  `--start-gate --rebuilt-tpm LIBTPMS --neptune-close LIBVIRGL` to use
+  the pinned BridgeVM source archive instead of a checkout. Generate it
+  in BridgeVM with `git archive --format=tar --prefix=src/ -o SOURCE.tar e505c35acb14c782d678617199ea2156289d93dd`.
+  These build steps neither boot a VM nor install a graphics driver.
 
 ## What was measured
 

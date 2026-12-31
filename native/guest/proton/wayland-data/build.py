@@ -1,7 +1,8 @@
 """Rebuild the 335-member Wayland add-on offline (Python 3.14, zstd 1.5.7, LLVM/LLD 23.1.2).
 
-Use original Arch Linux ARM packages, the UMU release from ../umu/sources.json,
-and --sources containing wine/ and umu/ at the revisions in sources.json.
+Use original Arch Linux ARM packages and the UMU release from ../umu/sources.json.
+Supply --sources containing wine/ and umu/ or both --wine-source and
+--umu-source pointing at the separate source roots pinned in sources.json.
 --unix is the archive driver, NOT the separate session WSI override. For a
 fresh ../wayland build supply its independently approved receipt SHA-256.
 That build may produce new output hashes; it does not change components.json.
@@ -209,9 +210,11 @@ def drivers(args):
 
 def assemble(args, work):
     files = drivers(args)
+    roots = {"wine": args.wine_source, "umu": args.umu_source,
+             "protocols": args.wine_source / "dlls/winewayland.drv"}
     for name, pin in PINS["notices"].items():
-        src = name.replace("protocols/", "wine/dlls/winewayland.drv/")
-        files["notices/" + name] = read(args.sources / src, pin)
+        group, leaf = name.split("/", 1)
+        files["notices/" + name] = read(roots[group] / leaf, pin)
     packages = PINS["packages"]
     alsa = arch(args.alsa, packages["alsa-lib-1.2.16.1-1-aarch64.pkg.tar.xz"], "alsa-lib")
     xkb = arch(args.xkbcommon, packages["libxkbcommon-1.13.3-1-aarch64.pkg.tar.xz"], "libxkbcommon")
@@ -275,8 +278,11 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    roots = parser.add_mutually_exclusive_group(required=True)
+    roots.add_argument("--sources", type=Path, help="source tree containing wine/ and umu/")
+    roots.add_argument("--wine-source", type=Path, help="Valve Wine source root (requires --umu-source)")
+    parser.add_argument("--umu-source", type=Path, help="UMU source root (requires --wine-source)")
     for name, hint in (
-        ("sources", "source tree with wine/ and umu/"),
         ("umu", UMU + ".tar.gz"),
         ("alsa", "Arch ARM alsa-lib-1.2.16.1-1 package"),
         ("xkbcommon", "Arch ARM libxkbcommon-1.13.3-1 package"),
@@ -291,6 +297,11 @@ def main():
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--lld", default="ld.lld")
     args = parser.parse_args()
+    if (args.wine_source is None) != (args.umu_source is None):
+        parser.error("use --sources alone or supply both --wine-source and --umu-source")
+    if args.sources is not None:
+        args.wine_source = args.sources / "wine"
+        args.umu_source = args.sources / "umu"
     print(json.dumps(build(args), sort_keys=True))
 
 
