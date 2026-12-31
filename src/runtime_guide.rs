@@ -158,7 +158,7 @@ pub(crate) fn app_preview(
         "panel":{"page":"windows-apps","command":"cocoa-wayctl open-panel windows-apps","requires_registered_vm":false,"local_approval_required":true},
         "network":false, "persistent_disk":false, "audio":false, "max_seconds":78,
         "rx_to_presented":"Optional app-run result: host receipt to reported presentation of distinct frames in ns (P50/P95/P99). Not input latency. Check samples and truncated; missing means unavailable.",
-        "observed_cadence":"Optional session result for a single root: first positive presentation of each distinct source frame, including startup. Average and 1% low are in millifps (divide by 1000). Low uses the slowest 1% of intervals, with at least 100 intervals. Not guest FPS or a benchmark score.",
+        "observed_cadence":"Optional session result for a single root: first positive presentation of each distinct source frame, including startup and pauses. Interpret the average alongside span_ns and longest_gap_ns; a gap alone does not identify its cause. Average and 1% low are in millifps (divide by 1000). Low uses the slowest 1% of intervals, with at least 100 intervals. Not guest FPS or a benchmark score.",
         "max_data_files":2047, "max_total_bytes":8589934592_u64,
         "panel_stop":"Stop also cancels file preparation in Windows Apps, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,

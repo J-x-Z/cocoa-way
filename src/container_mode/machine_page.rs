@@ -607,13 +607,7 @@ impl Cards<'_> {
         );
         self.label(body, &counts, TextStyle::Caption);
         if let Some(rate) = stats.observed_cadence {
-            let avg = rate.average_millifps as f64 / 1000.;
-            let label = app_text("Observed presentation", "实际呈现");
-            let mut line = format!("{label}: {avg:.1} FPS");
-            if let Some(low) = rate.low_1pct_millifps {
-                line.push_str(&format!("   1% low: {:.1} FPS", low as f64 / 1000.));
-            }
-            self.label(body, &line, TextStyle::Caption);
+            self.label(body, &session_cadence(rate), TextStyle::Caption);
         }
         if let Some(time) = stats.rx_to_presented {
             let label = app_text("Mac frame receipt to presentation", "Mac 收帧到呈现");
@@ -1472,6 +1466,28 @@ fn send(req: Request) {
 
 fn app_text(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current_language() == Language::SimplifiedChinese { zh } else { en }
+}
+
+fn session_cadence(rate: crate::game_session::cadence::Rate) -> String {
+    let fps = |value: u64| {
+        let hz = value as f64 / 1000.;
+        if value < 1000 { format!("{hz:.3}") } else { format!("{hz:.1}") }
+    };
+    let elapsed = |ns: u64| {
+        if ns < 1_000_000_000 {
+            format!("{:.1} ms", ns as f64 / 1_000_000.)
+        } else {
+            format!("{:.2} s", ns as f64 / 1_000_000_000.)
+        }
+    };
+    let avg = app_text("Session average (including pauses)", "全程平均（含停顿）");
+    let span = app_text("Observed", "观测时长");
+    let gap = app_text("Longest presentation gap", "最长呈现间隔");
+    let mut line = format!("{avg}: {} FPS", fps(rate.average_millifps));
+    if let Some(low) = rate.low_1pct_millifps {
+        line.push_str(&format!("   1% low: {} FPS", fps(low)));
+    }
+    format!("{line}\n{span}: {}   {gap}: {}", elapsed(rate.span_ns), elapsed(rate.longest_gap_ns))
 }
 
 fn choose_windows_diagnostics_iso(entry: Entry) {
@@ -3099,6 +3115,25 @@ fn checked_setup(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn session_pacing_keeps_load_gaps_and_fractional_lows_visible() {
+        let rate = crate::game_session::cadence::Rate {
+            frames: 380, span_ns: 82_537_238_166, average_millifps: 4592,
+            low_1pct_millifps: Some(56), low_01pct_millifps: None,
+            gap_p50_ns: 26_676_666, gap_p95_ns: 40_015_083, gap_p99_ns: 66_691_625,
+            longest_gap_ns: 61_849_576_625, longest_gap_endpoints: None,
+        };
+        let line = session_cadence(rate);
+        for value in ["4.6 FPS", "0.056 FPS", "82.54 s", "61.85 s"] {
+            assert!(line.contains(value), "{line}");
+        }
+        let short = session_cadence(crate::game_session::cadence::Rate {
+            low_1pct_millifps: None, longest_gap_ns: 18_200_000, ..rate
+        });
+        assert!(!short.contains("1% low"));
+        assert!(short.contains("18.2 ms"));
+    }
 
     #[test]
     fn app_import_note_tracks_only_selected_sdl_and_available_composition() {
