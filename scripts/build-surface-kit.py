@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the explicit single-app Linux viewer kit. No install, VM boot or network."""
 import argparse
+import ctypes
 import hashlib
 import io
 import json
@@ -118,7 +119,7 @@ def app_viewer(folder, viewer, run):
                     for path in sorted(contents.rglob("*")) if path.is_file()}
 
 
-def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, guest_rustc=None):
+def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, guest_rustc=None, output=None):
     if app_slot and (gtk_fixture or guest_tools or panel):
         raise ValueError("the disposable app-slot kit is not a panel or catalog build")
     if panel and gtk_fixture:
@@ -130,8 +131,30 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, 
     if any(p.resolve() != p for p in (cache, bridge["PROBE"])) or ROOT.stat().st_dev == Path("/").stat().st_dev:
         raise SystemExit("Use a checkout with build outputs on an external volume.")
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="surface-kit-", dir=TARGET))
-    print(folder, flush=True)
+    if output is not None:
+        output = output.absolute()
+        if (os.path.lexists(output) or output.parent.resolve(strict=True) != output.parent
+                or output.parent.stat().st_dev != TARGET.stat().st_dev):
+            raise ValueError("Expected a fresh --output on the checkout volume.")
+    if shutil.disk_usage(TARGET).free < 302 << 30:
+        raise ValueError("Reserve 300 GiB plus 2 GiB for this build.")
+    # Never expose an unfinished kit, including to a concurrent preview builder.
+    with tempfile.TemporaryDirectory(prefix=".cw-surface-", dir=TARGET) as staging:
+        work = Path(staging)
+        folder = work / "kit"
+        folder.mkdir(mode=0o700)
+        output = output or TARGET / ("surface-kit-" + work.name.removeprefix(".cw-surface-"))
+        print(output, flush=True)
+        assemble(folder, bridge, cache, gtk_fixture, guest_tools, panel, app_slot, guest_rustc)
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        if rename(bytes(folder), bytes(output), 4):  # Darwin RENAME_EXCL
+            raise OSError(ctypes.get_errno(), "exclusive kit publication failed", str(output))
+    print("Verified local kit. Nothing installed or started.")
+    return output
+
+
+def assemble(folder, bridge, cache, gtk_fixture, guest_tools, panel, app_slot, guest_rustc):
     bridge["build"](folder, "gtk", viewer=True, panel_keymap=True, app_slot=app_slot,
                     guest_rustc=guest_rustc)
     viewer, guest, worker = (folder / name for name in ("cocoa-way-viewer", "cocoa-way-bridge", "cocoa-way-vm"))
@@ -215,13 +238,13 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, 
         meta["sha256"][agent.name] = bridge["digest"](agent)
         meta["catalog"] = dict(worker_prefix="--guest-tools", guest_option="--publish-apps")
     (folder / "kit.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print("Verified local kit. Nothing installed or started.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cargo = runpy.run_path(str(ROOT / "scripts/cargo_sources.py"))
     cargo["arguments"](parser)
+    parser.add_argument("--output", type=Path, help="new kit directory on the checkout volume, e.g. BUILDS/surface")
     parser.add_argument("--guest-tools", action="store_true", help="include the Linux read-only catalog helper")
     parser.add_argument("--guest-rustc", type=Path,
                         help="absolute guest rustc path with sibling cargo and aarch64-unknown-linux-musl (default: nightly)")
@@ -231,4 +254,4 @@ if __name__ == "__main__":
     os.umask(0o077)
     with cargo["selected"](args):
         build(guest_tools=args.guest_tools, panel=args.panel, app_slot=args.app_slot,
-              guest_rustc=args.guest_rustc)
+              guest_rustc=args.guest_rustc, output=args.output)

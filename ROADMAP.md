@@ -117,7 +117,11 @@ selecting another directory is not permission to run an arbitrary helper.
   slot. To try timeline notifications, pass `--fence-wake` to **both**
   the renderer builder and the preparation command.
 * Build the Linux window kit with [build-surface-kit.py](scripts/build-surface-kit.py)
-  and `--guest-tools`. To use a toolchain other than Rustup's nightly,
+  and `--guest-tools`. Add `--output "$KIT/surface"` to publish a new
+  directory in the offline build root after signing and verification.
+  The builder does not replace an existing kit. Without this option it
+  prints a generated path under `target/`. Keep the directory only when
+  the build succeeds. To use a toolchain other than Rustup's nightly,
   pass `--guest-rustc /absolute/path/to/rustc` with Cargo next to it and
   the `aarch64-unknown-linux-musl` target installed. This only selects
   the guest compiler; the Mac viewer uses the host toolchain.
@@ -230,6 +234,14 @@ translated x64 checkpoints, with both offscreen and DXGI runs. The Linux x64
 FEX + Wine 11 runs with DXVK and Veneer matched one another offscreen.
 Their nonuniform pixel counts matched Windows, but the hashes differed.
 These results do not establish a faster Windows gaming route.
+
+### 32-bit DX11 on the Linux guest
+
+A standalone x86 port of the indexed SquidRoom scene ran at 1280 x 720
+in the WoW64 session on M4. The app completed 480 Presents and exited normally.
+The viewer merged 331 of 480 offered updates. Of 151 Metal submissions, 144
+had distinct positive presentation timestamps and 7 had none. These are
+different stages, not a 480-frame display result or evidence for Windows ARM.
 
 ### Visible x64 D3D11 on both guests
 
