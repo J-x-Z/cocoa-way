@@ -1756,8 +1756,8 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
     if let Some(kind) = view.app_storage_error {
         return match kind {
             std::io::ErrorKind::StorageFull => app_text(
-                "Windows runtime found. Allow 32 GiB free internally or 300 GiB externally, plus space for this session.",
-                "已找到 Windows 应用运行包，空间不足。除临时文件外，内置盘需留 32 GiB，外置盘需留 300 GiB。",
+                "Free up space on the disk containing the Windows runtime, then try again.",
+                "请在 Windows 应用运行包所在的磁盘上腾出空间，然后重试。",
             ),
             _ => app_text(
                 "Windows runtime found, but its storage is unavailable. Check the local APFS folder and reload the library.",

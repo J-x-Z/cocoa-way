@@ -461,7 +461,7 @@ fn graphics_failure(end: &serde_json::Value) -> Option<&'static str> {
 }
 
 pub(crate) const SPACE_REQUIRED: &str =
-    "Keep 32 GiB free on the internal disk or 300 GiB on an external drive, plus temporary app and session space.";
+    "Free up space on the disk containing the app preview runtime, then try again.";
 
 pub(super) fn finish(
     dx12: bool,

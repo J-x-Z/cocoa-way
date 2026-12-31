@@ -59,10 +59,6 @@ private struct Installer {
     }
 
     private var installGiB: Int64 { (expanded + 2 * gib - 1) / gib }
-    var spaceHint: String {
-        t("Allow \(installGiB + homeReserve) GiB in your home folder or \(installGiB + externalReserve) GiB on an external APFS drive.",
-          "在个人主目录安装需 \(installGiB + homeReserve) GiB 可用空间，外置 APFS 盘需 \(installGiB + externalReserve) GiB。")
-    }
 
     private func destination(_ parent: URL) throws -> (URL, Int64, dev_t) {
         let dir = parent.standardizedFileURL
@@ -97,9 +93,12 @@ private struct Installer {
             throw Problem(t("A preview is already here. Choose a different folder to keep both.",
                             "这里已安装预览版。请选择其他目录，原版本会保留。"))
         }
-        guard Int64(fs.f_bavail) * Int64(fs.f_bsize) >= minimumGiB * gib else {
-            throw Problem(t("This location requires \(minimumGiB) GiB available, including a \(reserveGiB) GiB reserve.",
-                            "在此处安装需 \(minimumGiB) GiB 可用空间，含 \(reserveGiB) GiB 预留。"))
+        let available = Int64(fs.f_bavail) * Int64(fs.f_bsize)
+        guard available >= minimumGiB * gib else {
+            let shortfall = ByteCountFormatter.string(fromByteCount: minimumGiB * gib - available,
+                                                     countStyle: .file)
+            throw Problem(t("Free about \(shortfall) more on this disk or choose another location.",
+                            "请在所选磁盘上再腾出约 \(shortfall) 空间，或选择其他位置。"))
         }
         return (result, reserveGiB * gib, device)
     }
@@ -226,7 +225,6 @@ private struct SetupView: View {
             picker.canCreateDirectories = true
             picker.directoryURL = files.homeDirectoryForCurrentUser
             picker.prompt = t("Install Here", "安装到这里")
-            picker.message = installer.spaceHint
             guard picker.runModal() == .OK, let root = picker.url else { return }
             let progress = Progress(totalUnitCount: installer.expanded)
             delegate.active = progress
@@ -285,19 +283,15 @@ private struct SetupView: View {
                     Button(t("Cancel", "取消")) { stopping = true; progress.cancel() }.disabled(stopping)
                 }
             } else {
-                Label(t("Choose where to install", "选择安装位置"),
-                      systemImage: "folder").font(.headline)
-                Text(t("Install in your home folder or on an external APFS drive. The app, tools and runtime stay together. Keep \(homeReserve) GiB free on internal storage or \(externalReserve) GiB externally. No existing installation is replaced.",
-                       "可安装在个人主目录或外置 APFS 盘。应用、工具和离线运行库放在同一目录，不覆盖已有版本。内置盘预留 \(homeReserve) GiB，外置盘预留 \(externalReserve) GiB。"))
-                    .fixedSize(horizontal: false, vertical: true)
                 if let issue {
                     Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
                     Button(t("Quit", "退出")) { NSApp.terminate(nil) }
                     Spacer()
-                    Button(t("Choose Folder…", "选择安装位置…"), action: choose)
-                        .keyboardShortcut(.defaultAction)
+                    Button(action: choose) {
+                        Label(t("Choose Folder…", "选择安装位置…"), systemImage: "folder")
+                    }.keyboardShortcut(.defaultAction)
                 }
             }
         }.padding(28).frame(width: 492)
