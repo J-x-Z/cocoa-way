@@ -1,7 +1,8 @@
 # Cocoa-Way 3.0 development map
 
-**2026-12-31 · Developer Preview source snapshot · not a release.**
-For everyday use, stay on [main](https://github.com/J-x-Z/cocoa-way/tree/main).
+**2026-12-31 · [3.0 Developer Preview](native/preview/RELEASE.md) · development continues on `main`.**
+For everyday use, stay on [2.1.6](https://github.com/J-x-Z/cocoa-way/releases/tag/v2.1.6).
+This page includes research builds. See the preview notes for what ships.
 The default renderer is still Metal. Nothing here enables a new graphics
 driver in existing containers or replaces the Waypipe SSH path.
 
@@ -18,15 +19,44 @@ driver in existing containers or replaces the Waypipe SSH path.
 | [DMA-BUF and shared resources](experiments/dmabuf/README.md) | Real PRIME slot, host Vulkan buffer and Metal texture verified across a VM. Direct DMA-BUF image import blocked on the tested stock driver. | A compatible ICD, producer fences, multiple in-flight resources, reset tests and actual window pacing. |
 | [AetherLang](native/aether-pins.json) | [Venus batch decoder](native/graphics/venus/dispatch.aeth), [guest topology](native/graphics/core/topology.aeth) and [indexed draw planner](native/graphics/core/mdi_plan.aeth) exercised in the preview. The normal application does not require the SDK. | Compare backends at equal queue limits on representative applications. Keep native fallbacks when there is no measured win. |
 
-## Local Developer Preview
+## Build the public VM preview
+
+The [download](https://github.com/J-x-Z/cocoa-way/releases/tag/v3.0.0-preview.1)
+needs no compiler. It is the **machines** edition, not the game runtime below.
+A normal `cargo build` still produces the 2.x baseline. To rebuild this edition,
+use an external APFS checkout, Apple silicon, macOS 26+, Xcode, Python 3.11+,
+Go 1.24+, rustup with stable Rust, and the [native dependencies](README.md#build-from-source).
+The build scripts check for 302 GiB free to stage the kit and 320 GiB for
+packaging. Those are developer workspace limits, not installation requirements.
+The viewer and guest builds are offline; populate both Cargo caches first.
+
+```sh
+rustup toolchain install nightly --profile minimal --target aarch64-unknown-linux-musl
+cargo fetch --locked --manifest-path graphics/surface-metal/Cargo.toml
+cargo +nightly fetch --locked --manifest-path graphics/wayland-lite/Cargo.toml
+mkdir -p "$PWD/target"
+build=$(mktemp -d "$PWD/target/preview.XXXXXXXX")
+python3 -IBS scripts/build-surface-kit.py --output "$build/kit"
+pin=$(shasum -a 256 "$build/kit/kit.json" | cut -d ' ' -f1)
+python3 -IBS scripts/build-vm-preview.py --surface-kit "$build/kit" \
+  --surface-kit-sha256 "$pin" \
+  --output "$build/Cocoa-Way-3.0-Developer-Preview-arm64.zip"
+```
+
+Compute the pin only for a kit you just built. If using someone else's kit,
+verify its digest with the builder first. For redistribution, supply the
+matching license bundle via `--notices PATH_TO_ZIP` and provide corresponding
+source. Local builds use ad hoc signing and won't have the release's signatures.
+
+## Local paired game builds
 
 The [offline guide](native/preview/DeveloperPreview.html) covers first launch,
 VM setup, Windows app import, independent Linux windows, sound, input and recovery.
 The full paired preview needs Apple Silicon, macOS 27 or later and writable,
 executable local APFS storage. Choose your own folder in your home directory
-(for example `~/Applications`) or on an external drive. The installer includes
-a free-space reserve of 32 GiB on the internal home volume or 300 GiB on an
-external drive. Leave additional space for game files and VM disks. This does
+(for example `~/Applications`) or on an external drive. The paired installer and
+game runtime keep 32 GiB free on either volume.
+Leave additional space for game files and VM disks. This does
 not change the stable app's requirements or the external build volume policy.
 
 Append `--installer` to the `prepare.py --preview-app` command below to create
@@ -35,9 +65,9 @@ The local, ad hoc signed installer restores independent APFS disk clones in a ne
 folder. It cannot replace another installation. Extract the ZIP, open
 **Install Cocoa-Way**, select the parent folder and use the menu bar after launch.
 No source checkout, developer tools or container service is needed on the target.
-The separate Windows VM path still needs Homebrew QEMU with EDK2. This is not
-a public distribution; signing, third-party distribution terms and other Macs
-still need review. No game content or Windows installation media are included.
+The separate Windows VM path still needs Homebrew QEMU with EDK2. A local
+build is not a redistribution license for its inputs. No game content or
+Windows installation media are included.
 
 ## How to try the source
 
@@ -357,7 +387,7 @@ These short, differently provisioned runs do not rank games or operating systems
    embedding machine-specific paths or distributing third-party binaries.
 
 [Search existing issues](https://github.com/J-x-Z/cocoa-way/issues) and name the
-component and test you plan to own before a large change. Target `dev/3.0` for
-experimental work. Include the revision, workload, driver, resolution, queue depth
+component and test you plan to own before a large change. Target `main` and
+include the revision, workload, driver, resolution, queue depth
 and a small sanitized result. Do not upload guest disks, personal file paths,
 full environment dumps or account data. See [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,13 +1,10 @@
 <p align="center"><img src="assets/icon.png" width="104" height="104" alt=""></p>
 <h1 align="center">Cocoa-Way</h1>
 
-> **3.0 development branch** · [Roadmap and measured results](ROADMAP.md) · [DMA-BUF lab](experiments/dmabuf/README.md)
->
-> This is source for contributors, not a 3.0 release. For normal use, see
-> [main](https://github.com/J-x-Z/cocoa-way/tree/main) or the [stable downloads](https://github.com/J-x-Z/cocoa-way/releases/latest).
-
 > [!IMPORTANT]
-> **Cocoa-Way 3.0 is under active development on [`dev/3.0`](https://github.com/J-x-Z/cocoa-way/tree/dev/3.0), with major breaking changes to the rendering and transport architecture; `main` remains the stable 2.x branch, so please coordinate substantial changes intended for upstream before starting work.**
+> **[3.0 Developer Preview](https://github.com/J-x-Z/cocoa-way/releases/tag/v3.0.0-preview.1)** is now on `main`. It adds a virtual machine manager, individual Linux app windows and experimental graphics paths. Expect bugs and breaking changes. For everyday use, choose **[2.1.6 stable](https://github.com/J-x-Z/cocoa-way/releases/tag/v2.1.6)**.
+>
+> [What's included and how to start](native/preview/RELEASE.md) · [Roadmap and measurements](ROADMAP.md). Please coordinate large changes before starting work.
 
 <div align="center">
 
@@ -19,7 +16,7 @@
 [![Mentioned in Awesome Rust](https://awesome.re/mentioned-badge.svg)](https://github.com/rust-unofficial/awesome-rust)
 [![Awesome Mac](https://img.shields.io/badge/Awesome-macOS-black?logo=apple)](https://github.com/jaywcjlove/awesome-mac)
 
-**A native macOS Wayland compositor and Linux application control plane.**
+**Run virtual machines and bring Linux applications to the Mac desktop.**
 
 [Demo](#demo) | [Install](#installation) | [Quick start](#quick-start) | [Container mode](#container-mode) | [Architecture](#architecture)
 
@@ -31,7 +28,9 @@
 
 Cocoa-Way receives the Wayland protocol on macOS and presents Linux applications through a Metal renderer. It can connect to an existing Linux machine with Waypipe or manage local GUI applications through Apple Container, Docker, and OrbStack.
 
-Applications are modeled around three objects:
+The [3.0 preview](native/preview/RELEASE.md) can also boot a Linux VM and show its applications in separate Mac windows without a container service or Waypipe.
+
+The container workflow uses three objects:
 
 - **Application profile**: saved image, command, runtime, presentation, audio, mounts, and environment settings.
 - **Application instance**: one running profile with its own process, logs, transport, and lifecycle state.
@@ -69,6 +68,8 @@ The Niri and DankMaterialShell setup in this video is an optional demo configura
 
 ## Installation
 
+For the 3.0 preview, follow the [preview instructions](native/preview/RELEASE.md). The Homebrew and container instructions below cover the stable workflow.
+
 ### Apple Container (for managed local applications)
 
 Apple Container is a separate Apple runtime and is not bundled with Cocoa-Way. Apple officially supports it on Apple silicon with macOS 26; see its [current requirements](https://github.com/apple/container#requirements). Install it before using Cocoa-Way's managed local application workflow:
@@ -99,7 +100,7 @@ The app bundle declares the minimum macOS version required by its bundled native
 
 ```bash
 brew install libxkbcommon pkg-config
-git clone --branch dev/3.0 https://github.com/J-x-Z/cocoa-way.git
+git clone https://github.com/J-x-Z/cocoa-way.git
 cd cocoa-way
 cargo build --release
 ```
@@ -108,7 +109,7 @@ For the optional **Virtual Machines** panel on a supported Mac running macOS 13 
 
 `cocoa-wayctl machine-plan` lists media requirements; `machines` reports the last probe, not a boot guarantee. Use `app-plan` and `guest-desktops` for compatibility guidance. For developers, `acceleration-plan` describes optional workload comparisons and `acceleration-check systems DIR` verifies a local SDK without executing it. No SDK is needed for the default build.
 
-`waypipe-darwin` is required on the Mac for transported applications. We recommend [Waypipe-Darwin 0.11.3](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.3-darwin.1). The Linux host or GUI-ready container image also needs a compatible Waypipe server.
+`waypipe-darwin` is required on the Mac for the classic SSH and managed container paths. We recommend [Waypipe-Darwin 0.11.3](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.3-darwin.1). The Linux host or GUI-ready container image also needs a compatible Waypipe server.
 
 An explicit `waypipe_path` in a profile takes precedence. Otherwise, the app and `run_waypipe.sh` check `COCOA_WAY_WAYPIPE` (an executable path), then `PATH`, then standard package manager locations. Remove an old development override to follow Homebrew upgrades.
 

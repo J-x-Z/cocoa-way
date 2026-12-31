@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+      # Previews ship a separate VM kit and are not stable Cargo releases.
+      - '!v*-preview.*'
 
 permissions:
   contents: read
