@@ -102,7 +102,7 @@ fn display_budget_requires_stable_surplus_and_valid_feedback() {
             if i == 17 { limit } else { 2 }
         );
     }
-    assert_eq!(gate.observe(19 * T, 54, T), limit);
+    assert_eq!(gate.observe(19 * T, 54, T), 2);
     assert_eq!(gate.observe(21 * T, 57, T), 2);
     // Distinct offer count remains high but the output is now at half rate.
     for i in 1..=24 {
@@ -118,6 +118,30 @@ fn display_budget_requires_stable_surplus_and_valid_feedback() {
     }
     assert_eq!(gate.observe(25 * T, 42, T), 2);
     assert_eq!(gate.observe(26 * T, 1, T), 2);
+}
+
+#[cfg(all(test, feature = "std", cw_aether_surface))]
+#[test]
+fn a_missed_single_ticket_cools_down_even_with_surplus() {
+    const T: u64 = 8_333_333;
+    let mut gate = DisplayBudget::default();
+    let limited = if engine() == "rust" { 2 } else { 1 };
+    for i in 1..=16 {
+        assert_eq!(gate.observe(T * i, 4 * i, T), 2);
+    }
+    assert_eq!(gate.observe(T * 17, 68, T), limited);
+    // After a 2T gap, surplus must not turn a short stall into periodic loss.
+    const RETRY: u64 = 19 + (16 + 2) * 8;
+    for i in 19..RETRY {
+        assert_eq!(gate.observe(T * i, 4 * i, T), 2);
+    }
+    assert_eq!(gate.observe(T * RETRY, 4 * RETRY, T), limited);
+    assert_eq!(gate.observe(T * (RETRY + 2), 4 * (RETRY + 2), T), 2);
+    // A new epoch must not inherit the old window's cooldown.
+    for i in 1..=16 {
+        assert_eq!(gate.observe(T * i, 2 * i, T), 2);
+    }
+    assert_eq!(gate.observe(T * 17, 34, T), limited);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -10,8 +10,8 @@ fn main() {
             "cw_surface",
             "surface.aeth",
             "surface.c",
-            "c0e683e69f8bcabaa5daff72526e41f91c3681863c144e5b4433a8a781835c7b",
-            "610d94235f4074b7fafd8b419392ef131c51f734067a7948ef9a0af8c8f4e650",
+            "4a1020cc5c2a1bbcbb0a41fe3042fc1c02dfca5ec9bd834923716914cf8ab35a",
+            "e1e256eee245a4db40b62160fb8d021bce5fa468780995059d1c96861a5eaaeb",
         );
         println!("cargo:rustc-cfg=cw_aether_surface");
         println!("cargo:rustc-env=CW_SURFACE_ENGINE={backend}");
