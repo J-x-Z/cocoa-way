@@ -371,13 +371,15 @@ def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False):
     return exe.read_bytes()
 
 
-def preview(work, library, cache, wow, surface):
+def preview(work, library, cache, wow, surface, *, offline=False):
     """Build a private, movable folder, never a public release or global installation."""
+    from engine import cargo_environment
+
     root = HERE.parents[2]
     target = cache / "preview"
     target.mkdir(mode=0o700, exist_ok=True)
     private_root(target)
-    env = dict(os.environ, TMPDIR=str(work), CARGO_TARGET_DIR=str(target),
+    env = dict(cargo_environment(offline), TMPDIR=str(work), CARGO_TARGET_DIR=str(target),
                CARGO_INCREMENTAL="0", CLANG_MODULE_CACHE_PATH=str(target / "clang-cache"),
                SWIFT_MODULE_CACHE_PATH=str(target / "swift-cache"),
                COCOA_WAY_SESSION_PINFILE=str(library / "session.pins"))
@@ -429,6 +431,9 @@ def main():
     parser.add_argument("--aether-sdk", type=Path,
                         help="AetherLang 0.4.1 directory for LLVM kernels (otherwise portable C)")
     parser.add_argument("--engine-cache", type=Path, help="external Cargo/Swift cache directory")
+    parser.add_argument("--offline", action="store_true",
+                        help="keep all Cargo steps offline (also CARGO_NET_OFFLINE=true); "
+                             "requires cached or vendored locked dependencies and local Rust targets")
     parser.add_argument("--shared-frames", action="store_true",
                         help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
     args = parser.parse_args()
@@ -488,7 +493,8 @@ def main():
                     "engine cache must be on the destination volume, outside the library")
             tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
             pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc,
-                                shared_frames=args.shared_frames)
+                                shared_frames=args.shared_frames, offline=args.offline,
+                                preview=args.preview_app)
             for name, pin in pins.items():
                 components.engines[name] = Path(work) / name
                 group = components.pins["session" if name == "cw-pad" else "assets"]
@@ -499,7 +505,7 @@ def main():
         if args.include_wow64:
             components.generation(library, True, False)
         if args.preview_app:
-            preview(Path(work), library, cache, args.include_wow64, surface)
+            preview(Path(work), library, cache, args.include_wow64, surface, offline=args.offline)
         budget(product)
         rename = LIBC.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)

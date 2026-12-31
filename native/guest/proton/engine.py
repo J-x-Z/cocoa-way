@@ -13,6 +13,10 @@ GRAPHICS = NATIVE / "graphics"
 VENUS = GRAPHICS / "venus"
 HOST = VENUS / "darwin"
 TRIPLE = "arm64-apple-macos27.0"
+HOST_TARGET = "aarch64-apple-darwin"
+GUEST_TARGET = "aarch64-unknown-linux-musl"
+VIEWER = NATIVE.parent / "graphics/surface-metal/Cargo.toml"
+BRIDGE = NATIVE.parent / "graphics/wayland-lite/Cargo.toml"
 # virglrenderer 50282235, including its configured public version header.
 HEADERS = {
     "virglrenderer.h": "0b39479c6dbad50d0b94adbd681e124d3c1a77cb0560309ed493241644730cf8",
@@ -39,10 +43,40 @@ def signed(path, entitlements=None):
     path.chmod(0o500)
 
 
-def build_bridge(work, cache, env, rustc, features):
-    target = "aarch64-unknown-linux-musl"
-    manifest = NATIVE.parent / "graphics/wayland-lite/Cargo.toml"
-    executable = work / "cocoa-way-bridge"
+def cargo_environment(offline=False):
+    env = os.environ.copy()
+    if offline or env.get("CARGO_NET_OFFLINE", "").lower() == "true":
+        env.update(CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0")
+    return env
+
+
+def check_target(work, env, target):
+    # rustc can print a target directory even when rust-std is absent.
+    try:
+        directory = subprocess.check_output(
+            [env.get("RUSTC", "rustc"), "--print", "target-libdir", "--target", target],
+            cwd=work, env=env, text=True, timeout=30).strip()
+        if directory and any(Path(directory).glob("libstd-*.rlib")):
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    option = " (or select it with --guest-rustc)" if target == GUEST_TARGET else ""
+    raise ValueError(f"offline build needs a local Rust toolchain with rust-std for {target}{option}")
+
+
+def check_sources(cwd, env, manifest, *selection):
+    # Check only the selected build graph, not test or unrelated target dependencies.
+    probe = dict(env, CARGO_TARGET_DIR=str(Path(env["TMPDIR"]) / "cargo-probe"))
+    try:
+        subprocess.run(["cargo", "tree", "--locked", "--offline", "--edges", "normal,build",
+                        "--manifest-path", manifest, *selection], cwd=cwd, env=probe,
+                       stdout=subprocess.DEVNULL, check=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"offline dependency check failed for {manifest.relative_to(NATIVE.parent)}; "
+                         "check Cargo, Cargo.lock and cached or vendored sources (not --engine-cache)") from exc
+
+
+def guest_environment(env, rustc):
     linux = dict(env, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="rust-lld",
                  CARGO_PROFILE_RELEASE_STRIP="symbols", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     linux.pop("MACOSX_DEPLOYMENT_TARGET", None)
@@ -50,11 +84,20 @@ def build_bridge(work, cache, env, rustc, features):
         if not rustc.is_absolute() or not rustc.is_file():
             raise ValueError("expected absolute guest Rust compiler path")
         linux["RUSTC"] = str(rustc)
-    subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", manifest,
-                    "--bin", executable.name, "--features", features,
-                    "--target-dir", cache, "--target", target, "-j", "3"],
-                   cwd=work, env=linux, timeout=1800, check=True)
-    shutil.copyfile(cache / target / "release" / executable.name, executable)
+    return linux
+
+
+def cargo_build(work, cache, env, manifest, name, selection):
+    offline = ["--offline"] if env.get("CARGO_NET_OFFLINE") == "true" else []
+    subprocess.run(["cargo", "build", "--locked", *offline, "--release", "--manifest-path", manifest,
+                    "--bin", name, *selection, "--target-dir", cache, "-j", "3"],
+                   cwd=work, env=env, timeout=1800, check=True)
+
+
+def build_bridge(work, cache, linux, selection):
+    executable = work / "cocoa-way-bridge"
+    cargo_build(work, cache, linux, BRIDGE, executable.name, selection)
+    shutil.copyfile(cache / GUEST_TARGET / "release" / executable.name, executable)
     check_guest(executable)
     return executable
 
@@ -82,9 +125,10 @@ def build_pad(work, env, compiler, rustc):
     else:
         run("/usr/bin/xcrun", "clang", "-target", "aarch64-unknown-linux-gnu",
             "-std=c17", "-ffreestanding", "-O3", "-c", GRAPHICS / "input/codec.c", "-o", "control.o")
-    rustc = rustc or Path(shutil.which("rustc") or "rustc")
+    command = env.get("RUSTC", "rustc") if env.get("CARGO_NET_OFFLINE") == "true" else "rustc"
+    rustc = rustc or Path(shutil.which(command) or command)
     shutil.copyfile(GRAPHICS / "input/gamepad.rs", work / "gamepad.rs")
-    run(rustc, "--edition=2024", "--target", "aarch64-unknown-linux-musl", "-Dwarnings",
+    run(rustc, "--edition=2024", "--target", GUEST_TARGET, "-Dwarnings",
         "-Clinker=rust-lld", "-Clinker-flavor=ld.lld", "-Copt-level=s", "-Cstrip=symbols",
         "-Cpanic=abort", "-Clink-arg=control.o",
         "--remap-path-prefix", str(rustc.parent.parent) + "=/rust", "gamepad.rs", "-o", "cw-pad")
@@ -93,7 +137,8 @@ def build_pad(work, env, compiler, rustc):
     return pad
 
 
-def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False):
+def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False,
+          offline=False, preview=False):
     """Never run the built host or viewer. The launcher binds both final hashes."""
     for name, expected in HEADERS.items():
         source = headers / name
@@ -105,7 +150,7 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
             raise ValueError("wrong renderer header: " + name)
         (work / name).write_bytes(data)
 
-    env = os.environ.copy()
+    env = cargo_environment(offline)
     env.update(TMPDIR=str(work), MACOSX_DEPLOYMENT_TARGET="27.0")
     env.pop("COCOA_WAY_AETHC_CORE", None)
     if compiler:
@@ -117,13 +162,25 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
     def run(*cmd, timeout=240):
         subprocess.run(cmd, cwd=work, env=env, timeout=timeout, check=True)
 
+    features = "game-slot" if shared_frames else "game-session"
+    host_args = ["--features", features, "--target", HOST_TARGET]
+    guest_args = ["--features", features, "--target", GUEST_TARGET]
+    linux = guest_environment(env, rustc)
+    if env.get("CARGO_NET_OFFLINE") == "true":
+        check_target(work, linux, GUEST_TARGET)
+        check_target(work, env, HOST_TARGET)
+        check_sources(work, linux, BRIDGE, *guest_args)
+        check_sources(work, env, VIEWER, *host_args)
+        if preview:
+            root = NATIVE.parent
+            check_sources(root, dict(cargo_environment(offline), TMPDIR=str(work)), root / "Cargo.toml")
+
     lib = work / "libvirglrenderer.1.dylib"
     pins = components.pins["assets"]
     components.stage(lib, pins["runtime/" + lib.name], 0o500)
     provider = pins["runtime/provider/libvulkan.dylib"][1]
     cc = ["/usr/bin/xcrun", "clang", "-target", TRIPLE, "-Wall", "-Wextra", "-Werror",
           "-std=c17", "-D_DARWIN_C_SOURCE", "-I", work]
-    features = "game-slot" if shared_frames else "game-session"
     run(*cc, "-pedantic", "-O1", "-Dg2_renderer_open=g2_vee_renderer_open",
         *(["-DCW_GAME_SLOT=1"] if shared_frames else []),
         "-c", HOST / "Shim24.c", "-o", "shim.o")
@@ -155,12 +212,9 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
                 "-o", src.stem + ".o")
 
     viewer = work / "cocoa-way-viewer"
-    manifest = NATIVE.parent / "graphics/surface-metal/Cargo.toml"
-    run("cargo", "build", "--manifest-path", manifest, "--bin", viewer.name,
-        "--release", "--locked", "--features", features, "--target-dir", cache,
-        "--target", "aarch64-apple-darwin", "-j", "3", timeout=1800)
+    cargo_build(work, cache, env, VIEWER, viewer.name, host_args)
     # Cargo's executable may be hardlinked to a cache entry. Never sign it in place.
-    shutil.copyfile(cache / "aarch64-apple-darwin/release" / viewer.name, viewer)
+    shutil.copyfile(cache / HOST_TARGET / "release" / viewer.name, viewer)
     viewer.chmod(0o700)
     run("/usr/bin/xcrun", "strip", "-S", viewer)
     signed(viewer)
@@ -184,6 +238,6 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
         "-Xlinker", "-rpath", "-Xlinker", "@executable_path", "-o", host)
     run("/usr/bin/xcrun", "strip", "-S", host)
     signed(host, NATIVE / "machines/entitlements.plist")
-    bridge = build_bridge(work, cache, env, rustc, features)
+    bridge = build_bridge(work, cache, linux, guest_args)
     pad = build_pad(work, env, compiler, rustc)
     return {p.name: [p.stat().st_size, digest(p)] for p in (host, viewer, bridge, pad)}
