@@ -136,20 +136,37 @@ final class VenusWireOwner {
         }
     }
 #if CW_GAME_SLOT
-    fileprivate func exportGameSlot(context: UInt32, mapped: UInt32) throws -> (resource: UInt32, file: FileHandle) {
+    fileprivate func exportGameSlot(context: UInt32, blobs: StandardBlobResources) throws -> (resource: UInt32, file: FileHandle) {
         guard maximumBytes == VenusGraphicsProfile.game.budget, let native, !stopping,
               nativeOpens == 1, nativeCloses == 0, failures == 0, submissions == 0,
               asyncToken == 0, asyncPins.isEmpty, closing.isEmpty,
               contexts.count == 1, contexts.contains(context),
               resources.count == 1, let (id, entry) = resources.first,
-              entry.context == context, entry.blob == 0, id == mapped,
+              entry.context == context, entry.blob == 0, blobs.owns(id),
               peakBytes == UInt64(OwnedBlobBacking.gameSlotBytes)
         else { throw GPUCode.invalidResource }
-        var type: UInt32 = 0, fd: Int32 = -1
-        try require(g2_renderer_blob_export_fd(native, id, &type, &fd), "game slot export")
-        guard fd >= 0 else { throw GPUCode.invalidResource }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard type == 3 else { try? file.close(); throw GPUCode.invalidResource }
+        // Only a live, settled DRM mapping can be borrowed. A failed UNMAP can
+        // leave a quarantined VZ alias, so checking just the alias count is unsafe.
+        let use = try blobs.beginProviderUse(id: id)
+        let file: FileHandle
+        do {
+            file = try blobs.withProviderBacking(use) { backing in
+                guard backing.size == OwnedBlobBacking.gameSlotBytes else { throw GPUCode.invalidResource }
+                var type: UInt32 = 0, fd: Int32 = -1
+                try require(g2_renderer_blob_export_fd(native, id, &type, &fd), "game slot export")
+                guard fd >= 0 else { throw GPUCode.invalidResource }
+                let copy = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                guard type == 3 else { try? copy.close(); throw GPUCode.invalidResource }
+                return copy
+            }
+        } catch {
+            _ = try blobs.finishProviderUse(use, success: false)
+            throw error
+        }
+        let settled = try blobs.finishProviderUse(use, success: true)
+        guard settled.replySuccess, !settled.cancelled, !settled.needsCleanup else {
+            try? file.close(); throw GPUCode.invalidResource
+        }
         return (id, file)
     }
 #endif
@@ -255,16 +272,15 @@ final class VenusGuestBoundary {
     var gpuPending: Bool { flight != nil }
     var acceptingWork: Bool { !stopped }
 #if CW_GAME_SLOT
-    private var mappedBootBlob: UInt32?
     func exportGameSlot() throws -> (resource: UInt32, file: FileHandle) {
         guard lifecycle == .active, !stopped, !resetting, !terminalStop, !gpuPending,
               generation == 0, blobs.generation == 0, !blobs.stopped,
               contexts.count == 1, let (context, bound) = contexts.first, bound.live,
-              let mappedBootBlob, blobs.owns(mappedBootBlob), blobs.pendingCount == 0,
-              blobs.resourceCount == 1, blobs.allocatedBytes == UInt64(OwnedBlobBacking.gameSlotBytes),
+              blobs.pendingCount == 0, blobs.resourceCount == 1,
+              blobs.allocatedBytes == UInt64(OwnedBlobBacking.gameSlotBytes),
               core.allocatedBytes == blobs.allocatedBytes
         else { throw GPUCode.invalidResource }
-        return try owner.exportGameSlot(context: context, mapped: mappedBootBlob)
+        return try owner.exportGameSlot(context: context, blobs: blobs)
     }
 #endif
     init(addressSpace: BlobAddressSpace, maximumBytes: UInt64 = 1024 * 1024, asynchronousGPU: Bool = false) throws {
@@ -339,14 +355,6 @@ final class VenusGuestBoundary {
                 normalized[20] = 0
                 core.process(normalized, queue: queue, outputCapacity: capacity, readMemory: readMemory) { result in
                     guard epoch == self.generation, !self.stopped, let result else { completion(nil); return }
-#if CW_GAME_SLOT
-                    // A quarantined alias can survive a failed UNMAP. Only a settled MAP is evidence.
-                    if command == 0x208, result.code == .mapInfo, request.count == 40 {
-                        self.mappedBootBlob = GPUWire.u32(request, 24)
-                    } else if command == 0x209 || command == 0x102 {
-                        self.mappedBootBlob = nil
-                    }
-#endif
                     var data = result.response
                     if data.count >= 24 { data.replaceSubrange(4..<8, with: request[4..<8]); data[20] = request[20] }
                     completion(GPUCompletion(code: result.code, response: data, command: result.command, fenced: result.fenced))
