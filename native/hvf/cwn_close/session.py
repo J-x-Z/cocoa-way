@@ -35,8 +35,8 @@ MVK_SHA = "e21bceade8d0638bb2bc041f3166fbd54da19fa0958d8bbaff584afd7958d542"
 # The offline packager does not grant boot rights. Each approved build
 # receipt fixes a complete host, VMM, OpenSSL and frame-source combination.
 SOURCE_RECEIPTS = {
-    "copy": "4b81bde42acc2a6ba85146d2a6c2c1e1d33bd5f7a20ebe702709d5b01014cb78",
-    "pair": "5b41ee4bd84ca72344d2445c8b3648ae28e1e2262110aede9fdae160a1a4bcd3",
+    "copy": "176ba224ad3b6d22a005397d4fd96a9eb942d1bd8011412604befbd6f7133ba4",
+    "pair": "481dff3a4b41c8bdde1228dc30b3079e995f58311476643f3a6703ecc8143468",
 }
 HOST = {
     "cocoa-way-neptune-server": "ba2b371db911eadf51041e163340acedd226a5a20784127f4a38522a3c5b1024",

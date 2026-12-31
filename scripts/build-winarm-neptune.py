@@ -50,7 +50,7 @@ SOURCE_VMM = {
     "Frameworks/libtpms.0.dylib": SOURCE_TPM,
 }
 SOURCE_HOST = {
-    "MacOS/cocoa-way-neptune-server": "9068739ddfcc9f49cd927ce8d21c4e6b88243a54cc92d19ddef8644ffd4645f4",
+    "MacOS/cocoa-way-neptune-server": "4456deda38c200f98ce5329080c7c8ebf48473ab5f520050a7724c915038d9ba",
     "MacOS/cocoa-way-neptune-sponsor.bundle": "c5a66497d87d015200cf9567c708d43ed0b50034689e6e845cb25a8a678d54db",
     "Frameworks/libcw12.dylib": "faaded70381f093d76a2bb96b27c8bf67030779778b3fd9e1e08c4889b9aac05",
     "Frameworks/libdxmt-native.dylib": "088e417ab59cfafe60b1a91f2d243fcc7f6886eef0eec462b9d07809f6ef6f84",
@@ -62,7 +62,7 @@ CW12_TREE = "7dcb1fe6e9a093678ff63c8e361829f898dc70d410f0c1cc5e80ebe06efd450c"
 BORROW_RECEIPT = "3b88d8021449e3b4f91cfb7f9fb5f24f2688fa301a27d879eb620628e100138e"
 BORROW_TREE = "bb4088041d668f1be82e64968b780eb2a323d846cefac5691c29c8fd2fd5d84b"
 # A separate offline build identity, never a boot approval.
-BORROW_SERVER_SHA = "1410ef511eeaad92899abb3b05c389fd02d3fe90f17448c01169844cdcff7b36"
+BORROW_SERVER_SHA = "b16ed4a849e5bf4f578a3b5805cc0e591228162b027cbe8bcf3e7ec3f71ce9e5"
 FLOOR = 300 << 30
 SCRATCH = 2 << 30
 
@@ -378,6 +378,10 @@ def build_host(args):
             outputs = cmake_inputs(paths, w, out, mvk, borrow_settings=borrow_settings)
             run("--build", out, "--parallel", "2", "--target",
                 "cocoa_way_neptune_server", "cocoa_way_neptune_sponsor")
+            # Report the locally built candidate before strict verification and
+            # cleanup. Neither the caller nor a receipt can override its pin.
+            candidate = outputs["MacOS/cocoa-way-neptune-server"]
+            print("offline server candidate SHA256:", w.digest(candidate), flush=True)
             if borrow:
                 server_sha, server_stamp = check_borrow_server(
                     w, outputs["MacOS/cocoa-way-neptune-server"], nm, sandbox, env)

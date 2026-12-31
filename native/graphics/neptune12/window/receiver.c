@@ -60,9 +60,32 @@ bool cwn_deliver(struct cwn_notice n, bool signal)
     return ok;
 }
 
+/* Only for a view that has not been accepted by the consumer. */
+static int reject_view(struct cwn_receiver *r)
+{
+    struct cwn_pipe *p=r->pipe;
+    cwsi_cancel_read(p->image,&p->view);
+    p->view=(cwsi_view){0};
+    return fault(r,E_FAIL);
+}
+
+static int acquire_source(struct cwn_receiver *r)
+{
+    struct cwn_pipe *p=r->pipe;
+    uint64_t n=r->reply.serial;
+    int rc=cwsi_acquire(p->image,n,&p->view);
+    if (rc==CWSI_AGAIN) return 1;
+    if (rc!=CWSI_OK) return fault(r,E_FAIL);
+    if (p->view.owner!=p->image || p->view.serial!=n || !p->view.generation ||
+        (p->image_generation && p->view.generation!=p->image_generation))
+        return reject_view(r);
+    p->image_generation=p->view.generation;
+    p->transfer=OFFERING;
+    return 0;
+}
+
 /* A watch is valid only for the exact receipt the guest just inspected.
- * The separate fence never authorizes reuse. The next ring read must still
- * pass acquire, collect and (when closing) the display drain. */
+ * The separate fence never authorizes reuse or advances the receipt. */
 int cwn_watch(struct cwn_receiver *r, void *object, const struct cwn_packet *packet)
 {
     struct cwn_pipe *p=r->pipe;
@@ -71,16 +94,14 @@ int cwn_watch(struct cwn_receiver *r, void *object, const struct cwn_packet *pac
     struct cwn_packet want=r->reply;
     want.retired=p->ticket+1;
     if (memcmp(&want,packet,sizeof want)) return fault(r,E_INVALIDARG);
-    bool producer=false;
-    enum cwn_edge edge=CWN_DRAWABLE;
-    if (p->transfer==COPYING && want.phase==CWN_COPYING) producer=true;
-    else if (p->transfer==OFFERING && want.phase==CWN_COPYING) edge=CWN_DRAWABLE;
+    enum cwn_edge edge;
+    if ((p->transfer==COPYING || p->transfer==OFFERING) && want.phase==CWN_COPYING)
+        edge=CWN_DRAWABLE;
     else if ((p->transfer==READING || p->transfer==DISPLAYING) && want.phase==CWN_QUEUED)
         edge=r->sink.display_pending && want.sync ? CWN_FRAME : CWN_READER;
-    else if (p->transfer==IDLE && p->tail && want.phase==CWN_DRAINING) {
-        producer=!p->drain_started;
+    else if (p->transfer==IDLE && p->tail && want.phase==CWN_DRAINING)
         edge=CWN_SEAL;
-    } else return fault(r,E_INVALIDARG);
+    else return fault(r,E_INVALIDARG);
 
     if (!p->progress) {
         ID3D12Fence *f=NULL;
@@ -99,8 +120,12 @@ int cwn_watch(struct cwn_receiver *r, void *object, const struct cwn_packet *pac
     }
     if (object!=p->progress || ID3D12Fence_GetCompletedValue(p->progress)!=p->ticket)
         return fault(r,E_INVALIDARG);
+    /* The producer may have finished since the guest read COPYING. Hold
+     * that view for the next read and arm drawable credit, not a second
+     * queue signal. The display checks readiness as it registers the watch. */
+    if (p->transfer==COPYING && acquire_source(r)<0) return -1;
     ++p->ticket;
-    if (producer) {
+    if (p->transfer==COPYING || (edge==CWN_SEAL && !p->drain_started)) {
         /* The copy or terminal DIRECT fence has already been enqueued.
          * Append a marker instead of blocking the NPT dispatch thread. */
         if (ID3D12CommandQueue_Signal(p->direct,p->progress,p->ticket)!=S_OK)
@@ -110,6 +135,7 @@ int cwn_watch(struct cwn_receiver *r, void *object, const struct cwn_packet *pac
         ID3D12Fence_AddRef(p->progress);
         if (r->sink.watch(r->sink.user,n)) {
             cwn_deliver(n,false);
+            if (p->transfer==OFFERING) return reject_view(r);
             return fault(r,E_FAIL);
         }
     }
@@ -284,24 +310,17 @@ int cwn_progress(struct cwn_receiver *r)
     if (!authorized(r)) return fault(r,E_ABORT);
     uint64_t n=r->reply.serial;
     if (p->transfer==COPYING) {
-        int rc=cwsi_acquire(p->image,n,&p->view);
-        if (rc==CWSI_AGAIN) return 1;
-        if (rc!=CWSI_OK) return fault(r,E_FAIL);
-        if (p->view.owner!=p->image || p->view.serial!=n || !p->view.generation ||
-            (p->image_generation && p->view.generation!=p->image_generation)) {
-            cwsi_cancel_read(p->image,&p->view);
-            return fault(r,E_FAIL);
-        }
-        p->image_generation=p->view.generation;
-        p->transfer=OFFERING;
+        int rc=acquire_source(r);
+        if (rc) return rc;
+    } else if (p->transfer==OFFERING &&
+               FAILED(ID3D12Device_GetDeviceRemovedReason(cwsi_device(p->ctx)))) {
+        /* A view acquired on a previous ring call has waited for credit. */
+        return reject_view(r);
     }
     if (p->transfer==OFFERING) {
         int rc=r->sink.offer(r->sink.user,p->image,&p->view,r->reply.sync);
         if (rc==1) return 1;
-        if (rc) {
-            cwsi_cancel_read(p->image,&p->view);
-            return fault(r,E_FAIL);
-        }
+        if (rc) return reject_view(r);
         p->view=(cwsi_view){0};
         p->transfer=READING;
         r->reply.phase=CWN_QUEUED;
