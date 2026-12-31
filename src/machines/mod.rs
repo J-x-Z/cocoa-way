@@ -702,6 +702,12 @@ impl View {
             && self.limits.as_ref().is_some_and(|limits| limits.installer_once)
     }
 
+    // A missing ISO is normal after installation. Offer recovery even on
+    // a cold scan, but don't turn it into a boot error or require the ISO.
+    pub fn offer_replacement(&self, row: &Row) -> bool {
+        !row.can_install && row.entry.spec.installer.is_some() && self.installer_once_available(row)
+    }
+
     // Never serialize Entry, paths, guest identity data or untrusted helper
     // messages into diagnostics shared with an MCP client.
     pub(crate) fn summary(&self, inventory: bool) -> serde_json::Value {
@@ -806,6 +812,7 @@ impl View {
                     "saved_installer_present":r.can_install,
                     "saved_installer_failed":r.saved_installer_failed,
                     "installer_once_available":self.installer_once_available(r),
+                    "installer_replacement_offered":self.offer_replacement(r),
                     "windows_diagnostics_iso_available":self.windows_diagnostics_iso_available(r),
                     "viewer_clipboard_available":self.viewer_clipboard_available(r),
                     "viewer_playback_available":self.viewer_playback_available(r),

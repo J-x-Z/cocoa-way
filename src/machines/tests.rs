@@ -1948,6 +1948,56 @@ fn guest_catalog_rejects_wrong_sources_and_bad_data_without_losing_vm_events() {
 }
 
 #[test]
+fn cold_scan_can_offer_another_installer_without_an_error() {
+    let (_root, index, draft, mut limits) = fixture();
+    let entry = library::create(&index, draft, &limits, prepare).unwrap();
+    limits.installer_once = true;
+    let mut owner = Owner {
+        helper: Helper(index.with_extension("missing-helper")),
+        index,
+        sender: mpsc::sync_channel(1).0,
+        sessions: HashMap::new(),
+        installer_failure: None,
+        serial: 0,
+        preview: None,
+        view: View { limits: Some(limits), ..View::default() },
+    };
+    owner.scan().unwrap();
+    assert!(!owner.view.offer_replacement(&owner.view.rows[0]));
+    fs::remove_file(entry.spec.installer.as_ref().unwrap()).unwrap();
+    owner.scan().unwrap();
+    let view = &mut owner.view;
+    let snapshot = view.summary(true);
+    let machine = &snapshot["machines"][0];
+    assert_eq!(machine["installer_replacement_offered"], true);
+    assert_eq!(machine["saved_installer_failed"], false);
+    assert_eq!(machine["attention_required"], false);
+    entry.check_boot(false).unwrap();
+    assert!(owner.sessions.is_empty());
+
+    let limits = view.limits.as_mut().unwrap();
+    limits.arch = "arm64".into();
+    limits.windows_tcg.available = true;
+    limits.windows_hvf.available = true;
+    for provider in [Provider::WindowsHvf, Provider::WindowsTcg] {
+        view.rows[0].entry.spec.provider = provider;
+        view.rows[0].entry.spec.arch = provider.guest_arch("arm64").into();
+        assert!(view.offer_replacement(&view.rows[0]));
+        view.rows[0].generation = Some(1);
+        assert!(!view.offer_replacement(&view.rows[0]));
+        view.rows[0].generation = None;
+    }
+    view.limits.as_mut().unwrap().installer_once = false;
+    assert!(!view.offer_replacement(&view.rows[0]));
+    view.limits.as_mut().unwrap().installer_once = true;
+    view.rows[0].allocated = None;
+    assert!(!view.offer_replacement(&view.rows[0]));
+    view.rows[0].allocated = Some(1);
+    view.rows[0].entry.spec.installer = None;
+    assert!(!view.offer_replacement(&view.rows[0]));
+}
+
+#[test]
 fn failed_saved_installer_is_bound_to_the_registered_machine() {
     let (_root, index, draft, limits) = fixture();
     let entry = library::create(&index, draft, &limits, prepare).unwrap();

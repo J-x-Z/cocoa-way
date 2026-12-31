@@ -244,8 +244,11 @@ impl Cards<'_> {
         let mut primary = Vec::new();
         let mut more = Vec::new();
         for (title, action) in actions(row, view) {
-            let retry = row.saved_installer_failed && matches!(action, Action::InstallerOnce(_)
-                | Action::Confirm(_, _, _, Request::Start(_, Boot::Installer)));
+            let retry = match &action {
+                Action::InstallerOnce(_) => row.saved_installer_failed || view.offer_replacement(row),
+                Action::Confirm(_, _, _, Request::Start(_, Boot::Installer)) => row.saved_installer_failed,
+                _ => false,
+            };
             if !retry && let Some(group) = action.secondary() {
                 more.push((group, tr(title).into_owned(), action));
             } else {
@@ -1043,7 +1046,9 @@ impl Cards<'_> {
         if spec.provider.windows() {
             self.label(&body, &tr("Experimental QEMU console. Closing its window may stop the guest."), TextStyle::Caption);
         }
-        if row.saved_installer_failed {
+        if view.offer_replacement(row) {
+            self.label(&body, &tr("The original installer is unavailable. Start the installed system from disk, or choose another installer for this boot only."), TextStyle::Caption);
+        } else if row.saved_installer_failed {
             let hint = if row.can_install {
                 "The installer could not start. Retry it on this machine instead of creating another disk."
             } else {
@@ -1359,7 +1364,11 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
         if row.allocated.is_none() {
             items.push(("Locate...", Action::Locate(entry.clone())));
         } else if view.supports(entry) {
-            let start = if row.saved_installer_failed { "Start from Disk" } else { "Start" };
+            let start = if row.saved_installer_failed || view.offer_replacement(row) {
+                "Start from Disk"
+            } else {
+                "Start"
+            };
             items.push((start, Action::Send(Request::Start(entry.clone(), Boot::Disk))));
             if view.limits.as_ref().is_some_and(|caps| caps.data_iso) && entry.spec.provider != Provider::MacOS {
                 items.push(("Start + Data ISO…", Action::DataIso(entry.clone())));
@@ -1409,7 +1418,12 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                 recovery.push((title, Action::Send(Request::Start(entry.clone(), Boot::Installer))));
             }
             if view.installer_once_available(row) {
-                recovery.push(("Boot from Another Installer…", Action::InstallerOnce(entry.clone())));
+                let replacement = ("Boot from Another Installer…", Action::InstallerOnce(entry.clone()));
+                if view.offer_replacement(row) {
+                    items.insert(1, replacement);
+                } else {
+                    recovery.push(replacement);
+                }
             }
             if row.saved_installer_failed {
                 items.splice(..0, recovery);

@@ -430,6 +430,7 @@ chinese_catalog! {
     "The installer could not start. Retry it on this machine instead of creating another disk." => "安装器未能启动。请在此虚拟机上重试，无需再创建虚拟磁盘。",
     "The saved installer is missing. Reconnect its volume or restore it to its original location." => "找不到原安装镜像。请重新连接所在磁盘，或将镜像放回原位置。",
     "Start from Disk" => "从磁盘启动",
+    "The original installer is unavailable. Start the installed system from disk, or choose another installer for this boot only." => "原安装镜像当前不可用。已安装的系统可以从磁盘启动；如需继续安装或修复，可另选镜像，仅本次使用。",
     "Retry Installer" => "重试安装",
     "Retry macOS installation…" => "重试安装 macOS…",
     "Disk capacity: 1 to 16,384 GiB." => "虚拟磁盘容量范围：1 至 16,384 GiB。",
