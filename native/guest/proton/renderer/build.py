@@ -236,9 +236,11 @@ def build(work, src, include, jobs):
 def verify(args, archives, include, provider=None):
     require(sys.platform == "darwin" and platform.machine() == "arm64" and os.getuid() == os.geteuid() != 0,
             "native arm64 Mac owner required")
-    require(SCRATCH.resolve(strict=True) == SCRATCH and SCRATCH.is_dir()
-            and SCRATCH.stat().st_dev == PROTON.stat().st_dev != Path("/").stat().st_dev
-            and shutil.disk_usage(SCRATCH).free >= 301 << 30, "need external target/tmp with 301 GiB free")
+    require(SCRATCH.resolve() == SCRATCH and PROTON.stat().st_dev != Path("/").stat().st_dev
+            and shutil.disk_usage(PROTON).free >= 301 << 30, "need external target/tmp with 301 GiB free")
+    SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(SCRATCH.resolve(strict=True) == SCRATCH and SCRATCH.stat().st_dev == PROTON.stat().st_dev,
+            "expected target/tmp on the checkout volume")
     with tempfile.TemporaryDirectory(prefix="venus-build-", dir=SCRATCH) as tmp:
         work = Path(tmp)
         src = unpack(archives, work)

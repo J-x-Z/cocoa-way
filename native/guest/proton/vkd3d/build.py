@@ -299,8 +299,9 @@ def main():
             "unprivileged macOS arm64 required")
     os.umask(0o077)
     out = a.output.absolute()
-    require(TEMP.resolve(strict=True) == TEMP and out.parent == TEMP and not os.path.lexists(out),
-            "unsafe or existing output")
+    require(out.parent == TEMP and TEMP.resolve() == TEMP, "unsafe output directory")
+    TEMP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(TEMP.resolve(strict=True) == TEMP and not os.path.lexists(out), "unsafe or existing output")
     require(a.meson and a.ninja, "missing Meson or Ninja")
     a.meson, a.ninja = a.meson.absolute(), a.ninja.absolute()
     a.sources = a.sources.resolve(strict=True)

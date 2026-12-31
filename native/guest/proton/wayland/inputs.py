@@ -77,9 +77,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new directory under target/tmp")
     args = parser.parse_args()
     out = args.output.absolute()
-    require(out.parent.resolve(strict=True) == out.parent and out.parent.is_relative_to(ROOT / "target/tmp")
-            and out.name not in ("", ".", "..") and not os.path.lexists(out), "unsafe or existing output")
     os.umask(0o077)
+    scratch = ROOT / "target/tmp"
+    if out.parent == scratch and scratch.resolve() == scratch:
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(out.parent.resolve(strict=True) == out.parent and out.parent.is_relative_to(scratch)
+            and out.name not in ("", ".", "..") and not os.path.lexists(out), "unsafe or existing output")
     groups = inputs(args)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".wayland-inputs-") as tmp:
         result = Path(tmp) / "result"
