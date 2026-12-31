@@ -141,7 +141,15 @@ selecting another directory is not permission to run an arbitrary helper.
   Run `./cocoa-way-bridge app /absolute/program` as a regular user in Linux.
   To choose one of several programs on the Mac, use
   `./cocoa-way-bridge offer /absolute/first /absolute/second` instead.
-  To save only the guest-selected list, if `sh ./install.sh --help` on the COCOA_WAY disk lists `--menu`, the Linux user can run `sh ./install.sh --menu /absolute/first /absolute/second` instead of the plain install. Use installed ELF apps, default XDG data home. From the Linux applications menu open **Cocoa-Way App Windows**, then allow one selection on the Mac for this request. No clipboard or automatic launch. The menu entry never grants access. Remove only `~/.local/share/applications/org.cocoaway.AppWindows.desktop` in Linux to forget the list.
+  To keep an app list in the Linux menu, check `sh ./install.sh --help` for
+  `--menu`. Choose one to eight installed ELF programs (default XDG data
+  directory only). For example, if the help mentions `/usr/bin` and foot
+  is installed there, run `sh ./install.sh --menu foot`. This does not
+  search `PATH`. Full paths such as `sh ./install.sh --menu /usr/bin/foot`
+  also work with older shortcut installers. Open **Cocoa-Way App Windows**
+  in Linux, then choose an app on the Mac for this request. No clipboard or
+  saved approval. To forget the list, remove only
+  `~/.local/share/applications/org.cocoaway.AppWindows.desktop` in Linux.
   Approve only the request you made. **More > App Windows Startup Options**
   can enable output for this boot of the entire VM (no microphone; requires
   VirtIO sound in Linux). To transfer text or PNG, select **Manual Clipboard**

@@ -1666,6 +1666,8 @@ mod tests {
             assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");
             let shortcut = &viewer["panel_choices"]["menu"];
             assert_eq!(shortcut["guest"], "sh ./install.sh --menu /absolute/first /absolute/second");
+            assert_eq!(shortcut["system_program"]["example"], "sh ./install.sh --menu foot");
+            assert!(shortcut["system_program"]["require"].as_str().unwrap().contains("/usr/bin"));
             for key in ["automatic_launch", "saved_approval", "clipboard"] {
                 assert_eq!(shortcut[key], false);
             }

@@ -17,6 +17,7 @@ pub(crate) fn panel_choices() -> Value {
         "guest":"./cocoa-way-bridge offer /absolute/first /absolute/second",
         "menu":{
             "guest":"sh ./install.sh --menu /absolute/first /absolute/second",
+            "system_program":{"example":"sh ./install.sh --menu foot","require":"Only with an installed /usr/bin/foot and a guest installer whose --help lists /usr/bin. Simple names never search PATH. Otherwise use absolute paths."},
             "require":"Optional on COCOA_WAY only if sh ./install.sh --help lists --menu. Use the default XDG data directory and installed Linux ELF programs, not scripts.",
             "use":"Open Cocoa-Way App Windows in the Linux menu, then choose one app on the Mac for this request. Only the paths are saved.",
             "uninstall":"Remove ~/.local/share/applications/org.cocoaway.AppWindows.desktop in Linux.",

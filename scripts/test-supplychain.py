@@ -282,18 +282,79 @@ class BridgeInstallerTests(unittest.TestCase):
         self.script.write_bytes((ROOT / "scripts/linux-bridge-install.sh").read_bytes())
         self.target = self.home / ".local/bin" / bundle.BRIDGE
 
-    def install(self, *, success=False, system="Linux", uid="1000", before="", relative=False):
+    def install(self, *args, success=False, system="Linux", uid="1000", before="", relative=False):
         # Simulate only the guest identity on Mac CI, never use the actual home.
         env = dict(HOME=str(self.home), TMPDIR=tempfile.gettempdir(), PATH="/usr/bin:/bin",
                    SYSTEM=system, TEST_UID=uid)
         shim = 'uname() { echo "$SYSTEM"; }; id() { echo "$TEST_UID"; }; '
         result = subprocess.run(["/bin/sh", "-c", shim + before + '. "$0"',
-                                 "./install.sh" if relative else self.script],
+                                 "./install.sh" if relative else self.script, *args],
                                 env=env, cwd=self.disk if relative else self.root,
                                 stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode == 0, success, result)
         self.assertFalse((self.home / "started").exists())
         return result.stdout
+
+    def menu_bin(self):
+        # Redirect only the fixed directory in the disposable copy, not the tools' PATH.
+        apps = self.home / "usr/bin"
+        apps.mkdir(parents=True)
+        source = self.script.read_text()
+        lookup = "path=/usr/bin/$name"
+        self.assertEqual(source.count(lookup), 1)
+        self.script.write_text(source.replace(lookup, 'path="$HOME/usr/bin/$name"'))
+        return apps
+
+    @staticmethod
+    def executable(path, data=b"\x7fELF"):
+        path.write_bytes(data)
+        path.chmod(0o700)
+        return path
+
+    def test_menu_names_and_paths_are_saved_as_absolute_arguments_only(self):
+        help_text = self.install("--help", success=True)
+        self.assertIn("/usr/bin", help_text)
+        self.assertIn("--menu foot mousepad", help_text)
+        apps = self.menu_bin()
+        foot = self.executable(apps / "foot")
+        editor = self.executable(apps / "mousepad")
+        other = self.executable(self.disk / "Viewer-2.0+")
+        for name in ("foot", "od", "tr", "cmp"):
+            self.executable(self.home / name, self.source.read_bytes())
+        self.install("--menu", "foot", "mousepad", other, success=True, relative=True,
+                     before='PATH="$HOME:/usr/bin:/bin"; ')
+        item = self.home / ".local/share/applications/org.cocoaway.AppWindows.desktop"
+        commands = [s for s in item.read_text().splitlines() if s.startswith("Exec=")]
+        self.assertEqual(commands, [f'Exec="{self.target}" offer "{foot}" "{editor}" "{other}"'])
+        original = item.stat()
+        self.install("--menu", foot, editor, other, success=True)
+        self.install("--menu", "mousepad")
+        self.assertEqual(item.stat().st_ino, original.st_ino)
+        self.assertEqual(item.stat().st_mtime_ns, original.st_mtime_ns)
+
+    def test_menu_short_names_cannot_escape_or_bypass_checks(self):
+        apps = self.menu_bin()
+        foot = self.executable(apps / "foot")
+        (apps / "linked").symlink_to(foot)
+        self.executable(apps / "script", self.source.read_bytes())
+        self.executable(apps / "menu.desktop", b"[Desktop Entry]\nExec=foot\n")
+        self.executable(apps / "nonexec").chmod(0o600)
+        for name in ("x" * 49, "foot -e", "--clipboard", "foot%f"):
+            self.executable(apps / name)
+        self.executable(self.home / "localonly")
+        duplicate = self.executable(self.disk / "FooT")
+        names = ["x" * 48] + [f"app{i}" for i in range(8)]
+        for name in names:
+            self.executable(apps / name)
+        invalid = ("", "./foot", "usr/bin/foot", "../bin/foot", "linked", "script", "menu.desktop",
+                   "nonexec", "x" * 49, "localonly", "foot -e", "--clipboard", "f*", "foot%f",
+                   '$(touch "$HOME/started")')
+        for args in [(), ("foot", duplicate), names] + [(name,) for name in invalid]:
+            with self.subTest(args=args):
+                self.install("--menu", *args, before='PATH="$HOME:/usr/bin:/bin"; ')
+        self.install("--menu", "foot", before='XDG_DATA_HOME="$HOME/other"; ')
+        self.assertFalse((self.home / ".local").exists())
+        self.install("--menu", *names[:8], success=True)
 
     @unittest.skipUnless(Path("/usr/bin/bsdtar").is_file(), "requires macOS bsdtar")
     def test_read_only_media_and_manual_idempotent_install(self):

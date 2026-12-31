@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run explicitly with sh on the read-only COCOA_WAY disk. Never start the bridge.
 set -eu
-PATH=/usr/bin:/bin
+export PATH=/usr/bin:/bin
 umask 077
 
 fail() {
@@ -9,9 +9,12 @@ fail() {
     exit 1
 }
 
-usage='Usage: sh ./install.sh [--menu /absolute/program ...]'
+usage='Usage: sh ./install.sh [--menu APP ...]'
 if [ "$#" -eq 1 ] && [ "$1" = --help ]; then
-    printf '%s\n' "$usage" 'Optional --menu: offer 1-8 installed ELF apps from the Linux menu without arguments or clipboard access.'
+    printf '%s\n' "$usage" \
+        'Optional --menu: offer 1-8 installed ELF apps from the Linux menu without arguments or clipboard access.' \
+        'Each APP can be a simple name in /usr/bin (no symlinks) or an absolute path.' \
+        'Example if both are installed: sh ./install.sh --menu foot mousepad'
     exit 0
 fi
 if [ "$#" -gt 0 ]; then
@@ -47,17 +50,23 @@ if [ "$#" -gt 0 ]; then
     names=' '
     for path do
         name=${path##*/}
+        case $name in
+            ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.+-]*) fail 'Use simple executable names.' ;;
+        esac
+        [ "${#name}" -le 48 ] || fail 'Use executable names of at most 48 characters.'
         case $path in
             /*) ;;
-            *) fail "$usage" ;;
+            */*) fail 'Use a name in /usr/bin or an absolute path.' ;;
+            *)
+                # Short names select direct entries only, never a PATH lookup.
+                path=/usr/bin/$name
+                [ ! -L "$path" ] || fail 'For a symbolic link, specify an absolute path.'
+                ;;
         esac
         case $path in
             *[!A-Za-z0-9_./+\ -]*) fail 'Unsupported shortcut path.' ;;
         esac
-        case $name in
-            ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.+-]*) fail 'Use simple executable names.' ;;
-        esac
-        [ "${#name}" -le 48 ] && [ -f "$path" ] && [ -x "$path" ] &&
+        [ -f "$path" ] && [ -x "$path" ] &&
             [ "$(od -An -tx1 -N4 "$path" | tr -d '[:space:]')" = 7f454c46 ] ||
             fail 'Choose installed Linux ELF executables, not scripts or .desktop files.'
         lower=$(printf '%s' "$name" | tr A-Z a-z)
