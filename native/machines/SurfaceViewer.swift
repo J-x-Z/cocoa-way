@@ -24,7 +24,7 @@ struct SurfaceViewer {
         return folder.lastPathComponent == "Contents" ? folder : nil
     }
 
-    // Only the paired, single-file media can be attached. Never expose the
+    // Only the paired, immutable tools image can be attached. Never expose the
     // host kit directory or accept a disk supplied by machine.json.
     static func toolsDisk() throws -> BundleFile {
         guard let worker = Bundle.main.executableURL else { throw WorkerError("VM worker not found.") }

@@ -28,6 +28,7 @@ def load(name):
 
 checks = load("check-supplychain")
 bundle = load("supplychain-bundle")
+surface = load("build-surface-kit")
 POLICY = tomllib.loads((ROOT / "supplychain/policy.toml").read_text())
 TODAY = date(2026, 10, 15)
 
@@ -266,6 +267,104 @@ class SourceAndProvenanceTests(unittest.TestCase):
             checks.check_graph(metadata, POLICY, [])
 
 
+class BridgeInstallerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "user home"
+        self.home.mkdir()
+        self.disk = self.root / "tools disk"
+        self.disk.mkdir()
+        self.source = self.disk / bundle.BRIDGE
+        self.source.write_bytes(b'#!/bin/sh\ntouch "$HOME/started"\n')
+        self.script = self.disk / "install.sh"
+        self.script.write_bytes((ROOT / "scripts/linux-bridge-install.sh").read_bytes())
+        self.target = self.home / ".local/bin" / bundle.BRIDGE
+
+    def install(self, *, success=False, system="Linux", uid="1000", before="", relative=False):
+        # Simulate only the guest identity on Mac CI, never use the actual home.
+        env = dict(HOME=str(self.home), TMPDIR=tempfile.gettempdir(), PATH="/usr/bin:/bin",
+                   SYSTEM=system, TEST_UID=uid)
+        shim = 'uname() { echo "$SYSTEM"; }; id() { echo "$TEST_UID"; }; '
+        result = subprocess.run(["/bin/sh", "-c", shim + before + '. "$0"',
+                                 "./install.sh" if relative else self.script],
+                                env=env, cwd=self.disk if relative else self.root,
+                                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode == 0, success, result)
+        self.assertFalse((self.home / "started").exists())
+        return result.stdout
+
+    @unittest.skipUnless(Path("/usr/bin/bsdtar").is_file(), "requires macOS bsdtar")
+    def test_read_only_media_and_manual_idempotent_install(self):
+        guest = self.root / bundle.BRIDGE
+        guest.write_bytes(self.source.read_bytes())
+        for installer in (False, True):
+            image = surface.bridge_media(guest, installer=installer)
+            self.assertEqual(image.stat().st_mode & 0o777, 0o400)
+            tar = "/usr/bin/bsdtar"
+            names = subprocess.check_output([tar, "-tf", image], text=True).splitlines()
+            self.assertEqual([n for n in names if n not in (".", "./")],
+                             [bundle.BRIDGE, "install.sh"] if installer else [bundle.BRIDGE])
+            self.source.write_bytes(subprocess.check_output([tar, "-xOf", image, bundle.BRIDGE]))
+            if installer:
+                self.script.write_bytes(subprocess.check_output([tar, "-xOf", image, "install.sh"]))
+            image.unlink()
+        for path in (self.source, self.script):
+            path.chmod(0o444)
+        self.disk.chmod(0o555)
+        self.addCleanup(self.disk.chmod, 0o755)
+        steps = self.install(success=True, relative=True)
+        for command in ("check", "app"):
+            self.assertIn(f'"$HOME/.local/bin/cocoa-way-bridge" {command} /absolute/program', steps)
+        self.assertEqual(self.target.read_bytes(), guest.read_bytes())
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o700)
+        first = self.target.stat()
+        self.install(success=True)
+        self.assertEqual(self.target.stat().st_ino, first.st_ino)
+        self.assertEqual(self.target.stat().st_ctime_ns, first.st_ctime_ns)
+        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+
+    def test_guest_only_no_links_or_replacement(self):
+        self.install(system="Darwin")
+        self.install(uid="0")
+        self.source.unlink()
+        self.install()
+        self.source.symlink_to(self.script)
+        self.install()
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.source.unlink()
+        self.source.write_bytes(b"bridge")
+        outside = self.root / "outside"
+        outside.mkdir()
+        for path in (self.home / ".local", self.target.parent, self.target):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(outside)
+            self.install()
+            self.assertEqual(path.readlink(), outside)
+            self.assertEqual(list(outside.iterdir()), [])
+            path.unlink()
+        self.target.symlink_to(outside / "missing")
+        self.install()
+        self.assertTrue(self.target.is_symlink())
+        self.target.unlink()
+        self.target.write_bytes(b"existing")
+        self.target.chmod(0o700)
+        self.install()
+        self.assertEqual(self.target.read_bytes(), b"existing")
+        self.target.write_bytes(self.source.read_bytes())
+        self.target.chmod(0o600)
+        self.install()
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_copy_and_concurrent_destination_leave_no_staging_file(self):
+        self.install(before='cat() { echo partial; }; ')
+        self.assertEqual(list(self.target.parent.iterdir()), [])
+        self.install(before='link() { echo winner > "$2"; command link "$1" "$2"; }; ')
+        self.assertEqual(self.target.read_bytes(), b"winner\n")
+        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+
+
 class BundleTests(unittest.TestCase):
     def test_every_packaged_helper_is_rewritten_and_signed(self):
         script = (ROOT / "scripts/bundle-macos-app.sh").read_text()
@@ -318,12 +417,36 @@ class BundleTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
                     bundle.load_surface_kit(root, "0" * 64)
                 for invalid in [dict(gtk_fixture=True), dict(app_slot="CWT1_SLOT1"),
-                                dict(manual_start={}), dict(sha256={}), dict(host="linux-aarch64")]:
+                                dict(app=dict(requires_approval=False, clipboard=False)),
+                                dict(app=dict(requires_approval=True, clipboard=True)),
+                                dict(manual_start={}), dict(sha256={}), dict(host="linux-aarch64"),
+                                dict(sha256={**hashes, bundle.MEDIA: "0" * 64})]:
                     with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                         bundle.load_surface_kit(root, pin(**invalid))
                 tar.side_effect = [bundle.BRIDGE.encode(), b"other bridge"]
                 with self.assertRaisesRegex(ValueError, "matching Linux bridge"):
                     bundle.load_surface_kit(root, pin())
+                media = dict(manifest["bridge_media"], contents=[bundle.BRIDGE, "install.sh"])
+                for invalid in [dict(read_only=False), dict(autorun=True), dict(contents=["install.sh"]),
+                                dict(contents=[*media["contents"], "extra"])]:
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "contract"):
+                        bundle.load_surface_kit(root, pin(bridge_media={**media, **invalid}))
+                names = b"cocoa-way-bridge\ninstall.sh\n"
+                for listing in (b"cocoa-way-bridge\n", names + b"extra\n", names + b"install.sh\n"):
+                    tar.side_effect = [listing]
+                    with self.subTest(listing=listing), self.assertRaisesRegex(ValueError, "file list"):
+                        bundle.load_surface_kit(root, pin(bridge_media=media))
+                tar.side_effect = [names]
+                with self.assertRaisesRegex(ValueError, "file list"):
+                    bundle.load_surface_kit(root, pin())
+                tar.side_effect = [names, b"other bridge"]
+                with self.assertRaisesRegex(ValueError, "matching Linux bridge"):
+                    bundle.load_surface_kit(root, pin(bridge_media=media))
+                tar.side_effect = [names, bundle.BRIDGE.encode(), b"other installer"]
+                with self.assertRaisesRegex(ValueError, "matching Linux bridge installer"):
+                    bundle.load_surface_kit(root, pin(bridge_media=media))
+                tar.side_effect = [names, bundle.BRIDGE.encode(), (ROOT / "scripts/linux-bridge-install.sh").read_bytes()]
+                self.assertEqual(bundle.load_surface_kit(root, pin(bridge_media=media)), pins)
             macos = root / "Contents/MacOS"
             macos.mkdir(parents=True)
             (macos.parent / "Resources").mkdir()

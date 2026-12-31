@@ -1163,8 +1163,8 @@ impl Cards<'_> {
         let (hint, choices): (&str, &[(&str, ViewerAction)]) = match phase {
             Waiting => {
                 let hint = app_text(
-                    "Run an installed app in the Linux console as a regular user, e.g.:",
-                    "在 Linux 控制台用普通用户启动已安装的应用，例如：",
+                    "Run in the bridge folder as a regular Linux user:",
+                    "在 Linux 中，用普通用户进入桥接程序所在目录后运行：",
                 );
                 let label = self.content.label(hint, TextStyle::Body, self.mtm);
                 let guide = self.button(
@@ -1495,32 +1495,43 @@ fn choose_windows_diagnostics_iso(entry: Entry) {
 
 fn viewer_guide_rows(media: bool, clipboard: bool, playback: bool) -> Vec<(&'static str, TextStyle)> {
     use TextStyle::{Body, Mono, Section};
-    let source = if media {
-        app_text(
-            "Use the read-only COCOA_WAY disk. If it didn't mount automatically, select it in the Linux file manager to mount it.",
-            "使用 COCOA_WAY 只读盘。若未自动挂载，请在 Linux 文件管理器中选中该盘挂载。",
-        )
-    } else {
-        app_text(
-            "Use cocoa-way-bridge from the kit matched to this version of Cocoa-Way. No tools disk is required.",
-            "使用与当前 Cocoa-Way 版本配套的工具包中的 cocoa-way-bridge，无需工具盘。",
-        )
-    };
     let mut rows = vec![
         (app_text("1. Prepare the bridge in Linux", "1. 在 Linux 中准备桥接程序"), Section),
-        (source, Body),
-        (app_text(
-            "Copy cocoa-way-bridge to a local folder you own that allows execution. Open a terminal there as a regular user, never root. If needed, make the copy executable:",
-            "将 cocoa-way-bridge 复制到自己拥有且允许执行程序的本地目录。在该目录用普通用户打开终端，切勿用 root 运行。仅在副本不可执行时使用：",
-        ), Body),
-        ("chmod u+x ./cocoa-way-bridge", Mono),
+    ];
+    if media {
+        rows.extend([
+            (app_text(
+                "Open the read-only COCOA_WAY disk in Linux. If it contains install.sh, open a terminal there as a regular user, never root:",
+                "在 Linux 中打开 COCOA_WAY 只读盘。如有 install.sh，请在该目录用普通用户打开终端，切勿使用 root：",
+            ), Body),
+            ("sh ./install.sh", Mono),
+            (app_text(
+                "After success, change to the installed folder. No existing version is replaced.",
+                "安装成功后进入下方目录。安装程序不会覆盖其他版本。",
+            ), Body),
+            ("cd \"$HOME/.local/bin\"", Mono),
+            (app_text(
+                "Without install.sh, copy cocoa-way-bridge from this disk to a folder you own. Open a terminal there and use chmod u+x ./cocoa-way-bridge if needed.",
+                "如无 install.sh，请将盘内的 cocoa-way-bridge 复制到自己的目录，在该目录打开终端，必要时运行 chmod u+x ./cocoa-way-bridge。",
+            ), Body),
+        ]);
+    } else {
+        rows.extend([
+            (app_text(
+                "Copy cocoa-way-bridge from the matching kit to a folder you own that allows execution. Open a terminal there as a regular user, never root. If needed, run:",
+                "将配套工具包中的 cocoa-way-bridge 复制到自己拥有且允许执行程序的目录。在该目录用普通用户打开终端，切勿使用 root。必要时运行：",
+            ), Body),
+            ("chmod u+x ./cocoa-way-bridge", Mono),
+        ]);
+    }
+    rows.extend([
         (app_text("2. Check access without launching", "2. 检查权限，不启动应用"), Section),
         (app_text(
             "Replace /absolute/program with the full path to an installed Wayland app. This checks local access, not app compatibility.",
             "将 /absolute/program 换成已安装的 Wayland 应用的绝对路径。此检查只核对本地访问权限，不验证应用兼容性。",
         ), Body),
         ("./cocoa-way-bridge check /absolute/program", Mono),
-    ];
+    ]);
     if clipboard {
         // The bridge in Linux, not the Mac's clipboard toggle, determines check support.
         rows.push((app_text(
@@ -3187,6 +3198,9 @@ mod setup_tests {
             let text = viewer_guide_rows(media, clipboard, playback)
                 .into_iter().map(|(line, _)| line).collect::<Vec<_>>().join("\n");
             assert_eq!(text.contains("COCOA_WAY"), media);
+            assert_eq!(text.contains("sh ./install.sh"), media);
+            assert_eq!(text.contains("cd \"$HOME/.local/bin\""), media);
+            assert!(text.contains("chmod u+x ./cocoa-way-bridge"));
             assert!(text.contains("./cocoa-way-bridge check /absolute/program"));
             assert_eq!(text.contains("panel_clipboard_check"), clipboard);
             assert_eq!(text.contains("check --clipboard /absolute/program"), clipboard);

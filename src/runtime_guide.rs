@@ -20,7 +20,7 @@ pub(crate) fn panel_choices() -> Value {
     })
 }
 
-pub(crate) const PANEL_SETUP: &str = "In Linux, mount the read-only COCOA_WAY disk if needed. Copy cocoa-way-bridge from it (or the matching kit) into a user directory that allows execution. Run chmod u+x cocoa-way-bridge there if needed. Use a regular user and the absolute path of an installed Wayland executable. No host folders are shared.";
+pub(crate) const PANEL_SETUP: &str = "In Linux, use a regular user, never root. On the matched read-only COCOA_WAY disk, if install.sh exists, run sh ./install.sh there. After success, cd \"$HOME/.local/bin\". No existing version is replaced. Otherwise copy cocoa-way-bridge from that disk or matching kit to your own executable folder, open a terminal there and run chmod u+x ./cocoa-way-bridge if needed. Use the absolute path of an installed Wayland app. No host folders are shared.";
 pub(crate) const PANEL_CHECK_SCOPE: &str = "Checks the local executable, keymap and read/write access to four VirtIO ports without opening them, contacting the Mac or launching an application. For permission errors ask the Linux administrator for access only to the named devices for this boot. Never run the bridge as root.";
 
 pub(crate) fn panel_clipboard() -> Value {
@@ -382,7 +382,7 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                     "panel_motion":"Optional: ./cocoa-way-bridge app --paired-motion /absolute/program on a matching kit. If the focused app asks for lock, F8 captures and Esc releases. Unmatched events use regular motion.",
                     "panel_window":"Optional: ./cocoa-way-bridge app --window-state /absolute/program on a matching kit. Use the Mac window controls to zoom, enter fullscreen or restore. This does not let Linux change Spaces.",
                     "panel_check":"./cocoa-way-bridge check /absolute/program",
-                    "panel_media":"Copy cocoa-way-bridge from the read-only COCOA_WAY disk if available. No host folders are shared.",
+                    "panel_media":"Optional read-only COCOA_WAY disk. Installation is manual; see panel_setup. No host folders are shared.",
                     "panel_setup":PANEL_SETUP,
                     "panel_check_scope":PANEL_CHECK_SCOPE,
                     "panel_keyboard":"US by default. In Linux check ./cocoa-way-bridge --capabilities. Use --layout only for a listed panel_layouts entry; see comparison.viewer_kit.panel_keyboard in transport-plan vm rootless native.",

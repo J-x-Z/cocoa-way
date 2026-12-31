@@ -20,6 +20,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
 SWIFT = ROOT / "native/machines"
+INSTALLER = "install.sh"
 
 
 def panel_app(guest, release, choices):
@@ -75,25 +76,34 @@ def panel_app(guest, release, choices):
     return app
 
 
-def bridge_media(guest):
+def bridge_media(guest, *, installer=True):
     """Produce a read-only Linux tools disk, not a share of the build directory."""
     image = guest.with_name("cocoa-way-tools.iso")
-    bridge = guest.read_bytes()
-    # Feed bsdtar just one file. No working paths, macOS metadata or host UID.
+    files = {"cocoa-way-bridge": (guest.read_bytes(), 0o555)}
+    if installer:
+        script = ROOT / "scripts/linux-bridge-install.sh"
+        if (script.resolve(strict=True) != script or not script.is_file()
+                or not 0 < script.stat().st_size <= 64 << 10):
+            raise ValueError("Expected a regular Linux bridge installer.")
+        files[INSTALLER] = (script.read_bytes(), 0o444)
+    # Feed bsdtar only these bytes. No working paths, macOS metadata or host UID.
     source = io.BytesIO()
     with tarfile.open(fileobj=source, mode="w") as archive:
-        info = tarfile.TarInfo("cocoa-way-bridge")
-        info.size, info.mode = len(bridge), 0o555
-        archive.addfile(info, io.BytesIO(bridge))
+        for name, (data, mode) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            archive.addfile(info, io.BytesIO(data))
     env = dict(os.environ, TMPDIR=str(image.parent))
     tar = "/usr/bin/bsdtar"
     subprocess.run([tar, "-cf", image, "--format=iso9660", "--options=iso9660:volume-id=COCOA_WAY",
                     "@-"], input=source.getvalue(), check=True, env=env)
     image.chmod(0o400)
     names = subprocess.check_output([tar, "-tf", image]).splitlines()
-    if ([n for n in names if n not in (b".", b"./")] != [b"cocoa-way-bridge"]
-            or subprocess.check_output([tar, "-xOf", image, "cocoa-way-bridge"]) != bridge):
-        raise ValueError("The Linux tools disk did not round-trip the bridge.")
+    if [n for n in names if n not in (b".", b"./")] != [name.encode() for name in files]:
+        raise ValueError("Unexpected Linux tools disk contents.")
+    for name, (data, _) in files.items():
+        if subprocess.check_output([tar, "-xOf", image, name]) != data:
+            raise ValueError(f"The Linux tools disk did not round-trip {name}.")
     return image
 
 
@@ -178,7 +188,7 @@ def assemble(folder, bridge, cache, gtk_fixture, guest_tools, panel, app_slot, g
 
     run("/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-", viewer)
     packaged, app_hashes = (viewer, {}) if gtk_fixture or app_slot else app_viewer(folder, viewer, run)
-    media = bridge_media(guest)
+    media = bridge_media(guest, installer=choices)
     pin = folder / "ViewerPin.swift"
     pin.write_text("enum ViewerPin {\n"
                    f"static let sha256: [UInt8] = {list(hashlib.sha256(viewer.read_bytes()).digest())}\n"
@@ -203,7 +213,7 @@ def assemble(folder, bridge, cache, gtk_fixture, guest_tools, panel, app_slot, g
                 manual_start=dict(option="--manual-start", offer="viewer_offer",
                                   start="viewer-start", skip="viewer-skip"),
                 bridge_media=dict(option="--bridge-media", label="COCOA_WAY", read_only=True,
-                                  contents=[guest.name]),
+                                  contents=[guest.name, INSTALLER] if choices else [guest.name]),
                 sha256={p.name: bridge["digest"](p) for p in (worker, viewer, guest, media)})
     if app_hashes:
         meta["viewer_app"] = app_hashes

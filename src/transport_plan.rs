@@ -282,7 +282,7 @@ fn viewer_kit() -> Value {
             "fallback":"For US, omit --layout and use panel_check then panel_guest. This is the only preset for legacy panels without panel_layouts or kits listing only us. US needs no extra build tools.",
             "missing":"If the requested layout is absent, stop. Do not silently substitute US. Use a matching kit built with xkbcli and xkeyboard-config on the Mac and check again."
         },
-        "panel_media":{"probe":"bridge_media","volume":"COCOA_WAY","read_only":true,"host_share":false,"automatic_install":false,"worker":"Optional --bridge-media immediately before --manual-start. Only a matched Linux viewer kit can attach the single-file tools disk."},
+        "panel_media":{"probe":"bridge_media","volume":"COCOA_WAY","read_only":true,"host_share":false,"automatic_install":false,"worker":"Optional --bridge-media immediately before --manual-start. Only a matched Linux viewer kit can attach the tools disk. See panel_setup for optional manual installation."},
         "panel_custom_keyboard":"./cocoa-way-bridge run-virtio --manual-start --cursor-images --popups --subsurfaces --rect-diff --keymap /absolute/expanded.xkb -- /absolute/program",
         "panel_permissions":"Only approve a request you initiated. The app controls its windows and receives focused input. No guest paths, viewer tickets, acceptance or launch commands via MCP.",
         "panel_metrics":{

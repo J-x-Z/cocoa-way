@@ -27,6 +27,7 @@ VM_HELPER = "cocoa-way-vm"
 VIEWER = "cocoa-way-viewer"
 MEDIA = "cocoa-way-tools.iso"
 BRIDGE = "cocoa-way-bridge"
+INSTALLER = "install.sh"
 SURFACE_FILES = (VM_HELPER, VIEWER, MEDIA)
 VIEWER_APP = "Cocoa-Way Viewer.app"
 VIEWER_MAIN = VIEWER_APP + "/Contents/MacOS/" + VIEWER
@@ -97,12 +98,15 @@ def load_surface_kit(directory, digest):
             and kit.get("worker_option") == "--surface-viewer" and kit.get("guest_mode") == "run-virtio"
             and kit.get("gtk_fixture") is False and "app_slot" not in kit and "app_presentation" not in kit,
             "Expected an interactive ARM64 Linux CWT1 kit, not a QA or app-slot kit")
+    media = kit.get("bridge_media")
     require(isinstance(kit.get("app"), dict) and kit["app"].get("requires_approval") is True
             and kit["app"].get("clipboard") is False
             and kit.get("manual_start") == dict(option="--manual-start", offer="viewer_offer",
                                                 start="viewer-start", skip="viewer-skip")
-            and kit.get("bridge_media") == dict(option="--bridge-media", label="COCOA_WAY",
-                                                read_only=True, contents=[BRIDGE]),
+            and isinstance(media, dict) and media.get("read_only") is True
+            and media.get("contents") in ([BRIDGE], [BRIDGE, INSTALLER])
+            and media == dict(option="--bridge-media", label="COCOA_WAY",
+                              read_only=True, contents=media["contents"]),
             "Missing one-shot approval or read-only bridge media contract")
     pins = kit.get("sha256")
     require(isinstance(pins, dict), "Missing kit digests")
@@ -120,9 +124,14 @@ def load_surface_kit(directory, digest):
     require(header[:7] == b"\x01CD001\x01" and header[40:].rstrip(b" ") == b"COCOA_WAY",
             "Expected a COCOA_WAY ISO 9660 primary volume")
     names = subprocess.check_output(["/usr/bin/bsdtar", "-tf", image]).splitlines()
-    require([name for name in names if name not in (b".", b"./")] == [BRIDGE.encode()]
-            and hashlib.sha256(subprocess.check_output(["/usr/bin/bsdtar", "-xOf", image, BRIDGE])).hexdigest()
-            == pins[BRIDGE], "Tools ISO does not contain exactly the matching Linux bridge")
+    require([name for name in names if name not in (b".", b"./")] == [n.encode() for n in media["contents"]],
+            "Tools ISO file list does not match the approved kit")
+    require(hashlib.sha256(subprocess.check_output(["/usr/bin/bsdtar", "-xOf", image, BRIDGE])).hexdigest()
+            == pins[BRIDGE], "Tools ISO does not contain the matching Linux bridge")
+    if INSTALLER in media["contents"]:
+        script = kit_file(ROOT / "scripts/linux-bridge-install.sh", 64 << 10)
+        require(subprocess.check_output(["/usr/bin/bsdtar", "-xOf", image, INSTALLER]) == script.read_bytes(),
+                "Tools ISO does not contain the matching Linux bridge installer")
     return {name: pins[name] for name in surface_files(pins)}
 
 

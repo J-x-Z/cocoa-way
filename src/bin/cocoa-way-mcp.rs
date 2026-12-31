@@ -1665,6 +1665,8 @@ mod tests {
             assert_eq!(plan["profiles"][0]["installer_once"], *once);
             assert!(viewer["panel_scaling"].as_str().unwrap().contains("wp_viewporter"));
             assert!(viewer["panel_media"].as_str().unwrap().contains("COCOA_WAY"));
+            let setup = viewer["panel_setup"].as_str().unwrap();
+            assert!(setup.contains("sh ./install.sh") && setup.contains("chmod u+x ./cocoa-way-bridge"));
             assert!(viewer["panel"].as_str().unwrap().contains("Start + App Windows"));
             let catalog = &plan["profiles"][0]["guest_catalog"];
             assert_eq!(catalog["default"], false);
