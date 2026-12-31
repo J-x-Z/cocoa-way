@@ -10,7 +10,7 @@ No checkout, install, Wine or PE execution.
 """
 import argparse
 import ctypes
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -69,11 +69,11 @@ def reserve():
     require(shutil.disk_usage(TEMP).free >= 302 << 30, "need 300 GiB reserve plus build space")
 
 
-def runner(a, work):
+def sandbox_runner(work, *tool_dirs):
     tools = work / "tools"
     tmp = work / "tmp"
     tmp.mkdir()
-    env = dict(PATH=os.pathsep.join(map(str, (tools / "bin", a.meson.parent, a.ninja.parent,
+    env = dict(PATH=os.pathsep.join(map(str, (tools / "bin", *tool_dirs,
                                              Path(sys.executable).parent, "/usr/bin", "/bin"))),
                HOME=tmp, CFFIXED_USER_HOME=tmp, TMPDIR=str(tmp) + "/", TMP=tmp, TEMP=tmp, LC_ALL="C",
                XDG_CACHE_HOME=tmp, CLANG_MODULE_CACHE_PATH=tmp / "modules", CCACHE_DISABLE="1",
@@ -90,14 +90,39 @@ def runner(a, work):
         require(p.returncode == 0, f"{Path(argv[0]).name} exited {p.returncode}:\n{p.stdout[-3200:]}")
         return p.stdout
 
+    return run
+
+
+def runner(a, work):
+    run = sandbox_runner(work, a.meson.parent, a.ninja.parent)
     for tool, version in TOOLS.items():
         require(run(getattr(a, tool), "--version").strip() == version, f"need {tool} {version}")
     return run
 
 
+def source_lock():
+    data = LOCK.read_bytes()
+    require(sha256(data).hexdigest() == "ab0812ce8d6324e69554e980c49f962e1fcf2cf0f4cb476fa19f6d73bcfdaa03",
+            "unexpected " + LOCK.name)
+    return json.loads(data)
+
+
+def unpack_archive(path, expected, work, dest, run, *options):
+    dest.mkdir(parents=True, exist_ok=True)
+    # Authenticate the exact stream passed to tar, including the tool symlinks.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f, tempfile.TemporaryFile(dir=work) as copied:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and 0 < st.st_size < 160 << 20, "invalid " + path.name)
+        shutil.copyfileobj(f, copied, 1024 * 1024)
+        copied.seek(0)
+        require(file_digest(copied, "sha256").hexdigest() == expected, "changed " + path.name)
+        copied.seek(0)
+        run("/usr/bin/tar", "-xf", "-", *options, cwd=dest, stdin=copied)
+
+
 def unpack(a, work, run):
-    sha(LOCK, "ab0812ce8d6324e69554e980c49f962e1fcf2cf0f4cb476fa19f6d73bcfdaa03")
-    lock = json.loads(LOCK.read_bytes())
+    lock = source_lock()
     for name, spec in lock.items():
         dest = work / "tools"
         options = []
@@ -107,17 +132,7 @@ def unpack(a, work, run):
         elif name == "mingw.tar.xz":
             options = ["--strip-components=1", *("--exclude=*/" + arch + "-w64-mingw32/*"
                         for arch in ("i686", "armv7", "aarch64", "arm64ec"))]
-        dest.mkdir(parents=True, exist_ok=True)
-        # Authenticate the exact stream passed to tar, including the tool symlinks.
-        fd = os.open(a.sources / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as f, tempfile.TemporaryFile(dir=work) as copied:
-            st = os.fstat(f.fileno())
-            require(stat.S_ISREG(st.st_mode) and 0 < st.st_size < 160 << 20, "invalid " + name)
-            shutil.copyfileobj(f, copied, 1024 * 1024)
-            copied.seek(0)
-            require(file_digest(copied, "sha256").hexdigest() == spec["sha256"], "changed " + name)
-            copied.seek(0)
-            run("/usr/bin/tar", "-xf", "-", *options, cwd=dest, stdin=copied)
+        unpack_archive(a.sources / name, spec["sha256"], work, dest, run, *options)
     return {k.removesuffix(".tar.gz"): work / "src" / s["directory"]
             for k, s in lock.items() if "directory" in s}
 

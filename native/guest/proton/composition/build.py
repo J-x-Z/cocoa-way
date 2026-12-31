@@ -40,8 +40,7 @@ DCOMP = ["-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-static", "-share
 
 
 def tools(args, work):
-    for tool, key in ((args.glslang, "16.7.0"), (args.spirv_tools, "1.4.370.0")):
-        require(tool.is_dir() and dxvk.tree_sha(tool) == dxvk.TOOLS[key], "changed tool tree: " + key)
+    dxvk.shader_tools(args, work)
     # The x32 recipe's tree hash is not an authority for x64. Verify the full
     # archive first and extract the host tools, generic headers and x64 sysroot.
     omit = ["--exclude=*/" + arch + "-w64-mingw32/*" for arch in ("i686", "armv7", "aarch64", "arm64ec")]
@@ -193,8 +192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sources", required=True, type=Path, help="offline DXVK v2.6 source archive directory")
     parser.add_argument("--llvm-mingw", required=True, type=Path, help=dxvk.LLVM + ".tar.xz (archive only)")
-    parser.add_argument("--glslang", required=True, type=Path, help="glslang 16.7.0 prefix")
-    parser.add_argument("--spirv-tools", required=True, type=Path, help="SPIRV-Tools 1.4.370.0 prefix")
+    dxvk.shader_arguments(parser)
     parser.add_argument("--meson", type=dxvk.executable, default="meson", help="Meson 1.12.1 executable")
     parser.add_argument("--ninja", type=dxvk.executable, default="ninja", help="Ninja 1.13.2 executable")
     parser.add_argument("--output", required=True, type=Path, help="new private directory; parent must exist")

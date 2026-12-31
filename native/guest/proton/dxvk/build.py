@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ TOOLS = {
     "1.4.370.0": "ba84015e9bb503df88c7dc7dcab87ceb09f0b3767d09342f931af4804127072d",
 }
 VERSIONS = {"meson": "1.12.1", "ninja": "1.13.2"}
+SHADERS = {"glslang": "16.7.0", "spirv-tools": "1.4.370.0"}
 # Archive name, destination, upstream project, commit and compressed SHA-256.
 SOURCES = {
     "dxvk": (".", "https://github.com/doitsujin/dxvk", "ad253b8a7e20b7cf16fce7d1c505928a434eac29",
@@ -72,6 +74,30 @@ def tree_sha(root):
     return h.hexdigest()
 
 
+def shader_arguments(parser):
+    for name, version in SHADERS.items():
+        parser.add_argument("--" + name, required=True, type=Path,
+                            help=f"{version} prefix or pinned {name}.tar.gz")
+
+
+def shader_tools(args, work):
+    roots = {name: getattr(args, name.replace("-", "_")) for name in SHADERS}
+    archives = {name: path for name, path in roots.items() if path.is_file()}
+    if archives:
+        # The argument, not the filename, selects the authenticated bottle.
+        vk = runpy.run_path(str(Path(__file__).resolve().parents[1] / "vkd3d/build.py"))
+        lock = vk["source_lock"]()
+        run = vk["sandbox_runner"](work)
+        dest = work / "tools"
+        for name, path in archives.items():
+            vk["unpack_archive"](path, lock[name + ".tar.gz"]["sha256"], work, dest, run)
+            roots[name] = dest / name / SHADERS[name]
+    for name, version in SHADERS.items():
+        tool = roots[name]
+        require(tool.is_dir() and tree_sha(tool) == TOOLS[version], "changed tool tree: " + version)
+    args.glslang, args.spirv_tools = roots["glslang"], roots["spirv-tools"]
+
+
 def check_tools(args, work):
     llvm = args.llvm_mingw
     if llvm.is_file():
@@ -83,8 +109,8 @@ def check_tools(args, work):
             subprocess.run(["/usr/bin/tar", "-xf", "-", *omit], stdin=stream, cwd=work, check=True,
                            env=dict(TMPDIR=str(work) + "/", HOME=str(work), PATH="/usr/bin:/bin"))
         llvm = work / LLVM
-    for tool, key in ((llvm, LLVM), (args.glslang, "16.7.0"), (args.spirv_tools, "1.4.370.0")):
-        require(tool.is_dir() and tree_sha(tool) == TOOLS[key], "changed tool tree: " + key)
+    require(llvm.is_dir() and tree_sha(llvm) == TOOLS[LLVM], "changed tool tree: " + LLVM)
+    shader_tools(args, work)
     return llvm
 
 
@@ -213,8 +239,7 @@ def main():
     parser.add_argument("--sources", required=True, type=Path,
                         help="offline directory containing dxvk.tar.gz, vulkan.tar.gz, spirv.tar.gz and libdisplay-info.tar.gz")
     parser.add_argument("--llvm-mingw", required=True, type=Path, help=LLVM + ".tar.xz or its pinned i686-only tree")
-    parser.add_argument("--glslang", required=True, type=Path, help="glslang 16.7.0 prefix (bin and lib)")
-    parser.add_argument("--spirv-tools", required=True, type=Path, help="SPIRV-Tools 1.4.370.0 prefix")
+    shader_arguments(parser)
     parser.add_argument("--meson", type=executable, default="meson", help="Meson 1.12.1 executable")
     parser.add_argument("--ninja", type=executable, default="ninja", help="Ninja 1.13.2 executable")
     parser.add_argument("--output", required=True, type=Path, help="new directory on the build volume; parent must exist")
