@@ -1,4 +1,5 @@
 #import "receipt.h"
+#include <errno.h>
 #if READY_QA || !READY_UMU
 #error Local applications require the interactive UMU supervisor
 #endif
@@ -849,7 +850,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     NSMutableSet *seen = [NSMutableSet set];
     NSMutableDictionary *live = [NSMutableDictionary dictionary];
     NSArray *app = words(@"g2_app_accepted g2_app_presented g2_app_exit g2_app_released");
-    NSSet *errors = [NSSet setWithArray:words(@"g2_guest_error g2_deadline g2_forced_stop g2_stop_callbacks_unsettled g2_present_window g2_venus_cleanup_debt g2_venus_map_rejected g2_venus_queue_failed g2_venus_actual_live_reset g2_venus_driver_rejected g2_host_rejected g2_start_error")];
+    NSSet *errors = [NSSet setWithArray:words(@"g2_guest_error g2_deadline g2_forced_stop g2_stop_callbacks_unsettled g2_present_window g2_venus_submit_failure g2_venus_cleanup_debt g2_venus_map_rejected g2_venus_queue_failed g2_venus_actual_live_reset g2_venus_driver_rejected g2_host_rejected g2_start_error")];
     __block BOOL ok = YES, staging = NO, quiet = NO, drained = NO, shown = NO, lifecycle = YES;
     __block BOOL frameReport = NO;
     __block int vm = 0, driver = 0, stopped = 0, totals = 0, closes = 0;
@@ -858,6 +859,11 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     BOOL parsed = events(host, ^(NSDictionary *e) {
         NSString *name = e[@"event"];
         ++index;
+        // Only expose a fixed host classification. This is still a failed
+        // receipt, even when the guest subsequently powers down normally.
+        if ([name isEqual:@"g2_venus_submit_failure"] && !r[@"graphics_failure"]) {
+            r[@"graphics_failure"] = number(e[@"status"]) == ETIMEDOUT ? @"timeout" : @"submission";
+        }
         if (!ok || totals || (stopped && ![name isEqual:@"g2_venus_summary"])) {
             if ([name isEqual:@"g2_guest_stopped"]) ++stopped;
             if ([name isEqual:@"g2_vm_started"] || [errors containsObject:name]) lifecycle=NO;

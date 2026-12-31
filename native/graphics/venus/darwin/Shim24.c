@@ -201,6 +201,11 @@ int g2_renderer_close(G2Renderer *r)
     return 0;
 }
 
+int g2_renderer_poisoned(G2Renderer *r)
+{
+    return owns(r) && r->poisoned;
+}
+
 G2RendererCounts g2_renderer_counts(G2Renderer *r)
 {
     if (!owns(r)) return (G2RendererCounts){0};
@@ -276,7 +281,9 @@ int g2_renderer_submit(G2Renderer *r, uint32_t context, void *stream, size_t byt
     if (!ret) ret = virgl_renderer_context_create_fence(context, 0, 0, fence);
     struct timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += 3;
+    /* A cold game pipeline can spend more than 6 s compiling on Venus's
+     * CPU ring. Keep GPU completion and the smaller profiles at 3 s. */
+    deadline.tv_sec += r->budget == game_budget ? 10 : 3;
     unsigned step = 0;
     while (!ret) {
         virgl_renderer_context_poll(context);
@@ -538,7 +545,7 @@ int g2_renderer_submit_pinned(G2Renderer *r, uint32_t context, void *stream,
     *acquired = 1;
     int ret = g2_renderer_submit_ring(r, context, stream, bytes, 1);
     // Failure can mean the GPU still owns pages. Leave all of them pinned.
-    if (ret) return ret;
+    if (ret) { r->poisoned = true; return ret; }
     for (size_t i = 0; i < count; ++i) r->resources[holds[i].slot].pins = 0;
     r->counts.pins -= (unsigned)count;
     return 0;

@@ -25,6 +25,7 @@ int g2_renderer_open(G2Renderer **out, uint32_t wire_version, G2RendererCaps *ca
 int g2_renderer_set_budget(G2Renderer *renderer, uint64_t bytes);
 int g2_renderer_close(G2Renderer *renderer);
 G2RendererCounts g2_renderer_counts(G2Renderer *renderer);
+int g2_renderer_poisoned(G2Renderer *renderer);
 int g2_renderer_context_create(G2Renderer *renderer, uint32_t context, uint32_t capset);
 int g2_renderer_context_destroy(G2Renderer *renderer, uint32_t context);
 /* This waits for CPU consumption on ring 0, NOT for GPU completion. */

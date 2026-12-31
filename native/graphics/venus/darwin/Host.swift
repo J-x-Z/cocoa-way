@@ -189,10 +189,9 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
         signal(SIGTERM, SIG_IGN)
         let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         var requested = false
-        signalSource.setEventHandler {
-            guard !requested else { return }
+        let closeSession = {
+            guard !requested && !stopping else { return }
             requested = true
-            g2emit("cw_stop_requested")
             // Let the client finish Wayland and release its presentation tickets
             // before shutting down the guest. The outer supervisor allows 13s.
             if window.requestClose() {
@@ -201,6 +200,12 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
                 requestShutdown()
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(stopGraceSeconds), execute: stop)
+        }
+        provider.backend.onSubmissionLost = closeSession
+        signalSource.setEventHandler {
+            guard !requested && !stopping else { return }
+            g2emit("cw_stop_requested")
+            closeSession()
         }
         signalSource.resume()
         withExtendedLifetime((lock, vm, observer, provider, signalSource)) { dispatchMain() }

@@ -72,6 +72,7 @@ final class VenusWireOwner {
     private(set) var asyncToken: UInt64 = 0
     var asyncContext: UInt32 = 0
     var counts: G2RendererCounts { native.map(g2_renderer_counts) ?? G2RendererCounts() }
+    var poisoned: Bool { native.map { g2_renderer_poisoned($0) != 0 } ?? false }
     var closed: Bool { native == nil }
     init(maximumBytes: UInt64 = 1024 * 1024) throws {
         self.maximumBytes = maximumBytes
@@ -305,6 +306,8 @@ final class VenusGuestBoundary {
     private(set) var generation: UInt64 = 0
     private var stopped = false
     private let asynchronousGPU: Bool
+    private var reportedSubmitFailure = false
+    var onSubmissionLost: (() -> Void)?
     private var resetting = false, terminalStop = false
     private var resetDeadline: UInt64 = 0
     private var flight: (uses: [GPUOperation], backings: [OwnedBlobBacking], reply: () -> Void)?
@@ -539,6 +542,20 @@ extension VenusGuestBoundary {
                 reply(.ok)
             }
         } catch let code as GPUCode { reply(code) }
-        catch { reply(.unspecified) }
+        catch let error as RendererNativeError {
+            // A poisoned context can reject many packets after one failed fence.
+            // Keep the first cause, not the subsequent EIOs or any guest bytes.
+            if !reportedSubmitFailure && owner.poisoned {
+                reportedSubmitFailure = true
+                trace("g2_venus_submit_failure", [
+                    "status": error.status, "context": context, "ring": ring,
+                    "phase": error.operation, "pins": owner.counts.pins,
+                    "submissions": owner.submissions, "cw_submit_spans_ns": owner.nativeSpans.pairsNS,
+                ])
+                // Leave the VZ queue callback before initiating shutdown.
+                if let close = onSubmissionLost { DispatchQueue.main.async(execute: close) }
+            }
+            reply(.unspecified)
+        } catch { reply(.unspecified) }
     }
 }

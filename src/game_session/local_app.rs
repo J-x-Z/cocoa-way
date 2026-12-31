@@ -437,6 +437,19 @@ impl GameSession {
     }
 }
 
+pub(crate) const GRAPHICS_TIMEOUT: &str =
+    "The graphics command timed out. The session stopped without a confirmed graphics cleanup.";
+pub(crate) const GRAPHICS_LOST: &str =
+    "The graphics backend could not continue. Graphics cleanup was not confirmed.";
+
+fn graphics_failure(end: &serde_json::Value) -> Option<&'static str> {
+    match end["graphics_failure"].as_str()? {
+        "timeout" => Some(GRAPHICS_TIMEOUT),
+        "submission" => Some(GRAPHICS_LOST),
+        _ => None,
+    }
+}
+
 pub(crate) const SPACE_REQUIRED: &str =
     "The external drive must have 300 GiB free plus temporary app and session space.";
 
@@ -505,6 +518,11 @@ pub(super) fn finish(
     }
     if route.portable() {
         check_session_space(&end)?;
+    }
+    if code != 0 {
+        if let Some(reason) = graphics_failure(&end) {
+            return Err(io::Error::other(reason));
+        }
     }
     if matches!(code, 129 | 130 | 143) {
         if end["owned_child_reaped"] != true
@@ -634,6 +652,16 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_app_graphics_errors_never_echo_native_or_guest_data() {
+        assert_eq!(graphics_failure(&json!({"graphics_failure":"timeout"})), Some(GRAPHICS_TIMEOUT));
+        assert_eq!(graphics_failure(&json!({"graphics_failure":"submission"})), Some(GRAPHICS_LOST));
+        for field in [json!("timeout detail"), json!(60), json!(["submission"]), json!(null)] {
+            assert_eq!(graphics_failure(&json!({"graphics_failure":field})), None);
+        }
+        assert_eq!(graphics_failure(&json!({})), None);
+    }
 
     #[test]
     fn local_app_swapchain_reason_requires_a_verified_log() {
