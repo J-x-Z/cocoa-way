@@ -2282,10 +2282,9 @@ fn confirm_local_app(
     let labels: Vec<_> = items.iter().map(|(_, text)| text.as_str()).collect();
     let mut selected = preferred.unwrap_or(0);
     let mut needs_mode = false;
-    let mut args = app.argument_text();
+    let (mut args, mut selected_pack) = app.review_arguments();
     let mut keep = previous.is_some();
     use machines::GodotArgs;
-    let mut selected_pack: Option<(String, GodotArgs)> = None;
     // One prior frozen list, local to this approval. Never rescan on undo.
     let mut undo = None;
     while available() {

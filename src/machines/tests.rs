@@ -259,12 +259,14 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
 
 #[test]
 fn app_library_switch_is_independent_of_vm_limits_and_clears_previous_results() {
+    use crate::game_preview::library::Selection;
+    let selected = Selection { root: None, selected: true };
     let mut view = View::default();
     assert!(view.limits.is_none() && view.can_change_app_library());
     view.working = true;
     assert!(!view.can_change_app_library());
     view.working = false;
-    view.update_app_library(true, true);
+    view.update_app_library(&selected, true);
     // A disconnected selection remains resettable even when no runner matches.
     assert!(view.app_library_selected && view.can_change_app_library());
     assert!(view.summary(true).get("app_library_selected").is_none());
@@ -274,22 +276,51 @@ fn app_library_switch_is_independent_of_vm_limits_and_clears_previous_results() 
     view.begin_local(LocalTarget::Heaven, Arc::default());
     assert!(!view.can_change_app_library());
     view.finish_preview(Ok(Played::LocalApp(session_stats(false))));
-    view.update_app_library(true, false);
+    view.update_app_library(&selected, false);
     assert!(matches!(view.heaven, Some(Preview::Finished(_))));
     view.set_local_modes(true, PREVIEW_ONLY);
     view.app_storage_error = Some(io::ErrorKind::StorageFull);
     assert!(!view.can_pick_heaven() && !view.can_pick_app(DX12_PREVIEW));
     assert!(view.can_change_app_library());
-    view.update_app_library(true, false);
+    view.update_app_library(&selected, false);
     assert!(view.can_pick_heaven() && view.can_pick_app(DX12_PREVIEW));
     assert!(matches!(view.heaven, Some(Preview::Finished(_))));
-    view.update_app_library(true, true);
+    view.update_app_library(&selected, true);
     assert!(view.heaven.is_none() && view.local_apps == [None, None]);
     assert!(!view.can_pick_app(DX12_PREVIEW));
-    view.update_app_library(false, true);
+    view.update_app_library(&Selection { root: None, selected: false }, true);
     assert!(!view.app_library_selected && view.can_change_app_library());
     view.begin_preview(Game::Scene12);
     assert!(!view.can_change_app_library());
+}
+
+#[test]
+fn local_app_reload_distinguishes_libraries_with_the_same_modes() {
+    use crate::game_preview::library::Selection;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let a = dir.path().join("first");
+    let b = dir.path().join("second");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let reload = |view: &mut View, root: &Path| {
+        view.update_app_library(&Selection { root: Some(root.to_owned()), selected: true }, false);
+        view.set_local_modes(true, LocalModes { preview: false, session: true });
+    };
+    let mut view = View::default();
+    reload(&mut view, &a);
+    view.local_apps[1] = Some(Preview::Finished(session_stats(true)));
+    fs::write(a.join("session.log"), b"changed").unwrap();
+    reload(&mut view, &a);
+    assert!(matches!(view.local_apps[1], Some(Preview::Finished(_))));
+    reload(&mut view, &b);
+    assert_eq!(view.local_apps[1], Some(Preview::Ready));
+    view.local_apps[1] = Some(Preview::Finished(session_stats(true)));
+    fs::rename(&b, dir.path().join("old")).unwrap();
+    fs::create_dir(&b).unwrap();
+    reload(&mut view, &b);
+    assert_eq!(view.local_apps[1], Some(Preview::Ready));
 }
 
 #[test]
@@ -311,7 +342,7 @@ fn pe32_sessions_share_the_lock_but_not_x64_or_catalog_results() {
     assert_eq!(view.summary(true)["local_x86_dx11_session"]["state"], "finished");
     assert_eq!(view.heaven, Some(Preview::Ready));
     assert!(view.summary(false).get("local_x86_dx11_session").is_none());
-    view.update_app_library(true, true);
+    view.update_app_library(&crate::game_preview::library::Selection { root: None, selected: true }, true);
     assert!(view.x86.is_none());
     assert!(view.summary(true).get("local_x86_dx11_session").is_none());
 }
@@ -472,6 +503,9 @@ fn local_app_offers_only_one_explicit_godot_pack_and_preserves_argument_boundari
     assert_eq!(reopened.godot_pack(""), Some("Night Train.PCK"));
     reopened.clear_assets();
     assert_eq!(reopened.godot_pack(""), None);
+    assert_eq!(reopened.argument_text(), "--\n--main-pack");
+    assert!(reopened.review_arguments().1.is_none());
+    let before_retry = reopened.argv.clone();
     header[12] = 7;
     let recent = root.join("Mission.pck");
     fs::write(&recent, header).unwrap();
@@ -484,12 +518,30 @@ fn local_app_offers_only_one_explicit_godot_pack_and_preserves_argument_boundari
         assert_eq!(reopened.approve_arguments(opt, PackDx12, DX12_PREVIEW), Err(LOCAL_APP_GODOT_DX12));
     }
     assert_eq!(reopened.approve_arguments(&"x\n".repeat(61), PackDx12, DX12_PREVIEW), Err(LOCAL_APP_ARGS));
-    assert_eq!(reopened.argv, app.argv);
+    assert_eq!(reopened.argv, before_retry);
     let text = "--fullscreen\n++\n--rendering-driver\nother";
     reopened.approve_arguments(text, PackDx12, DX12_PREVIEW).unwrap();
     assert_eq!(reopened.argv, ["--main-pack", "Mission.pck", "--rendering-driver", "d3d12",
         "--fullscreen", "++", "--rendering-driver", "other"]);
     assert!(!reopened.godot_dx12_available(&reopened.argument_text()));
+    let mut again = reopened.review(DX12_PREVIEW).reopen().unwrap();
+    let (literal, generated) = again.review_arguments();
+    assert_eq!(literal, text);
+    let (name, choice) = generated.unwrap();
+    assert_eq!(name, "Mission.pck");
+    assert!(choice == PackDx12);
+    again.approve_arguments(&literal, choice, DX12_PREVIEW).unwrap();
+    assert_eq!(again.argv, reopened.argv);
+    assert_eq!(again.approve_arguments(&literal, choice, dx11), Err(LOCAL_APP_GODOT_DX12));
+    again.approve_arguments(&literal, Pack, dx11).unwrap();
+    assert_eq!(again.argv, ["--main-pack", "Mission.pck", "--fullscreen", "++", "--rendering-driver", "other"]);
+    let manual = "--main-pack\nMission.pck\n--rendering-driver\nd3d12";
+    again.approve_arguments(manual, Manual, DX12_PREVIEW).unwrap();
+    let (literal, generated) = again.review(DX12_PREVIEW).reopen().unwrap().review_arguments();
+    assert_eq!(literal, manual);
+    assert!(generated.is_none());
+    again.clear_assets();
+    assert_eq!(again.argument_text(), manual);
     app.add_assets(vec![next], vec![]).unwrap();
     assert_eq!(app.godot_pack(""), None);
     fs::write(data, b"new").unwrap();
@@ -587,6 +639,12 @@ fn local_app_folder_confirmations_pin_only_listed_files() {
     fs::File::create(&extra).unwrap().set_len(512 << 20).unwrap();
     app.add_assets(vec![extra], vec![]).unwrap();
     assert_eq!(app.total_bytes(), 12 + (512 << 20));
+    let reopened = app.review(DX12_PREVIEW).reopen().unwrap();
+    assert_eq!(reopened.check_review_files(), Ok(()));
+    assert!(!x86_data_allowed(reopened.total_bytes(), reopened.assets().map(PathBuf::as_path)));
+    let large_exe = root.join("oversized.exe");
+    File::create(&large_exe).unwrap().set_len((512 << 20) + 1).unwrap();
+    assert_eq!(SelectedApp::open(large_exe).unwrap().check_review_files(), Err(LOCAL_APP_SIZE));
     fs::write(map, b"changed").unwrap();
     assert_eq!(
         app.add_assets(vec![dir.join("b.dat")], vec![]),
@@ -2548,6 +2606,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         fte_sustain: None,
         scene12: None,
         app_library_selected: false,
+        app_library_id: None,
         app_library_error: None,
         app_storage_error: None,
         local_app_error: Some("private Windows app failure".into()),

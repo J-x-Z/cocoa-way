@@ -358,6 +358,7 @@ pub(crate) struct View {
     pub preview: Option<Preview>,
     // Cached by the owner. Never put the library path or raw errors in a view.
     pub app_library_selected: bool,
+    pub app_library_id: Option<(u64, u64)>,
     pub app_library_error: Option<io::ErrorKind>,
     pub app_storage_error: Option<io::ErrorKind>,
     // Local app failures must survive VM rescans, but never mask VM errors.
@@ -428,10 +429,14 @@ impl View {
             && matches!(self.local_run, None | Some((_, LocalPhase::Stopped)))
     }
 
-    fn update_app_library(&mut self, selected: bool, replaced: bool) {
-        // A different library can offer exactly the same APIs. Its card must
-        // not inherit the previous library's receipts or stopped state.
-        if replaced || selected != self.app_library_selected {
+    fn update_app_library(&mut self, selection: &crate::game_preview::library::Selection, replaced: bool) {
+        use std::os::unix::fs::MetadataExt;
+        let selected = selection.selected;
+        // The CLI can switch libraries between reloads. Directory timestamps
+        // change during play, so compare the directory itself, not its contents.
+        let id = selection.root.as_deref().and_then(|root| root.symlink_metadata().ok())
+            .filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()));
+        if replaced || selected != self.app_library_selected || id != self.app_library_id {
             self.local_apps = [None, None];
             self.local_modes = Default::default();
             self.dx12_opaque_root = false;
@@ -441,6 +446,7 @@ impl View {
             self.local_run = None;
         }
         self.app_library_selected = selected;
+        self.app_library_id = id;
         self.app_library_error = None;
         self.app_storage_error = None;
     }
@@ -945,9 +951,9 @@ struct Owner {
 impl Owner {
     fn scan_local_apps(&mut self, replaced: bool) {
         use crate::game_preview::library;
-        let library::Selection { root, selected } = library::selection();
-        let entries = library::Entries::scan(root.as_deref());
-        self.view.update_app_library(selected, replaced);
+        let selection = library::selection();
+        let entries = library::Entries::scan(selection.root.as_deref());
+        self.view.update_app_library(&selection, replaced);
         self.view.dx12_opaque_root = entries.dx12_opaque_root;
         self.view.set_x86(entries.x86);
         self.view.set_heaven(entries.heaven);
@@ -962,7 +968,7 @@ impl Owner {
         }
         // Keep installed routes and their receipts visible even when the
         // library is temporarily short of space. Never probe on AppKit.
-        if let Some(root) = root
+        if let Some(root) = selection.root
             && entries.any()
         {
             self.view.app_storage_error = crate::game_session::local_app::launch_storage(&root)
@@ -1948,6 +1954,7 @@ pub(crate) struct SelectedApp {
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
     godot_pack: Option<GodotPack>,
     argv: Vec<String>,
+    generated: GodotArgs,
 }
 
 // A main-thread review draft, not an approval. Keep only the original stamps;
@@ -1959,6 +1966,7 @@ pub(crate) struct AppReview {
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
     godot_pack: Option<GodotPack>,
     argv: Vec<String>,
+    generated: GodotArgs,
     pub(crate) mode: LocalMode,
 }
 
@@ -1973,6 +1981,7 @@ impl AppReview {
         app.assets = self.assets;
         app.godot_pack = self.godot_pack;
         app.argv = self.argv;
+        app.generated = self.generated;
         Some(app)
     }
 }
@@ -2003,6 +2012,16 @@ pub(crate) enum GodotArgs {
     Manual,
     Pack,
     PackDx12,
+}
+
+impl GodotArgs {
+    fn prefix_len(self) -> usize {
+        match self {
+            Self::Manual => 0,
+            Self::Pack => 2,     // --main-pack NAME
+            Self::PackDx12 => 4, // plus --rendering-driver d3d12
+        }
+    }
 }
 
 // Advisory only. PCK also names unrelated audio containers. Read just the header
@@ -2038,6 +2057,7 @@ impl SelectedApp {
             assets: Default::default(),
             godot_pack: None,
             argv: Vec::new(),
+            generated: GodotArgs::Manual,
         })
     }
 
@@ -2048,12 +2068,35 @@ impl SelectedApp {
             assets: self.assets.clone(),
             godot_pack: self.godot_pack.clone(),
             argv: self.argv.clone(),
+            generated: self.generated,
             mode,
         }
     }
 
     pub(crate) fn argument_text(&self) -> String {
         self.argv.join("\n")
+    }
+
+    pub(crate) fn review_arguments(&self) -> (String, Option<(String, GodotArgs)>) {
+        // Restore the picker, not an editable copy of its generated switches.
+        // Never infer a generated prefix from literal user arguments.
+        if self.generated == GodotArgs::Manual {
+            return (self.argument_text(), None);
+        }
+        let literal = self.argv[self.generated.prefix_len()..].join("\n");
+        (literal, Some((self.argv[1].clone(), self.generated)))
+    }
+
+    fn check_review_files(&self) -> Result<(), &'static str> {
+        // Data in a reopened draft already passed project::plan. Only the EXE
+        // must fit by itself here; the packer checks the full plan again.
+        if self.exe.original.len() > crate::game_session::windows_payload::MAX_BYTES {
+            return Err(LOCAL_APP_SIZE);
+        }
+        if !self.exe.held_unchanged() {
+            return Err(LOCAL_APP_SELECTION);
+        }
+        Ok(())
     }
 
     pub(crate) fn exe(&self) -> &Path {
@@ -2067,6 +2110,8 @@ impl SelectedApp {
     pub(crate) fn clear_assets(&mut self) {
         self.assets = Default::default();
         self.godot_pack = None;
+        self.argv.drain(..self.generated.prefix_len());
+        self.generated = GodotArgs::Manual;
     }
 
     pub(crate) fn godot_pack(&self, text: &str) -> Option<&str> {
@@ -2195,8 +2240,9 @@ impl SelectedApp {
         } else {
             ""
         };
-        // Keep resolved arguments visible on reopen, before any user separator.
-        self.set_arguments(&format!("--main-pack\n{name}\n{driver}{text}"))
+        self.set_arguments(&format!("--main-pack\n{name}\n{driver}{text}"))?;
+        self.generated = choice;
+        Ok(())
     }
 
     pub(crate) fn set_arguments(&mut self, text: &str) -> Result<(), &'static str> {
@@ -2214,6 +2260,7 @@ impl SelectedApp {
             argv.push(line.to_owned());
         }
         self.argv = argv;
+        self.generated = GodotArgs::Manual;
         Ok(())
     }
 
@@ -2310,12 +2357,7 @@ pub(crate) fn choose_local_app(
         let Some(path) = choose() else { return Ok(()) };
         SelectedApp::open(path).ok_or(LOCAL_APP_SELECTION)?
     };
-    if app.total_bytes() > crate::game_session::windows_payload::MAX_BYTES {
-        return Err(LOCAL_APP_SIZE.into());
-    }
-    if !app.exe.held_unchanged() {
-        return Err(LOCAL_APP_SELECTION.into());
-    }
+    app.check_review_files()?;
     let hint = crate::game_session::windows_payload::inspect_imports(&app.exe.file)
         .map_err(|_| LOCAL_APP_BAD_PE)?;
     if hint.x86 && !snapshot().can_pick_app(LocalMode::X86) {
@@ -2422,7 +2464,7 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     assert_eq!(view.error.as_deref(), Some("machine failure"));
     assert!(!view.summary(true).to_string().contains("selection.exe"));
     assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
-    view.update_app_library(true, true);
+    view.update_app_library(&crate::game_preview::library::Selection { root: None, selected: true }, true);
     assert!(view.local_app_error.is_none());
 }
 
