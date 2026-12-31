@@ -83,13 +83,21 @@ pub fn generate() {
     );
     let wow64 = binding("COCOA_WAY_WOW64_PINFILE", "LocalWow64", &["dx11"]);
     let x86 = binding("COCOA_WAY_X86_PINFILE", "LocalX86", &["dx11"]);
+    const CD: &str = "COCOA_WAY_WINDOWS_TOOLS_SHA256";
+    println!("cargo:rerun-if-env-changed={CD}");
+    let tools = match env::var(CD) {
+        Ok(pin) if hex(&pin, 64) => format!("Some({pin:?})"),
+        Err(env::VarError::NotPresent) => "None".to_owned(),
+        _ => panic!("{CD}: expected a lowercase SHA-256 digest"),
+    };
     let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
     fs::write(
         Path::new(&out).join("app_pins.rs"),
         format!(
             "const BUILT_SESSION: Option<(&str, [FtePin; 2])> = {session};\n\
              const BUILT_WOW64: Option<(&str, [FtePin; 1])> = {wow64};\n\
-             const BUILT_X86: Option<(&str, [FtePin; 1])> = {x86};\n"
+             const BUILT_X86: Option<(&str, [FtePin; 1])> = {x86};\n\
+             const WINDOWS_TOOLS: Option<&str> = {tools};\n"
         ),
     )
     .expect("write app runtime bindings");

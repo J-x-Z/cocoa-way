@@ -2307,8 +2307,11 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     assert!(view.local_app_error.is_none());
 }
 
-pub(crate) fn start_with_diagnostics_iso(entry: Entry, path: &Path) -> Result<(), String> {
-    let media = worker::SelectedMedia::open_windows_diagnostics(path, &entry).map_err(|e| e.to_string())?;
+pub(crate) fn start_with_diagnostics_iso(
+    entry: Entry, path: &Path, pin: Option<&'static str>,
+) -> Result<(), String> {
+    let media = worker::SelectedMedia::open_windows_diagnostics(path, &entry, pin)
+        .map_err(|e| e.to_string())?;
     request(Request::StartMedia(entry, media))
 }
 

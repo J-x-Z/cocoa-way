@@ -173,7 +173,9 @@ selecting another directory is not permission to run an arbitrary helper.
 * For an **installed** Windows ARM64 VM, build the [diagnostics CD](scripts/build-windows-tools.py)
   with `--windows-tools` alongside `--preview-app` and the Linux surface kit,
   or build the ISO separately. In the machine's **More** menu, choose
-  **Start + Diagnostics & Tools ISO…**. Select the data ISO and manually
+  **Start + Diagnostics & Tools ISO…**. In a paired external preview,
+  **Start with Included Disc** verifies the matching ISO next to the app
+  before boot. Otherwise select a trusted data ISO. In Windows, manually
   run `Diagnostics.cmd` inside Windows. The CD does not install a serial
   driver; see [Guest Tools](guest-tools/) for the prerequisites.
 * To build a cooperative x64 Windows application, link

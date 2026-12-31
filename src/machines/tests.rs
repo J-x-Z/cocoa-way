@@ -1188,13 +1188,13 @@ fn windows_diagnostics_iso_requires_a_paired_helper_and_a_dedicated_grant() {
     File::create(&path).unwrap().set_len(65536).unwrap();
     let helper = Helper(index.clone());
     let boot = Boot::WindowsDiagnosticsIso;
-    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry).is_err());
+    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry, None).is_err());
     entry.spec.provider = Provider::WindowsHvf;
     entry.spec.arch = "arm64".into();
     limits.arch = "arm64".into();
     limits.windows_hvf.available = true;
     limits.data_iso = true;
-    let grant = worker::SelectedMedia::open_windows_diagnostics(&path, &entry).unwrap();
+    let grant = worker::SelectedMedia::open_windows_diagnostics(&path, &entry, None).unwrap();
     assert_eq!(grant.boot(), boot);
     assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
     limits.windows_diagnostics_iso = true;
@@ -1204,6 +1204,12 @@ fn windows_diagnostics_iso_requires_a_paired_helper_and_a_dedicated_grant() {
     limits.windows_hvf.available = false;
     assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
     limits.windows_hvf.available = true;
+    let paired = |pin| worker::SelectedMedia::open_windows_diagnostics(&path, &entry, Some(pin)).unwrap();
+    let matching = paired("de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31");
+    assert!(helper.run_command(&entry, boot, &limits, Some(&matching)).is_ok());
+    let wrong = paired("de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc32");
+    let error = helper.run_command(&entry, boot, &limits, Some(&wrong)).unwrap_err();
+    assert!(error.to_string().contains("does not match this build"));
     let ordinary = worker::SelectedMedia::open(&path, None).unwrap();
     assert!(helper.run_command(&entry, boot, &limits, None).is_err());
     assert!(helper.run_command(&entry, boot, &limits, Some(&ordinary)).is_err());
@@ -1217,12 +1223,16 @@ fn windows_diagnostics_iso_requires_a_paired_helper_and_a_dedicated_grant() {
     assert_eq!(args[3], "--windows-hvf");
     assert_eq!(args[4].split(':').count(), 8);
     assert!(!format!("{cmd:?} {grant:?}").contains("private tools"));
+    // A same-length edit after confirmation must invalidate the grant.
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+        .write_all_at(b"changed", 0).unwrap();
+    assert!(helper.run_command(&entry, boot, &limits, Some(&matching)).is_err());
     entry.spec.translation = Translation::Rosetta;
     assert!(helper.run_command(&entry, boot, &limits, Some(&grant)).is_err());
     entry.spec.translation = Translation::Native;
     entry.spec.provider = Provider::WindowsTcg;
     entry.spec.arch = "x86_64".into();
-    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry).is_err());
+    assert!(worker::SelectedMedia::open_windows_diagnostics(&path, &entry, None).is_err());
 }
 
 #[test]

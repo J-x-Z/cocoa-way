@@ -74,7 +74,7 @@ pub(crate) struct SelectedMedia {
 enum MediaPurpose {
     Data,
     Installer(String),
-    WindowsDiagnostics(String),
+    WindowsDiagnostics(String, Option<&'static str>),
 }
 
 impl std::fmt::Debug for SelectedMedia {
@@ -134,26 +134,56 @@ impl SelectedMedia {
         Ok(Self { file: Arc::new(file), stamp, purpose })
     }
 
-    pub(super) fn open_windows_diagnostics(path: &Path, entry: &Entry) -> io::Result<Self> {
+    pub(super) fn open_windows_diagnostics(
+        path: &Path, entry: &Entry, pin: Option<&'static str>,
+    ) -> io::Result<Self> {
         Boot::WindowsDiagnosticsIso.check_provider(entry)?;
         let storage = entry.storage_binding()?;
-        let mut grant = Self::open(path, None)?;
-        grant.purpose = MediaPurpose::WindowsDiagnostics(storage);
+        let mut grant = Self::open(path, None)
+            .map_err(|e| if pin.is_some() { invalid(TOOLS_MISMATCH) } else { e })?;
+        grant.purpose = MediaPurpose::WindowsDiagnostics(storage, pin);
         Ok(grant)
+    }
+
+    // This runs on the machine worker, not the AppKit thread. Hash only the
+    // granted local descriptor, leaving its offset unchanged for inheritance.
+    fn check_tools(&self, pin: &str) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::FileExt;
+        let len = self.file.metadata()?.len();
+        if len > 32 << 20 {
+            return Err(invalid(TOOLS_MISMATCH));
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 65536];
+        let mut pos = 0;
+        while pos < len {
+            let size = buffer.len().min((len - pos) as usize);
+            self.file.read_exact_at(&mut buffer[..size], pos).map_err(|_| invalid(TOOLS_MISMATCH))?;
+            hash.update(&buffer[..size]);
+            pos += size as u64;
+        }
+        if format!("{:x}", hash.finalize()) != pin {
+            return Err(invalid(TOOLS_MISMATCH));
+        }
+        Ok(())
     }
 
     pub(super) fn boot(&self) -> Boot {
         match &self.purpose {
             MediaPurpose::Data => Boot::DataIso,
             MediaPurpose::Installer(_) => Boot::InstallerOnce,
-            MediaPurpose::WindowsDiagnostics(_) => Boot::WindowsDiagnosticsIso,
+            MediaPurpose::WindowsDiagnostics(..) => Boot::WindowsDiagnosticsIso,
         }
     }
 
     fn inherit(&self, cmd: &mut Command, storage: &str) -> io::Result<()> {
-        if matches!(&self.purpose, MediaPurpose::Installer(target) | MediaPurpose::WindowsDiagnostics(target)
+        if matches!(&self.purpose, MediaPurpose::Installer(target) | MediaPurpose::WindowsDiagnostics(target, _)
                     if target.as_str() != storage) {
             return Err(invalid("Virtual machine files changed during setup."));
+        }
+        if let MediaPurpose::WindowsDiagnostics(_, Some(pin)) = &self.purpose {
+            self.check_tools(pin)?;
         }
         if Self::stamp(&self.file.metadata()?) != self.stamp {
             return Err(invalid("The selected image changed. Choose it again."));
@@ -174,6 +204,8 @@ impl SelectedMedia {
     }
 }
 
+const TOOLS_MISMATCH: &str =
+    "The included Windows tools disc is missing or does not match this build. Restore the matching ISO beside Cocoa-Way.";
 const UNSUPPORTED: &str = "Unsupported virtualization capabilities.";
 
 // Only Host.Unavailable diagnostics may reach the picker from a failed VZ probe.

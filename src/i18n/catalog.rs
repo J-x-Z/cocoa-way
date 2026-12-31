@@ -308,6 +308,7 @@ chinese_catalog! {
     "Choose a local, unlinked image suitable for the selected boot mode." => "请选择符合所选启动方式的本地镜像原文件，不要使用链接或替身。",
     "Choose a bootable installer with a matching EFI loader for this guest." => "请选择带有匹配此客体架构的 EFI 引导程序的安装镜像。",
     "Invalid one-time media boot mode." => "一次性介质启动模式无效。",
+    "The included Windows tools disc is missing or does not match this build. Restore the matching ISO beside Cocoa-Way." => "随附的 Windows 工具盘缺失或与应用版本不匹配。请将配套 ISO 放回 Cocoa-Way 旁边。",
     "The selected image changed. Choose it again." => "所选镜像已发生变化，请重新选择。",
     "Start {name} with a data ISO" => "启动 {name} 并挂载数据 ISO",
     "Choose a local, non-bootable ISO 9660 image (up to 8 GiB). The guest can read all its files for this session only." => "请选择本地不可引导的 ISO 9660 镜像（最大 8 GiB）。仅在本次运行期间，虚拟机可以读取镜像中的全部文件。",

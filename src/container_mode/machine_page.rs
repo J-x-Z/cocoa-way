@@ -1481,13 +1481,39 @@ fn choose_windows_diagnostics_iso(entry: Entry) {
     let title = format!("{} · {}", entry.spec.name, app_text(
         "Windows ARM Diagnostics", "Windows ARM 诊断",
     ));
+    if let Some((path, pin)) = crate::game_preview::library::windows_tools() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let choice = unsafe {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(&title));
+            alert.setInformativeText(&NSString::from_str(app_text(
+                "Start installed Windows with diagnostics and the matching read-only tools disc for this boot. In Windows, open Diagnostics.cmd to check D3D11 and D3D12. No drivers are installed.",
+                "从已安装的 Windows 启动并启用诊断，仅本次挂载配套的只读工具盘。进入 Windows 后打开 Diagnostics.cmd，检查 D3D11 和 D3D12。不会安装驱动。",
+            )));
+            alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+            alert.addButtonWithTitle(&NSString::from_str(app_text("Start with Included Disc", "使用随附工具盘启动")));
+            alert.addButtonWithTitle(&NSString::from_str(app_text("Choose Another ISO…", "选择其他 ISO…")));
+            alert.runModal()
+        };
+        if !ready() { return; }
+        match choice {
+            1001 => {
+                if let Err(err) = machines::start_with_diagnostics_iso(entry, &path, Some(pin)) {
+                    show_error_alert(&tr(&err));
+                }
+                return;
+            }
+            1002 => {}
+            _ => return,
+        }
+    }
     let notice = app_text(
         "Choose a trusted local tools ISO (non-bootable ISO 9660, up to 8 GiB). Installed Windows starts from disk with diagnostics and read-only access to all ISO files for this session. Cocoa-Way does not boot from the ISO or install drivers.",
         "请选择可信的本地工具光盘（不可引导的 ISO 9660，最大 8 GiB）。从系统盘启动已安装的 Windows 并启用诊断。仅本次以只读方式挂载，虚拟机可读取光盘全部文件。不会从光盘启动或安装驱动。",
     );
     if let Some(path) = choose_panel(&title, Some(&["iso"]), None, Some((notice, "Start")))
         && ready()
-        && let Err(err) = machines::start_with_diagnostics_iso(entry, &path)
+        && let Err(err) = machines::start_with_diagnostics_iso(entry, &path, None)
     {
         show_error_alert(&tr(&err));
     }

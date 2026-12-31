@@ -83,6 +83,15 @@ fn sibling(bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
     valid_path(&path).then_some(path)
 }
 
+/// Only an explicitly paired, externally stored preview can suggest this
+/// sibling. This is a build identity, not an assertion about file contents.
+pub(crate) fn windows_tools() -> Option<(PathBuf, &'static str)> {
+    let pin = super::WINDOWS_TOOLS?;
+    let exe = std::env::current_exe().ok()?;
+    let path = sibling(exe.parent()?, Some("Cocoa-Way Windows ARM64 Tools.iso"))?;
+    Some((path, pin))
+}
+
 fn resolve(selection: Option<PathBuf>, bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
     if let Some(folder) = selection {
         return checked(&folder);

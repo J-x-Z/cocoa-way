@@ -1623,6 +1623,8 @@ mod tests {
         assert_eq!(diagnostics["guest"], "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics");
         assert_eq!(diagnostics["tools_iso"]["mcp_can_attach"], false);
         assert_eq!(diagnostics["tools_iso"]["read_only"], true);
+        assert_eq!(diagnostics["tools_iso"]["paired_build"], crate::game_preview::library::windows_tools().is_some());
+        assert!(diagnostics["tools_iso"]["included"].as_str().unwrap().contains("Diagnostics.cmd"));
         assert_eq!(diagnostics["tools_iso"]["persistent"], false);
         assert!(diagnostics["tools_iso"]["preflight"].as_str().unwrap()
             .contains("windows_diagnostics_iso_available"));

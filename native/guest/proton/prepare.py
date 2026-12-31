@@ -431,7 +431,7 @@ def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False, 
     return exe.read_bytes()
 
 
-def preview(work, library, cache, wow, surface, *, offline=False):
+def preview(work, library, cache, wow, surface, *, tools_pin=None, offline=False):
     """Build a private, movable folder, never a public release or global installation."""
     from engine import cargo_environment
 
@@ -446,6 +446,9 @@ def preview(work, library, cache, wow, surface, *, offline=False):
     env.pop("COCOA_WAY_AETHC_CORE", None)
     env.pop("COCOA_WAY_WOW64_PINFILE", None)
     env.pop("COCOA_WAY_X86_PINFILE", None)
+    env.pop("COCOA_WAY_WINDOWS_TOOLS_SHA256", None)
+    if tools_pin:
+        env["COCOA_WAY_WINDOWS_TOOLS_SHA256"] = tools_pin
     if wow:
         env["COCOA_WAY_WOW64_PINFILE"] = str(library / "wow64.pins")
         env["COCOA_WAY_X86_PINFILE"] = str(library / "x86.pins")
@@ -458,8 +461,12 @@ def preview(work, library, cache, wow, surface, *, offline=False):
     home = work / "check"
     home.mkdir(mode=0o700)
     ctl = app / "Contents/MacOS/cocoa-wayctl"
-    raw = subprocess.check_output([ctl, "--json", "app-preview"], cwd="/", timeout=30,
-                                  env=dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin"))
+    check_env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin")
+    plan = subprocess.check_output([ctl, "--json", "machine-plan", "windows-hvf"], cwd="/",
+                                   timeout=30, env=check_env)
+    tools = json.loads(plan)["data"]["profiles"][0]["guest_diagnostics"]["tools_iso"]
+    require(tools["paired_build"] == bool(tools_pin), "wrong Windows tools binding")
+    raw = subprocess.check_output([ctl, "--json", "app-preview"], cwd="/", timeout=30, env=check_env)
     state = json.loads(raw)["data"]
     require(not state["vm_started"] and not state["library"]["user_selected"]
             and state["library"]["paired_directory"] == library.name
@@ -628,7 +635,8 @@ def main():
             components.generation(library, True, False)
             components.generation(library, True, False, standalone=True)
         if args.preview_app:
-            preview(Path(work), library, cache, args.include_wow64, surface, offline=args.offline)
+            preview(Path(work), library, cache, args.include_wow64, surface,
+                    tools_pin=tools_pin, offline=args.offline)
         budget(product)
         rename = LIBC.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
