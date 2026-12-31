@@ -1735,6 +1735,7 @@ fn app_failure(error: &io::Error) -> &'static str {
             "The preview window or app did not confirm a clean exit."
         }
         crate::game_session::local_app::VOLUME_BUSY => crate::game_session::local_app::VOLUME_BUSY,
+        crate::game_session::local_app::GRAPHICS_ALLOCATION => crate::game_session::local_app::GRAPHICS_ALLOCATION,
         crate::game_session::local_app::GRAPHICS_TIMEOUT => crate::game_session::local_app::GRAPHICS_TIMEOUT,
         crate::game_session::local_app::GRAPHICS_LOST => crate::game_session::local_app::GRAPHICS_LOST,
         crate::game_session::local_app::PROBE_TIMED_OUT => crate::game_session::local_app::PROBE_TIMED_OUT,

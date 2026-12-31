@@ -862,8 +862,15 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
         ++index;
         // Only expose a fixed host classification. This is still a failed
         // receipt, even when the guest subsequently powers down normally.
-        if ([name isEqual:@"g2_venus_submit_failure"] && !r[@"graphics_failure"]) {
-            r[@"graphics_failure"] = number(e[@"status"]) == ETIMEDOUT ? @"timeout" : @"submission";
+        if (!r[@"graphics_failure"]) {
+            if ([name isEqual:@"g2_venus_submit_failure"]) {
+                r[@"graphics_failure"] = number(e[@"status"]) == ETIMEDOUT ? @"timeout" : @"submission";
+            } else if ([name isEqual:@"g2_venus_reply"] && number(e[@"command"]) == 0x10c &&
+                       number(e[@"request_bytes"]) == 56 && number(e[@"blob_size"]) != UINT64_MAX &&
+                       number(e[@"code"]) >= 0x1200 && number(e[@"code"]) <= 0x1205) {
+                // Teardown after a failed allocation can itself time out.
+                r[@"graphics_failure"] = @"allocation";
+            }
         }
         if (!ok || totals || (stopped && ![name isEqual:@"g2_venus_summary"])) {
             if ([name isEqual:@"g2_guest_stopped"]) ++stopped;

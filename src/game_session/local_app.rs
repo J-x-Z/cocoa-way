@@ -437,6 +437,8 @@ impl GameSession {
     }
 }
 
+pub(crate) const GRAPHICS_ALLOCATION: &str =
+    "A graphics memory request was rejected. Try lower texture quality or a smaller scene.";
 pub(crate) const GRAPHICS_TIMEOUT: &str =
     "The graphics command timed out. The session stopped without a confirmed graphics cleanup.";
 pub(crate) const GRAPHICS_LOST: &str =
@@ -444,6 +446,7 @@ pub(crate) const GRAPHICS_LOST: &str =
 
 fn graphics_failure(end: &serde_json::Value) -> Option<&'static str> {
     match end["graphics_failure"].as_str()? {
+        "allocation" => Some(GRAPHICS_ALLOCATION),
         "timeout" => Some(GRAPHICS_TIMEOUT),
         "submission" => Some(GRAPHICS_LOST),
         _ => None,
@@ -655,6 +658,7 @@ mod tests {
 
     #[test]
     fn local_app_graphics_errors_never_echo_native_or_guest_data() {
+        assert_eq!(graphics_failure(&json!({"graphics_failure":"allocation"})), Some(GRAPHICS_ALLOCATION));
         assert_eq!(graphics_failure(&json!({"graphics_failure":"timeout"})), Some(GRAPHICS_TIMEOUT));
         assert_eq!(graphics_failure(&json!({"graphics_failure":"submission"})), Some(GRAPHICS_LOST));
         for field in [json!("timeout detail"), json!(60), json!(["submission"]), json!(null)] {

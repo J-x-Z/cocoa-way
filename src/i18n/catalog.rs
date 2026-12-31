@@ -274,6 +274,7 @@ chinese_catalog! {
     "The guest did not confirm the session service policy. Check the runtime or try Preview." => "临时虚拟机未确认会话运行设置，请检查运行环境或改用短时预览。",
     "The graphics command timed out. The session stopped without a confirmed graphics cleanup." => "等待图形命令超时，会话已停止。未能确认图形资源已释放。",
     "The graphics backend could not continue. Graphics cleanup was not confirmed." => "图形后端无法继续运行。未能确认图形资源已释放。",
+    "A graphics memory request was rejected. Try lower texture quality or a smaller scene." => "图形内存分配请求被拒绝。请尝试降低纹理质量或加载更小的场景。",
     "The local session timed out during startup or shutdown." => "本地会话启动或关闭超时。",
     "The session exceeded a runtime limit or lost its host connection." => "会话达到资源限制或与宿主断开连接。",
     "The app exited before graphics startup (code 53). Check for missing Windows dependencies." => "应用在图形启动前退出（代码 53），请检查是否缺少 Windows 运行依赖。",

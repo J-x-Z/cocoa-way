@@ -128,7 +128,9 @@ final class VenusWireOwner {
             else { throw GPUCode.invalidResource }
         }
 #endif
-        try require(g2_renderer_blob_create(native, context, resource, blob, size, 1), "stream-backed CREATE_BLOB")
+        let created = g2_renderer_blob_create(native, context, resource, blob, size, 1)
+        if created == ENOSPC { throw GPUCode.outOfMemory }
+        try require(created, "stream-backed CREATE_BLOB")
         let usage = g2_renderer_counts(native)
         peakResources = max(peakResources, usage.resources)
         peakBytes = max(peakBytes, usage.bytes)

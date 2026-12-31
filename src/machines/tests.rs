@@ -71,6 +71,7 @@ fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
             "The local Vulkan runtime failed its startup checks.",
         ),
         (crate::game_session::local_app::VOLUME_BUSY, crate::game_session::local_app::VOLUME_BUSY),
+        (crate::game_session::local_app::GRAPHICS_ALLOCATION, crate::game_session::local_app::GRAPHICS_ALLOCATION),
         (crate::game_session::local_app::GRAPHICS_TIMEOUT, crate::game_session::local_app::GRAPHICS_TIMEOUT),
         (crate::game_session::local_app::GRAPHICS_LOST, crate::game_session::local_app::GRAPHICS_LOST),
         (crate::game_session::local_app::PROBE_TIMED_OUT, crate::game_session::local_app::PROBE_TIMED_OUT),
