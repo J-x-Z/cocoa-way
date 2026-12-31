@@ -204,6 +204,7 @@ fn socket_pair() -> (SocketSender, Channel<UnixStream, UnixStream>) {
     let (c, d) = UnixStream::pair().unwrap();
     for fd in [&a, &b, &c, &d] {
         fd.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        fd.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     }
     (
         Sender::new(Channel::new(link, a, c).unwrap(), true),
@@ -484,6 +485,62 @@ fn full_damage_trims_only_acknowledged_complete_snapshots() {
         send(&mut tx, Event::Attached(second), &pixels, bytes);
     }
     send(&mut tx, Event::Attached(full(&pixels)), &pixels, LEN);
+    #[cfg(feature = "layer-lease")]
+    {
+        const WIDE: usize = STRIDE + 8;
+        send(&mut tx, Event::Detached(other), &[], 0);
+        let mut canvas = vec![43; WIDE * 128];
+        let wide = |p: &[u8]| Frame {
+            width: 258,
+            damage: None,
+            ..full(p)
+        };
+        send(
+            &mut tx,
+            Event::Attached(wide(&canvas)),
+            &canvas,
+            canvas.len(),
+        );
+        let mut client = vec![17; LEN];
+        for (x, changed, bytes) in [
+            (1, false, LEN),
+            (1, false, 0),
+            (1, true, LEN),
+            (1, false, 0),
+            (0, false, LEN),
+            (0, false, 0),
+        ] {
+            if changed {
+                client[LEN - 1] ^= 1;
+            }
+            let left = x * 4;
+            for (dst, row) in canvas
+                .chunks_exact_mut(WIDE)
+                .zip(client.chunks_exact(STRIDE))
+            {
+                dst[left..left + STRIDE].copy_from_slice(row);
+            }
+            let rect = Frame {
+                damage: Some(Damage {
+                    x: x as u32,
+                    y: 0,
+                    width: 256,
+                    height: 128,
+                }),
+                packed_damage: true,
+                ..wide(&client)
+            };
+            send(&mut tx, Event::Attached(rect), &canvas, bytes);
+        }
+        // A patch is not an authoritative comparison base for the next full frame.
+        send(
+            &mut tx,
+            Event::Attached(wide(&canvas)),
+            &canvas,
+            canvas.len(),
+        );
+        send(&mut tx, Event::Attached(wide(&canvas)), &canvas, 0);
+    }
 }
 
 #[test]

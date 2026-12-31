@@ -81,7 +81,8 @@ pub struct Sender<M, P> {
     generation: u32,
     dirty: bool,
     diff: Diff,
-    snapshot: Option<(Key, crate::FramePixels)>,
+    // One ACKed snapshot: None is the whole image, Some is only that rectangle.
+    snapshot: Option<(Key, Option<Rect>, crate::FramePixels)>,
     spare: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     loan: Option<fused::Loan>,
     packed: Vec<u8>,
@@ -189,7 +190,7 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
     }
 
     fn forget_snapshot(&mut self, key: Key) {
-        if self.snapshot.as_ref().is_some_and(|(k, _)| *k == key) {
+        if self.snapshot.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.snapshot = None;
         }
     }
@@ -317,12 +318,16 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
         c.full = delta.is_none();
         // Only full input is authoritative. A caller-supplied patch can even
         // compact an unpacked snapshot in place below.
+        let fits =
+            REUSABLE.contains(&frame.pixels.len()) && frame.pixels.capacity() <= *REUSABLE.end();
         let reusable = (self.diff != Diff::Off || self.loan.is_some())
             && c.full
             && !frame.packed_damage
-            && REUSABLE.contains(&frame.pixels.len())
-            && frame.pixels.capacity() <= *REUSABLE.end();
-        let cacheable = reusable && self.loan.is_none();
+            && fits;
+        // A decorated image can exceed the snapshot budget even when the
+        // client rectangle fits. Never retain both or diff across their shapes.
+        let patch = cfg!(feature = "layer-lease") && frame.packed_damage && delta.is_some() && fits;
+        let cacheable = self.diff != Diff::Off && self.loan.is_none() && (reusable || patch);
         let profile = self.stats.is_some() && reusable;
         let mut previous = if cacheable {
             self.snapshot.take()
@@ -350,7 +355,16 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
                 }
                 &frame.pixels[..row * r.h as usize]
             };
-            self.send(c, Some(format), &[r], data, base.last.serial)?;
+            repeated = patch
+                && c.reuses_image(base.last)
+                && previous.as_ref().is_some_and(|(owner, area, old)| {
+                    *owner == key && *area == Some(r) && old.as_slice() == data
+                });
+            if repeated {
+                self.send(c, Some(format), &[], &[], base.last.serial)?;
+            } else {
+                self.send(c, Some(format), &[r], data, base.last.serial)?;
+            }
         } else if frame.packed_damage {
             return Err(invalid());
         } else if reusable
@@ -407,7 +421,7 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
             self.packed = packed;
         } else if cacheable
             && let Some(base) = retained
-            && let Some((owner, old)) = &mut previous
+            && let Some((owner, None, old)) = &mut previous
             && *owner == key
         {
             let stride = size.w as usize * 4;
@@ -470,8 +484,8 @@ impl<M: Read + Write, P: Write> Sender<M, P> {
         {
             loan.give(self.serial, frame);
         } else if cacheable {
-            self.snapshot = Some((key, frame.pixels));
-            if let Some((_, old)) = previous
+            self.snapshot = Some((key, delta, frame.pixels));
+            if let Some((_, _, old)) = previous
                 && let Some(tx) = &self.spare
                 && let Some(old) = crate::pixels::reclaim(old)
             {
