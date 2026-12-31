@@ -76,6 +76,8 @@ struct Admission {
     nominal: Option<u64>,
     single: bool,
     #[cfg(feature = "game-slot")]
+    shared: bool,
+    #[cfg(feature = "game-slot")]
     observed: u64,
     #[cfg(feature = "game-slot")]
     limited: u64,
@@ -98,10 +100,22 @@ impl Admission {
             return;
         }
         self.nominal = Some(period);
+        self.reset_policy();
+    }
+
+    #[cfg(feature = "game-slot")]
+    fn change_source(&mut self, shared: bool) {
+        if self.shared != shared {
+            self.shared = shared;
+            self.reset_policy();
+        }
+    }
+
+    fn reset_policy(&mut self) {
         self.budget = Default::default();
         self.single = false;
-        // Drain outstanding callbacks in order, but never train the new
-        // clock on them, even if we move back before the callback arrives.
+        // Pending receipts belong to the previous screen or source, even
+        // if we switch back again before delivery.
         for sample in self.pending.iter_mut().flatten() {
             sample.learn = false;
         }
@@ -124,6 +138,26 @@ impl Admission {
         self.nominal = None;
     }
 
+    fn observe(&mut self, ns: u64, offers: u64) {
+        let period = self.nominal.unwrap_or(0);
+        #[cfg(feature = "game-slot")]
+        {
+            self.last_period = period;
+            self.observed += 1;
+            // The producer already waits for a shared slot. Waiting for
+            // scanout as well serializes it behind a second credit. Keep
+            // the normal drawable limit and return the slot on GPU finish.
+            if self.shared {
+                return;
+            }
+        }
+        self.single = self.budget.observe(ns, offers, period) == 1;
+        #[cfg(feature = "game-slot")]
+        {
+            self.limited += u64::from(self.single);
+        }
+    }
+
     fn drain(&mut self, now: Instant) {
         while let Some(old) = &self.pending[0] {
             let Some(time) = old.receipt.display_feedback() else {
@@ -138,16 +172,7 @@ impl Admission {
                 0
             };
             if old.learn {
-                self.single = self
-                    .budget
-                    .observe(ns, old.offers, self.nominal.unwrap_or(0))
-                    == 1;
-                #[cfg(feature = "game-slot")]
-                {
-                    self.last_period = self.nominal.unwrap_or(0);
-                    self.observed += 1;
-                    self.limited += u64::from(self.single);
-                }
+                self.observe(ns, old.offers);
             }
             self.pending[0] = self.pending[1].take();
         }
@@ -473,6 +498,12 @@ impl View {
                 .latch
                 .offer(&self.gpu, image, &mut update.damage, eligible)?
             {
+                #[cfg(feature = "game-slot")]
+                {
+                    use cocoa_way_surface_metal::UploadSource;
+                    self.display
+                        .change_source(crate::door::FrameBytes::direct(image).is_some());
+                }
                 self.received = Some(crate::receipt::Frame::root(
                     image.serial,
                     rx,
@@ -508,6 +539,8 @@ impl View {
                     if frame.commit.surface == root
                         && let Some(rx) = frame.received
                     {
+                        #[cfg(feature = "game-slot")]
+                        self.display.change_source(submission.shared_bytes != 0);
                         self.received = Some(crate::receipt::Frame::root(
                             submission.serial,
                             rx,
@@ -829,6 +862,27 @@ mod tests {
         gate.change_period(0);
         assert!(!gate.single);
         assert_eq!(gate.nominal, Some(0));
+    }
+
+    #[cfg(feature = "game-slot")]
+    #[test]
+    fn shared_images_do_not_wait_for_scanout_to_reuse_a_slot() {
+        let period = 13_333_333;
+        let mut gate = Admission {
+            nominal: Some(period),
+            single: true,
+            ..Admission::default()
+        };
+        gate.change_source(true);
+        assert!(!gate.single);
+        for i in 1..=40 {
+            gate.observe(i * period, i * 3);
+        }
+        assert_eq!((gate.observed, gate.limited), (40, 0));
+        gate.change_source(false);
+        gate.observe(41 * period, 123);
+        assert!(!gate.single);
+        assert_eq!(gate.last_period, period);
     }
 
     #[cfg(feature = "game-slot")]
