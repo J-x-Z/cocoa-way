@@ -1723,11 +1723,11 @@ fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
         match error {
             machines::LOCAL_APP_SELECTION => return "请选择本地 x64 .exe 和普通数据文件。不能使用链接，选择后请勿更改文件。".into(),
             machines::LOCAL_APP_DATA => return "请选择 .exe 所在目录内的数据文件或非空子目录，最多 2,047 个不同文件。名称仅限 ASCII，不能包含链接、程序或替换用运行库。".into(),
-            machines::LOCAL_APP_SIZE => return "应用和所选文件合计不能超过 512 MiB。".into(),
+            machines::LOCAL_APP_SIZE => return "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。".into(),
             machines::LOCAL_APP_ARGS => return "参数最多 64 行，仅限可打印的 ASCII 字符，不留空行。每行最多 512 个字符，含分隔符总计不超过 8192。".into(),
             machines::LOCAL_APP_UNAVAILABLE => return "所选 DirectX 运行环境已不可用，请刷新虚拟机页面。".into(),
             machines::LOCAL_APP_BAD_PE => return "请选择独立运行的 Windows x64 EXE。此入口不支持 32 位或 ARM64 应用。".into(),
-            machines::LOCAL_APP_START => return "无法启动应用。请检查 x64 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库，总计不超过 512 MiB）。".into(),
+            machines::LOCAL_APP_START => return "无法启动应用。请检查 x64 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库）。".into(),
             machines::LOCAL_APP_FAILED => return "应用已结束，未能验证运行结果。".into(),
             machines::LOCAL_APP_STOP_FAILED => return "无法请求停止。请重试或关闭应用窗口。".into(),
             machines::HEAVEN_SELECTION => return "请选择 Windows 原版 Heaven 4.0 Basic 安装目录（含 bin 和 data），不支持链接，选择后请勿改动。".into(),
@@ -1748,8 +1748,8 @@ struct AppDataPick {
 fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<AppDataPick, &'static str> {
     let root = app.exe().parent().and_then(Path::to_str).ok_or(machines::LOCAL_APP_SELECTION)?;
     let notice = app_text(
-        "Choose data beside the EXE. Subfolders include all visible files. Select SDL2.dll (2.32.10) or SDL3.dll (3.4.22) separately beside the EXE if needed. Official x64 builds only. Max 2,047 files, 512 MiB total.",
-        "选择 EXE 目录内的数据，子目录会包含各层可见文件。如需 SDL，请单独选择与 EXE 同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。限 2,047 个文件，含应用共 512 MiB。",
+        "Choose data files or subfolders next to the EXE (all visible files). Up to 2,047 files, 8 GiB total. Only official x64 SDL2.dll (2.32.10) or SDL3.dll (3.4.22) may be added separately.",
+        "选择 EXE 目录内的数据文件或子目录（包含各层可见文件），最多 2,047 个，含应用共 8 GiB。仅可另选同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。",
     );
     unsafe {
         let panel = NSOpenPanel::openPanel(mtm);
@@ -1926,10 +1926,12 @@ fn confirm_local_app(
             let label = app_text("Data files", "数据文件");
             let total = app_text("total", "合计");
             let mib = app.total_bytes() as f64 / 1048576.;
-            let heading = format!(
-                "{label} ({count}/{})  ·  {total} {mib:.1} MiB",
-                machines::LOCAL_APP_MAX_DATA
-            );
+            let heading = if app.total_bytes() > crate::game_session::windows_payload::MAX_BYTES {
+                let mode = app_text("Read-only assets", "只读资源");
+                format!("{label} ({count}/{})  ·  {total} {:.2} GiB  ·  {mode}", machines::LOCAL_APP_MAX_DATA, mib / 1024.)
+            } else {
+                format!("{label} ({count}/{})  ·  {total} {mib:.1} MiB", machines::LOCAL_APP_MAX_DATA)
+            };
             add_label(
                 &view,
                 &heading,

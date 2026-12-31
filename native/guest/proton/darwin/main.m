@@ -1,9 +1,72 @@
 #import "files.h"
 #include <sys/resource.h>
+#if defined(CW_I386) && !CW_I386
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 
 static void requestStop(int sig) {
     if (!interrupted) interrupted = sig;
 }
+
+static void closeInputs(Session *s) {
+    if (s->payload >= 0) close(s->payload);
+    s->payload = -1;
+    while (s->mappedCount) close(s->mapped[--s->mappedCount]);
+}
+
+#if defined(CW_I386) && !CW_I386
+// One local datagram, already queued before spawn. Never wait for a sender
+// or consume a second message. Even rejected rights belong to this process.
+static BOOL receiveInputs(Session *s) {
+    int channel = s->payload, type = 0;
+    struct sockaddr_un local = {0};
+    socklen_t length = sizeof(local), n = sizeof(type);
+    if (getsockname(channel, (struct sockaddr *)&local, &length) ||
+        local.sun_family != AF_UNIX || local.sun_path[0] ||
+        getsockopt(channel, SOL_SOCKET, SO_TYPE, &type, &n) || n != sizeof(type) ||
+        type != SOCK_DGRAM) return NO;
+    char body[5];
+    struct iovec iov = {.iov_base=body, .iov_len=sizeof(body)};
+    union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(256 * sizeof(int))]; } control = {0};
+    struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=control.bytes,
+                         .msg_controllen=sizeof(control.bytes)};
+    ssize_t got = recvmsg(channel, &msg, MSG_DONTWAIT);
+    if (got < 0) return NO;
+    // The Rust sender can already be closed. Count queued datagrams, not
+    // readiness or bytes (an empty second datagram must also be rejected).
+    int queued = -1;
+    n = sizeof(queued);
+    BOOL valid = got == 4 && !memcmp(body, "CWD2", 4) &&
+        !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
+        !getsockopt(channel, SOL_SOCKET, SO_NUMRCVPKT, &queued, &n) && n == sizeof(queued) && !queued;
+    if (close(channel)) valid = NO;
+    s->payload = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        size_t left = msg.msg_controllen - (size_t)((unsigned char *)c - control.bytes);
+        if (c->cmsg_len < CMSG_LEN(0)) return NO;
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+            valid = NO;
+            if (c->cmsg_len > left) break;
+            continue;
+        }
+        size_t bytes = MIN((size_t)c->cmsg_len, left) - CMSG_LEN(0);
+        if (c->cmsg_len > left || bytes % sizeof(int) || msg.msg_controllen != CMSG_SPACE(bytes) ||
+            bytes < 2 * sizeof(int) || bytes > (CW_MAPPED_LIMIT + 1) * sizeof(int)) valid = NO;
+        for (size_t i = 0; i < bytes / sizeof(int); i++) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(fd));
+            if (!valid || fd <= STDERR_FILENO || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+                if (fd >= 0) close(fd);
+                valid = NO;
+            } else if (i == 0) s->payload = fd;
+            else s->mapped[s->mappedCount++] = fd;
+        }
+        if (c->cmsg_len > left) break;
+    }
+    return valid && s->payload >= 0 && s->mappedCount > 0;
+}
+#endif
 
 static NSString *newID(void) {
     unsigned char b[16];
@@ -97,6 +160,7 @@ static int session(Session *s, NSString *kit, NSDictionary *begin, NSMutableDict
     if (!privateDirectory(runs, NO) ||
         !privateDirectory(dir, YES) || !recordJSON(CW_JOIN(dir, @"begin.json"), begin)) return 3;
     BOOL staged=borrow(kit,s,manifest,stamps);
+    if (s->mappedCount) closeInputs(s);
     int result=staged ? launch(s,kit,dir,manifest,stamps,end) : 3;
     BOOL returned=staged && giveBack(kit,s,stamps);
     end[@"runtime_reclaimed"]=CW_BOOL(returned);
@@ -124,10 +188,16 @@ int main(int argc, char **argv) {
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
             sigaction(SIGHUP, &action, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 5;
+        struct stat input = {0};
+        if (run && fstat(STDIN_FILENO, &input)) return 3;
         int payload = run ? fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3) : -1;
         if (run && payload < 0) return 3;
         int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0) return 5;
+        if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0) {
+            if (nullfd >= 0) close(nullfd);
+            if (payload >= 0) close(payload);
+            return 5;
+        }
         if (nullfd != STDIN_FILENO) close(nullfd);
         Session s = {.payload=payload, .digest=run ? argv[3] : NULL, .lease=-1, .base=-1, .parent=getppid()};
         NSString *kit = kitDirectory();
@@ -158,22 +228,26 @@ int main(int argc, char **argv) {
         } else {
             info[@"event"] = @"begin";
             NSString *digest=[NSString stringWithUTF8String:s.digest];
-            if (digest.length!=64) return 3;
+            if (digest.length!=64) { closeInputs(&s); return 3; }
             info[@"payload_sha256"]=digest;
             info[@"run"] = newID();
-            if (!writeJSON(STDOUT_FILENO, info)) return 5;
+            if (!writeJSON(STDOUT_FILENO, info)) { closeInputs(&s); return 5; }
             NSMutableDictionary *end = [info mutableCopy];
             [end addEntriesFromDictionary:@{@"event":@"end", @"strict_accepted":@NO,
                 @"manual_acceptance":@"not_assessed", @"hardware_m4":@NO, @"guest_off":@NO,
                 @"renderer_drained":@NO, @"provider_valid":@NO, @"evidence_valid":@NO,
                 @"input_transport_complete":@NO, @"presentation_valid":@NO}];
-            result = session(&s, kit, info, end);
+            BOOL accepted = S_ISREG(input.st_mode);
+#if defined(CW_I386) && !CW_I386
+            if (S_ISSOCK(input.st_mode)) accepted = receiveInputs(&s);
+#endif
+            result = accepted ? session(&s, kit, info, end) : 3;
+            closeInputs(&s);
             result = panelFinish(end,cancelled(&s) ?: result);
             end[@"clean_session"] = CW_BOOL(result == 0);
             end[@"status"] = @(result);
             if (!writeJSON(STDOUT_FILENO, end)) result = 5;
         }
-        if (s.payload >= 0) close(s.payload);
         if (s.base >= 0) close(s.base);
         if (s.lease >= 0) close(s.lease);
         return cancelled(&s) ?: result;

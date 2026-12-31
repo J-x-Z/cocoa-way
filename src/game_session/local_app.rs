@@ -354,7 +354,7 @@ impl GameSession {
         command
             .current_dir(kit)
             .args(["run", "--interactive", &package.sha256]);
-        let input = Stdio::from(package.input.try_clone()?);
+        let input = Stdio::from(package.controller_input()?);
         Ok(PreparedLocal {
             lease,
             runtime,

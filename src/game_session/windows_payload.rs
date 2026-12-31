@@ -1,4 +1,4 @@
-//! Offline CWA1 input for the private Proton launcher. Only owner-selected inputs.
+//! Owner-selected CWA1 packages and CWA2 read-only data snapshots for Proton.
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -17,6 +17,8 @@ pub(crate) mod assets;
 mod catalog;
 #[path = "windows_payload/graphics.rs"]
 mod graphics;
+#[path = "windows_payload/project.rs"]
+pub(crate) mod project;
 pub(crate) use graphics::{Graphics, inspect_graphics};
 
 const ENTRY: &str = "game.exe";
@@ -57,6 +59,7 @@ pub(crate) struct Package {
     pub(crate) input: File,
     pub(crate) sha256: String,
     pub(crate) bytes: u64,
+    mapped: Vec<File>,
 }
 
 fn require(ok: bool, message: &'static str) -> io::Result<()> {
@@ -456,7 +459,12 @@ struct Item<'a> {
     sha256: String,
 }
 
-fn manifest(layout: &Layout<'_>, argv: &[String], items: &[Item<'_>]) -> io::Result<Vec<u8>> {
+fn manifest(
+    layout: &Layout<'_>,
+    argv: &[String],
+    items: &[Item<'_>],
+    mapped: &BTreeSet<&Path>,
+) -> io::Result<Vec<u8>> {
     let (backend, cwd) = match layout {
         Layout::Selected { dx12: true, .. } => ("d3d12-vkd3d32-venus", "."),
         Layout::Selected { dx12: false, .. } => ("d3d11-dxvk26", "."),
@@ -470,9 +478,21 @@ fn manifest(layout: &Layout<'_>, argv: &[String], items: &[Item<'_>]) -> io::Res
             json!({"bytes":item.meta.len(),"sha256":item.sha256}),
         );
     }
-    let mut raw = serde_json::to_vec(&json!({
-        "argv":argv, "backend":backend, "cwd":cwd, "entry":layout.entry(), "files":files, "version":1
-    }))?;
+    let mut raw = if mapped.is_empty() {
+        serde_json::to_vec(&json!({
+            "argv":argv, "backend":backend, "cwd":cwd, "entry":layout.entry(), "files":files, "version":1
+        }))?
+    } else {
+        let data: Vec<_> = items
+            .iter()
+            .map(|i| i.name)
+            .filter(|name| mapped.contains(Path::new(name)))
+            .collect();
+        serde_json::to_vec(&json!({
+            "argv":argv, "backend":backend, "cwd":cwd, "entry":layout.entry(),
+            "files":files, "mapped":data, "version":2
+        }))?
+    };
     raw.push(b'\n');
     require(
         raw.len() <= 1 << 20,
@@ -517,8 +537,29 @@ fn transfer(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// The caller owns external-volume selection and the free-space reservation.
-/// Keep Package alive and use input.try_clone() for the host's stdin.
+fn seal(
+    input: &File,
+    writer: File,
+    bytes: u64,
+    active: &impl Fn() -> bool,
+) -> io::Result<Metadata> {
+    checkpoint(&active)?;
+    writer.sync_all()?;
+    checkpoint(&active)?;
+    let sealed = writer.metadata()?;
+    drop(writer);
+    require(
+        sealed.nlink() == 0
+            && sealed.mode() & 0o7777 == 0o400
+            && sealed.len() == bytes
+            && unchanged(&sealed, &input.metadata()?),
+        CHANGED,
+    )?;
+    Ok(sealed)
+}
+
+/// Small selections remain a single CWA1 file. Only a leased runtime may
+/// receive the read-only descriptors bound by a larger CWA2 package.
 pub(crate) fn pack(
     scratch: &Path,
     dx12: bool,
@@ -611,16 +652,18 @@ fn pack_files(
         let (file, meta) = source(&root, &layout, name)?;
         // Check the descriptor we opened, not just the path inspected in the picker.
         require(selected(Path::new(name), &meta), CHANGED)?;
-        require(
-            meta.len() <= MAX_BYTES - total,
-            "Windows application exceeds 512 MiB.",
-        )?;
+        require(meta.len() <= project::TOTAL - total, project::TOO_LARGE)?;
         if let Some((size, _)) = layout.pin(name)? {
             require(meta.len() == size, bad_pin)?;
         }
         if name == layout.entry() {
-            check_pe(matches!(layout, Layout::Selected { .. }), &file, 0, meta.len())?;
-            entry = Some((total, meta.len()));
+            check_pe(
+                matches!(layout, Layout::Selected { .. }),
+                &file,
+                0,
+                meta.len(),
+            )?;
+            entry = Some((items.len(), meta.len()));
         }
         total += meta.len();
         items.push(Item {
@@ -630,55 +673,89 @@ fn pack_files(
         });
     }
 
-    // Fixed-width digests make the final header size known before reading any body.
-    let (entry_start, entry_len) = entry.ok_or_else(|| io::Error::other(BAD_PE))?;
-    let n = manifest(&layout, argv, &items)?.len();
+    // The approved executable and libraries must always fit in the guest.
+    // Only ordinary data can leave the inline body, and never for a catalog.
+    let mapped = match layout {
+        Layout::Selected { .. } if total > MAX_BYTES => {
+            project::plan(items.iter().map(|i| (Path::new(i.name), i.meta.len())))?
+        }
+        _ => {
+            require(total <= MAX_BYTES, project::TOO_MANY)?;
+            BTreeSet::new()
+        }
+    };
+    let inline = |slice: &[Item<'_>]| -> u64 {
+        slice
+            .iter()
+            .filter(|i| !mapped.contains(Path::new(i.name)))
+            .map(|i| i.meta.len())
+            .sum()
+    };
+    let (entry_index, entry_len) = entry.ok_or_else(|| io::Error::other(BAD_PE))?;
+    let entry_start = inline(&items[..entry_index]);
+    let n = manifest(&layout, argv, &items, &mapped)?.len();
     let body = HEADER + n as u64;
-    let bytes = body + total;
+    let bytes = body + inline(&items);
+    if !mapped.is_empty() {
+        super::local_app::storage(scratch, body + total)?;
+    }
     checkpoint(&active)?;
-    let (mut input, mut writer) = anonymous_package(dir)?;
+    let (mut input, mut writer) = anonymous_package(dir.try_clone()?)?;
     writer.seek(SeekFrom::Start(body))?;
+    let mut snapshots = Vec::with_capacity(mapped.len());
     let mut buffer = vec![0; 128 << 10];
     for item in &mut items {
         checkpoint(&active)?;
         let (mut file, meta) = source(&root, &layout, item.name)?;
         require(unchanged(&item.meta, &meta), CHANGED)?;
-        item.sha256 = transfer(
-            &mut file,
-            &mut writer,
-            meta.len(),
-            &mut buffer,
-            !layout.binary(item.name),
-            &active,
-        )?;
+        if mapped.contains(Path::new(item.name)) {
+            let (read, mut write) = anonymous_package(dir.try_clone()?)?;
+            item.sha256 = transfer(
+                &mut file,
+                &mut write,
+                meta.len(),
+                &mut buffer,
+                true,
+                &active,
+            )?;
+            seal(&read, write, meta.len(), &active)?;
+            snapshots.push(read);
+        } else {
+            item.sha256 = transfer(
+                &mut file,
+                &mut writer,
+                meta.len(),
+                &mut buffer,
+                !layout.binary(item.name),
+                &active,
+            )?;
+        }
         if let Some((_, expected)) = layout.pin(item.name)? {
             require(item.sha256 == expected, bad_pin)?;
         }
         require(unchanged(&meta, &file.metadata()?), CHANGED)?;
     }
     checkpoint(&active)?;
-    let raw = manifest(&layout, argv, &items)?;
+    let raw = manifest(&layout, argv, &items, &mapped)?;
     require(raw.len() == n, CHANGED)?;
     writer.rewind()?;
-    writer.write_all(b"CWA1")?;
+    writer.write_all(if snapshots.is_empty() {
+        b"CWA1"
+    } else {
+        b"CWA2"
+    })?;
     writer.write_all(&(n as u32).to_le_bytes())?;
     writer.write_all(format!("{:x}", Sha256::digest(&raw)).as_bytes())?;
     writer.write_all(&raw)?;
 
-    checkpoint(&active)?;
-    writer.sync_all()?;
-    checkpoint(&active)?;
-    let sealed = writer.metadata()?;
-    drop(writer);
-    require(
-        sealed.nlink() == 0
-            && sealed.mode() & 0o7777 == 0o400
-            && sealed.len() == bytes
-            && unchanged(&sealed, &input.metadata()?),
-        CHANGED,
-    )?;
+    let sealed = seal(&input, writer, bytes, &active)?;
     // Check the actual image too, independent of source timestamp granularity.
-    check_pe(matches!(layout, Layout::Selected { .. }), &input, body + entry_start, entry_len)?;
+    check_pe(
+        matches!(layout, Layout::Selected { .. }),
+        &input,
+        body + entry_start,
+        entry_len,
+    )?;
     let sha256 = transfer(&mut input, io::sink(), bytes, &mut buffer, false, &active)?;
     input.rewind()?;
 
@@ -697,6 +774,7 @@ fn pack_files(
         input,
         sha256,
         bytes,
+        mapped: snapshots,
     })
 }
 
@@ -716,20 +794,42 @@ mod tests {
         let choose = |dir: &str, cap| assets::select(&exe, vec![], &[dir.into()], cap, || true);
         fs::create_dir_all(root.join("assets/maps")).unwrap();
         fs::create_dir_all(root.join("assets/.backup")).unwrap();
-        for path in ["note.txt", "assets/.DS_Store", "assets/.backup/tool.exe",
-                     "assets/maps/a.pak", "assets/z.dat"] {
+        for path in [
+            "note.txt",
+            "assets/.DS_Store",
+            "assets/.backup/tool.exe",
+            "assets/maps/a.pak",
+            "assets/z.dat",
+        ] {
             fs::write(root.join(path), b"one").unwrap();
         }
-        for bad in ["", ".", "..", "/assets", "assets/.", "assets/../assets",
-                    "assets/.backup", "assets//maps", "note.txt"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/assets",
+            "assets/.",
+            "assets/../assets",
+            "assets/.backup",
+            "assets//maps",
+            "note.txt",
+        ] {
             assert!(choose(bad, 8).is_err(), "{bad}");
         }
         assert!(choose("assets", 1).is_err());
         for name in ["assets/z.dat", "Assets/another.dat", "ASSETS/MAPS"] {
-            assert!(assets::select(&exe, vec![name.into()], &["assets".into()], 8, || true).is_err());
+            assert!(
+                assets::select(&exe, vec![name.into()], &["assets".into()], 8, || true).is_err()
+            );
         }
         let selected = choose("assets", 2).unwrap();
-        assert_eq!(selected.files, [PathBuf::from("assets/maps/a.pak"), PathBuf::from("assets/z.dat")]);
+        assert_eq!(
+            selected.files,
+            [
+                PathBuf::from("assets/maps/a.pak"),
+                PathBuf::from("assets/z.dat")
+            ]
+        );
         let name = &selected.files[0];
         fs::write(root.join("assets/maps/extra.pak"), b"two").unwrap();
         assert_eq!(selected.files.len(), 2);

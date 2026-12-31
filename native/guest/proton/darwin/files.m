@@ -238,7 +238,7 @@ BOOL borrow(NSString *kit, Session *s, NSDictionary *manifest, NSMutableDictiona
         }
         NSString *addon=manifest[@"addons"][name];
         if (addon || [name isEqual:APP_BLOB]) {
-            if (!appStage(kit,name,addon,s,entries[name],local)) return NO;
+            if (!appStage(kit,name,addon,s,entries[name],local,SIZE_MAX)) return NO;
             continue;
         }
         NSString *text=manifest[@"payload_text"][name];
@@ -261,6 +261,7 @@ BOOL borrow(NSString *kit, Session *s, NSDictionary *manifest, NSMutableDictiona
         // the individual clone's identity, not the asset token, for launch.
         local[name]=token(to);
     }
+    if (s->mappedCount && !appStageMapped(kit,s,local)) return NO;
     if (!unchanged(kit,local) || !sourceOK(kit,stamps)) return NO;
     NSString *base=CW_JOIN(kit,CW_DISK);
     int clone=open(CW_PATH(base),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);

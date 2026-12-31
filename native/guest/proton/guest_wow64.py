@@ -60,6 +60,7 @@ def scripts() -> dict[str, str]:
 def _payload(text, book, pins):
     dxvk = {name: pins[name] for name in ("d3d11.dll", "dxgi.dll")}
     text = _replace(text, '"d3d11-dxvk26"', '"d3d11-wow64-dxvk26"')
+    text = _replace(text, "MAX_MAPPED = 64", "MAX_MAPPED = 0")
     text = _span(text, "DXVK = {", "def require(", f"DXVK = {dxvk!r}\n\n\n")
     text = _replace(text, 'entry == "game.exe" and cwd == "."',
                     f'entry == {book["entry"]!r} and cwd == {book["cwd"]!r}')

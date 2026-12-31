@@ -13,10 +13,13 @@
 #define CW_LOG_LIMIT (24*MIB)
 #define CW_RESERVE 322122547200ULL
 #define CW_GROWTH (120*MIB)
+#define CW_MAPPED_LIMIT 64
 
 typedef struct {
     uint64_t available, peak;
     int lease, base, payload;
+    int mapped[CW_MAPPED_LIMIT];
+    size_t mappedCount;
     const char *digest;
     pid_t parent;
     BOOL spawned, reaped, forced;

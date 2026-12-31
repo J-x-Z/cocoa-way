@@ -78,13 +78,13 @@ pub(crate) fn app_preview(
     };
     let mut next = advice.to_owned();
     if suggest && x64 {
-        next.push_str(" Select the EXE locally in Virtual Machines. Add data files or subfolders (up to 2,047 files, 512 MiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
+        next.push_str(" Select the EXE locally in Virtual Machines. Add data files or subfolders (up to 2,047 files, 8 GiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. Up to 64 large ordinary data files use read-only snapshots. The rest, including the EXE and SDL, must fit in 512 MiB. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
     } else if suggest {
         next.push_str(" Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Virtual Machines. The owner starts it locally.");
     }
     let sdl: Value = serde_json::from_str(include_str!("../native/guest/proton/sdl_pins.json"))
         .expect("bundled SDL inventory");
-    json!({
+    let mut preview = json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
         "library":{"user_selected":selected, "matching_entries":matched,
                    "paired_directory":paired, "readiness":readiness, "storage":space,
@@ -111,10 +111,10 @@ pub(crate) fn app_preview(
         "network":false, "persistent_disk":false, "audio":false, "max_seconds":78,
         "rx_to_presented":"Optional app-run result: host receipt to reported presentation of distinct frames in ns (P50/P95/P99). Not input latency. Check samples and truncated; missing means unavailable.",
         "observed_cadence":"Optional session result for a single root: first positive presentation of each distinct source frame, including startup. Average and 1% low are in millifps (divide by 1000). Low uses the slowest 1% of intervals, with at least 100 intervals. Not guest FPS or a benchmark score.",
-        "max_data_files":2047, "max_total_bytes":512 << 20,
+        "max_data_files":2047, "max_total_bytes":8589934592_u64,
         "panel_stop":"Stop also cancels file preparation in Virtual Machines, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,
-        "limits":"Trusted standalone x64 EXE, up to 512 MiB with data. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
+        "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
         "session":{
             "dx11":{"pinned_entry":session11, "launch":(suggest && session11).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
             "dx12":{"pinned_entry":session12, "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
@@ -136,7 +136,12 @@ pub(crate) fn app_preview(
             "stop":"Quit the app, use Stop in its panel or Ctrl-C in its launching terminal. The 78 s limit is for previews only. Disk, log and startup limits still apply."
         },
         "next":next
-    })
+    });
+    preview["large_assets"] = json!({
+        "max_inline_bytes":512 << 20, "max_read_only_assets":64,
+        "host_directory_shared":false, "persistent":false
+    });
+    preview
 }
 
 pub(crate) fn game_preview(

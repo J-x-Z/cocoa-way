@@ -1488,12 +1488,12 @@ pub(crate) fn snapshot() -> View {
 
 pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local x64 .exe and regular data files. No links or changes after selection.";
 pub(crate) const LOCAL_APP_DATA: &str = "Choose data files or nonempty data subfolders under the .exe folder. Up to 2,047 distinct files, ASCII names only. No links, programs or runtime overrides.";
-pub(crate) const LOCAL_APP_SIZE: &str = "The app and selected data must total 512 MiB or less.";
+pub(crate) const LOCAL_APP_SIZE: &str = "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB.";
 pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
 pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
     "The selected DirectX runtime is no longer available. Refresh the Machines page.";
 pub(crate) const LOCAL_APP_BAD_PE: &str = "Choose a standalone Windows x64 EXE. This entry does not support 32-bit or ARM64 applications.";
-pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the x64 .exe and data files (ASCII paths, no runtime overrides, 512 MiB total).";
+pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the x64 .exe and data files (ASCII paths, no runtime overrides).";
 pub(crate) const LOCAL_APP_FAILED: &str = "The app ended without a verified result.";
 pub(crate) const LOCAL_APP_STOP_FAILED: &str =
     "Could not request a stop. Try again or close the app window.";
@@ -1517,6 +1517,9 @@ fn app_start_failure(error: &io::Error) -> &'static str {
         | "Insufficient free space for a temporary app preview." => {
             "Not enough free space on the app preview volume."
         }
+        s if s.strip_prefix("Cannot prepare the Windows application: ")
+            == Some(crate::game_session::local_app::SPACE_REQUIRED) =>
+            "Not enough free space on the app preview volume.",
         "Cannot prepare the Windows application: Select a local x64 PE32+ Windows application." => {
             LOCAL_APP_BAD_PE
         }
@@ -1528,9 +1531,11 @@ fn app_start_failure(error: &io::Error) -> &'static str {
         | "Cannot prepare the Windows application: A selected game file changed while packaging." => {
             "The runtime or selected files changed. Refresh and select the files again."
         }
-        "Cannot prepare the Windows application: Windows application exceeds 512 MiB." => {
-            "The app and selected data must total 512 MiB or less."
-        }
+        s if matches!(
+            s.strip_prefix("Cannot prepare the Windows application: "),
+            Some(crate::game_session::windows_payload::project::TOO_LARGE
+                | crate::game_session::windows_payload::project::TOO_MANY)
+        ) => LOCAL_APP_SIZE,
         "Cannot prepare the Windows application: Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE." => {
             "Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE."
         }
@@ -1808,7 +1813,7 @@ impl SelectedApp {
         folders: Vec<PathBuf>,
         active: impl Fn() -> bool,
     ) -> Result<(), &'static str> {
-        use crate::game_session::windows_payload::{MAX_BYTES, allowed_asset_mode, assets};
+        use crate::game_session::windows_payload::{allowed_asset_mode, assets, project};
         use std::os::unix::fs::MetadataExt;
         let root = self.exe.path.parent().ok_or(LOCAL_APP_SELECTION)?;
         let remaining = LOCAL_APP_MAX_DATA.saturating_sub(self.assets.len());
@@ -1831,7 +1836,6 @@ impl SelectedApp {
             .map_err(|_| LOCAL_APP_DATA)?;
         // Commit only a complete batch. Never refresh an earlier selection's stamp.
         let mut batch = std::collections::BTreeMap::new();
-        let mut total = self.total_bytes();
         for name in &selected.files {
             if !active() {
                 return Err(LOCAL_APP_SELECTION);
@@ -1848,12 +1852,11 @@ impl SelectedApp {
                 }
                 continue;
             }
-            total = total.saturating_add(picked.original.len());
-            if total > MAX_BYTES {
-                return Err(LOCAL_APP_SIZE);
-            }
             batch.insert(name.clone(), picked.original);
         }
+        let sizes = self.assets.iter().chain(&batch).map(|(name, meta)| (name.as_path(), meta.len()));
+        project::plan(std::iter::once((Path::new("game.exe"), self.exe.original.len())).chain(sizes))
+            .map_err(|_| LOCAL_APP_SIZE)?;
         Arc::make_mut(&mut self.assets).append(&mut batch);
         Ok(())
     }

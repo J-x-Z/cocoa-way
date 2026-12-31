@@ -414,14 +414,14 @@ fn local_app_folder_confirmations_pin_only_listed_files() {
     assert!(app.add_assets(vec![root.join("MAPS/b.dat")], vec![]).is_err());
     let extra = root.join("more.dat");
     fs::File::create(&extra).unwrap().set_len(512 << 20).unwrap();
-    assert_eq!(app.add_assets(vec![extra], vec![]), Err(LOCAL_APP_SIZE));
-    assert_eq!(app.total_bytes(), 12);
+    app.add_assets(vec![extra], vec![]).unwrap();
+    assert_eq!(app.total_bytes(), 12 + (512 << 20));
     fs::write(map, b"changed").unwrap();
     assert_eq!(
         app.add_assets(vec![dir.join("b.dat")], vec![]),
         Err(LOCAL_APP_SELECTION)
     );
-    assert_eq!(app.assets().len(), 2);
+    assert_eq!(app.assets().len(), 3);
     assert!(!app.unchanged());
 }
 

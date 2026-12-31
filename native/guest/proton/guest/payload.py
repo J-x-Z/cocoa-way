@@ -8,6 +8,8 @@ import sys
 BACKEND = "d3d11-dxvk26"
 MAX_FILES = 2048
 MAX_BYTES = 512 << 20
+MAX_MAPPED = 64
+MAX_TOTAL = 8 << 30
 MAX_MANIFEST = 1 << 20
 SUM = "/usr/bin/sha256sum"
 # These belong to the checked UMU kit. They are never fields of a game profile.
@@ -46,7 +48,11 @@ def parents(files):
     return {path[:i] for path in files for i, c in enumerate(path) if c == "/"}
 
 
-def pack(entry, argv, files, cwd="."):
+def body_size(files, mapped):
+    return sum(item["bytes"] for name, item in files.items() if name not in mapped)
+
+
+def pack(entry, argv, files, cwd=".", mapped=None):
     """Consume reviewed pins, not a directory scan. No runner, environment or command text."""
     relative(entry)
     require(entry == "game.exe" and cwd == "." and type(files) is dict
@@ -54,16 +60,25 @@ def pack(entry, argv, files, cwd="."):
     require(type(argv) is list and len(argv) <= 64
             and all(isinstance(a, str) and re.fullmatch(r"[ -~]{1,512}", a) for a in argv)
             and sum(len(a) + 1 for a in argv) <= 8192, "fixed arguments")
+    external = set()
+    if mapped is not None:
+        require(type(mapped) is list and 1 <= len(mapped) <= MAX_MAPPED
+                and all(type(name) is str and name in files and name != entry for name in mapped)
+                and mapped == sorted(set(mapped)), "mapped inventory")
+        external = set(mapped)
     total = 0
     for path, item in files.items():
         relative(path)
         require(type(item) is dict and item.keys() == {"bytes", "sha256"}
-                and type(item["bytes"]) is int and 0 <= item["bytes"] <= MAX_BYTES
+                and type(item["bytes"]) is int and 0 <= item["bytes"] <= MAX_TOTAL
                 and isinstance(item["sha256"], str) and re.fullmatch("[0-9a-f]{64}", item["sha256"]),
                 "file pin")
         total += item["bytes"]
+        if path in external:
+            require(item["bytes"] > 0, "empty mapped asset")
         if path.lower() in SDL:
-            require((item["bytes"], item["sha256"]) == SDL[path.lower()], "unapproved SDL")
+            require(path not in external and (item["bytes"], item["sha256"]) == SDL[path.lower()],
+                    "unapproved SDL")
         elif path != entry:
             for part in path.lower().split("/"):
                 require(not part.endswith((".exe", ".dll", ".com", ".bat", ".cmd", ".drv", ".sys",
@@ -74,13 +89,16 @@ def pack(entry, argv, files, cwd="."):
                         and not re.search(r"\.(?:so|dll|exe)(?:\.|$)", part)
                         and part not in {"proton", "wine", "wine64", "wineserver", "dxvk.conf", "vkd3d.conf"},
                         "runtime override")
-    require(total <= MAX_BYTES and files[entry]["bytes"] >= 256, "payload size")
+    require(total <= MAX_TOTAL and body_size(files, external) <= MAX_BYTES
+            and files[entry]["bytes"] >= 256, "payload size")
     dirs = parents(files)
     require(len(dirs) <= MAX_FILES and (cwd is None or type(cwd) is str and (cwd == "." or cwd in dirs)),
             "working directory")
     names = [*dirs, *files, *(os.path.join(os.path.dirname(entry), dll) for dll in DXVK)]
     require(len(set(name.lower() for name in names)) == len(names), "path collision")
     doc = dict(version=1, backend=BACKEND, entry=entry, cwd=cwd, argv=argv, files=files)
+    if mapped is not None:
+        doc.update(version=2, mapped=mapped)
     raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     require(len(raw) <= MAX_MANIFEST, "manifest size")
     return raw
@@ -92,8 +110,9 @@ def decode(raw, pin):
     digest = subprocess.check_output([SUM], input=raw, env={"LC_ALL": "C"})
     require(digest == (pin + "  -\n").encode("ascii"), "manifest changed")
     doc = json.loads(raw.decode("ascii"))
-    require(type(doc) is dict and doc.keys() == {"version", "backend", "entry", "cwd", "argv", "files"}
-            and pack(doc["entry"], doc["argv"], doc["files"], doc["cwd"]) == raw,
+    fields = {"version", "backend", "entry", "cwd", "argv", "files"}
+    require(type(doc) is dict and doc.keys() == (fields | {"mapped"} if doc.get("version") == 2 else fields)
+            and pack(doc["entry"], doc["argv"], doc["files"], doc["cwd"], doc.get("mapped")) == raw,
             "noncanonical or unsupported manifest")
     return doc
 
@@ -105,8 +124,8 @@ def regular(path, limit):
     return st
 
 
-def tree(root, files):
-    """Both trees are closed sets: read-only host inputs or the private pre-launch app."""
+def tree(root, files, mapped):
+    """Only explicitly projected leaves may be symlinks in the private app."""
     dirs = parents(files)
     seen = set()
 
@@ -119,9 +138,14 @@ def tree(root, files):
                     visit(item.path, rel + "/")
                 else:
                     require(rel in files and rel not in seen, "unexpected file or directory")
-                    st = regular(item.path, files[rel]["bytes"])
-                    require(st.st_size == files[rel]["bytes"] and stat.S_IMODE(st.st_mode) == 0o444,
-                            "asset size or mode")
+                    if rel in mapped:
+                        st = os.lstat(item.path)
+                        require(stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+                                and os.readlink(item.path) == mapped[rel], "unexpected mapped link")
+                    else:
+                        st = regular(item.path, files[rel]["bytes"])
+                        require(st.st_size == files[rel]["bytes"] and stat.S_IMODE(st.st_mode) == 0o444,
+                                "asset size or mode")
                     seen.add(rel)
     visit(root, "")
     require(seen == files.keys(), "incomplete payload")
@@ -171,25 +195,57 @@ def archive_pin():
     return pins[0].decode("ascii")
 
 
+def stamp(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def verify_mapped(path, item):
+    # Authenticate the fixed host leaf via the opened fd, never via the app's
+    # symlink. pread leaves stdin at zero for the guest's streaming sha256sum.
+    size = item["bytes"]
+    st = regular(path, size)
+    require(st.st_size == size and stat.S_IMODE(st.st_mode) == 0o444, "mapped size or mode")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        require(stamp(os.fstat(fd)) == stamp(st) and os.fstatvfs(fd).f_flag & os.ST_RDONLY,
+                "mapped source not read-only or changed")
+        header = os.pread(fd, 4, 0)
+        require(len(header) == min(4, size) and not header.startswith((b"MZ", b"\x7fELF", b"#!"))
+                and header not in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+                                   b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"),
+                "executable mapped asset")
+        digest = subprocess.check_output([SUM], stdin=source, env={"LC_ALL": "C"})
+        require(digest == (item["sha256"] + "  -\n").encode("ascii")
+                and stamp(os.fstat(fd)) == stamp(st) == stamp(os.lstat(path)), "mapped asset changed")
+    return stamp(st)
+
+
 def application(kit, stage):
     root = os.path.dirname(CWA)
-    require(os.path.realpath(CWA) == CWA and os.listdir(root) == ["files.cwa"]
-            and os.statvfs(root).f_flag & os.ST_RDONLY, "read-only application source")
+    require(os.path.realpath(CWA) == CWA and os.statvfs(root).f_flag & os.ST_RDONLY,
+            "read-only application source")
     st = regular(CWA, 72 + MAX_MANIFEST + MAX_BYTES)
     require(stat.S_IMODE(st.st_mode) == 0o444, "archive mode")
     fd = os.open(CWA, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
-        require(os.path.samestat(st, os.fstat(fd)), "archive changed")
+        require(stamp(st) == stamp(os.fstat(fd)) and os.fstatvfs(fd).f_flag & os.ST_RDONLY,
+                "archive changed")
         head = source.read(72)
         n = int.from_bytes(head[4:8], "little")
-        require(len(head) == 72 and head[:4] == b"CWA1" and 0 < n <= MAX_MANIFEST, "CWA1 header")
+        require(len(head) == 72 and 0 < n <= MAX_MANIFEST
+                and (head[:4] == b"CWA1" or MAX_MAPPED > 0 and head[:4] == b"CWA2"), "CWA header")
         raw = source.read(n)
         require(len(raw) == n, "short manifest")
         doc = decode(raw, head[8:].decode("ascii"))
-        require(72 + n + sum(x["bytes"] for x in doc["files"].values()) == st.st_size,
-                "CWA1 length")
-        result = prepare(doc, source, kit, stage)
-        require(os.path.samestat(st, os.lstat(CWA)) and st.st_size == os.fstat(fd).st_size,
+        # Host paths depend solely on the canonical list position, not the name.
+        mapped = {name: os.path.join(root, f"d{i:03d}") for i, name in enumerate(doc.get("mapped", ()))}
+        require(head[:4] == (b"CWA2" if mapped else b"CWA1")
+                and 72 + n + body_size(doc["files"], mapped) == st.st_size, "CWA version or length")
+        inventory = {"files.cwa", *(os.path.basename(path) for path in mapped.values())}
+        require(set(os.listdir(root)) == inventory, "application source inventory")
+        result = prepare(doc, source, kit, stage, mapped)
+        require(stamp(os.lstat(CWA)) == stamp(st) == stamp(os.fstat(fd))
+                and set(os.listdir(root)) == inventory,
                 "archive replaced")
         return result
 
@@ -208,10 +264,10 @@ def unpack(source, app, files):
                 target.write(data)
                 left -= len(data)
             os.fchmod(target.fileno(), 0o444)
-    require(not source.read(1), "CWA1 trailing data")
+    require(not source.read(1), "CWA trailing data")
 
 
-def prepare(doc, source, kit, stage):
+def prepare(doc, source, kit, stage, mapped):
     app = os.path.join(kit, "app")
     files = doc["files"].copy()
     require(os.path.realpath(app) == app and stat.S_IMODE(os.stat(app).st_mode) == 0o700
@@ -219,11 +275,13 @@ def prepare(doc, source, kit, stage):
     if stage:
         require(not os.listdir(app), "app directory already used")
         space = os.statvfs(app)
-        require(space.f_bavail * space.f_frsize >= sum(f["bytes"] for f in files.values()) + (128 << 20),
+        require(space.f_bavail * space.f_frsize >= body_size(files, mapped) + (128 << 20),
                 "insufficient private scratch")
         for name in sorted(parents(files)):
             os.mkdir(os.path.join(app, name), 0o700)
-        unpack(source, app, files)
+        unpack(source, app, {name: item for name, item in files.items() if name not in mapped})
+        for name, target in mapped.items():
+            os.symlink(target, os.path.join(app, name))
     for dll, pin in DXVK.items():
         name = os.path.join(os.path.dirname(doc["entry"]), dll)
         src = os.path.join(kit, "dxvk26", dll)
@@ -231,14 +289,14 @@ def prepare(doc, source, kit, stage):
         if stage:
             install(src, os.path.join(app, name), size)
         files[name] = dict(bytes=size, sha256=pin)
-    tree(app, files)
+    tree(app, files, mapped)
     for name in RUNNER:
         regular(os.path.join(kit, name), 1 << 20)
     compiler = {'files/lib/wine/aarch64-windows/d3dcompiler_47.dll': '56a38cd3420a958f4227aa256a4bbc6977eeaba96311b46df5be57f8c7b690c0', 'files/lib/wine/aarch64-windows/wined3d.dll': '50b73c8e12f7dd6e662d9f9636e36f002f454ff06c0f3b5fd9a7cff272f4db04'}
     for name in compiler:
         regular(os.path.join(kit, name), 128 << 20)
     pins = {**RUNNER, **compiler, CWA: archive_pin(),
-            **{"app/" + name: info["sha256"] for name, info in files.items()}}
+            **{"app/" + name: info["sha256"] for name, info in files.items() if name not in mapped}}
     for name, (size, pin) in WAYLAND.items():
         require(regular(os.path.join(kit, name), size).st_size == size, "Wayland module size")
         pins[name] = pin
@@ -246,6 +304,12 @@ def prepare(doc, source, kit, stage):
     result = subprocess.run([SUM, "--strict", "--quiet", "-c", "-"], cwd=kit, input=checks,
                             env={"LC_ALL": "C"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     require(result.returncode == 0, "application or runtime digest mismatch")
+    if mapped:
+        checked = {target: verify_mapped(target, files[name]) for name, target in mapped.items()}
+        # Earlier leaves must still name the files checked before later large reads.
+        tree(app, files, mapped)
+        require(all(stamp(os.lstat(path)) == identity for path, identity in checked.items()),
+                "projection changed")
     entry = os.path.join(app, doc["entry"])
     x64(entry)
     cwd = app
@@ -298,4 +362,4 @@ if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (OSError, ValueError, TypeError, RecursionError, subprocess.CalledProcessError) as error:
-        sys.exit("CWA1 refused: " + type(error).__name__)
+        sys.exit("CWA refused: " + type(error).__name__)

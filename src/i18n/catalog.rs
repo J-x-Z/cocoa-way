@@ -261,7 +261,7 @@ chinese_catalog! {
     "Reconnect the external APFS volume used for app previews." => "请重新连接用于应用预览的外置 APFS 卷。",
     "Not enough free space on the app preview volume." => "应用预览所在卷的可用空间不足。",
     "The runtime or selected files changed. Refresh and select the files again." => "运行环境或所选文件已更改。请刷新后重新选择文件。",
-    "The app and selected data must total 512 MiB or less." => "应用和所选数据总计不能超过 512 MiB。",
+    "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB." => "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。",
     "Select the official x64 SDL2 2.32.10 or SDL3 3.4.22 DLL beside the EXE." => "请选择与 EXE 同目录的官方 x64 运行库：SDL2 2.32.10 或 SDL3 3.4.22。",
     "Check data file names and remove executables or runtime overrides from the selection." => "请检查数据文件名，不要选入可执行文件或用于替换运行库的文件。",
     "The app or offline runtime failed its launch checks." => "应用或离线运行环境未通过启动检查。",

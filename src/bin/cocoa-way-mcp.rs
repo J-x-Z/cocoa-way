@@ -1422,7 +1422,10 @@ mod tests {
         assert_eq!(sdl["SDL2.dll"]["version"], "2.32.10");
         assert_eq!(sdl["SDL3.dll"]["version"], "3.4.22");
         assert_eq!(optional["mcp_can_launch"], false);
-        assert_eq!(optional["max_total_bytes"], 512 << 20);
+        assert_eq!(optional["max_total_bytes"], 8_u64 << 30);
+        assert_eq!(optional["large_assets"]["max_inline_bytes"], 512 << 20);
+        assert_eq!(optional["large_assets"]["max_read_only_assets"], 64);
+        assert_eq!(optional["large_assets"]["host_directory_shared"], false);
         assert!(optional["session"]["dx11"]["launch"].is_null());
         assert_eq!(optional["session"]["dx12"]["launch"], "cocoa-wayctl app-run --session dx12 FILE.exe");
         assert!(optional["panel_stop"].as_str().unwrap().contains("preparation"));
