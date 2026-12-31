@@ -15,6 +15,13 @@ pub(crate) fn panel_choices() -> Value {
     json!({
         "require":"Use only when limits.viewer_choices and the Linux bridge's panel_choices are true. Otherwise use panel_guest for a single app.",
         "guest":"./cocoa-way-bridge offer /absolute/first /absolute/second",
+        "menu":{
+            "guest":"sh ./install.sh --menu /absolute/first /absolute/second",
+            "require":"Optional on COCOA_WAY only if sh ./install.sh --help lists --menu. Use the default XDG data directory and installed Linux ELF programs, not scripts.",
+            "use":"Open Cocoa-Way App Windows in the Linux menu, then choose one app on the Mac for this request. Only the paths are saved.",
+            "uninstall":"Remove ~/.local/share/applications/org.cocoaway.AppWindows.desktop in Linux.",
+            "automatic_launch":false,"saved_approval":false,"clipboard":false
+        },
         "scope":"As a regular Linux user, offer 1 to 8 installed executables with distinct simple filenames and no arguments. Names are supplied by Linux. In Virtual Machines choose one app to allow once, or Skip Request. The selection expires when the request ends.",
         "mcp_launch":false
     })

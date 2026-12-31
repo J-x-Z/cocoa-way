@@ -1658,6 +1658,11 @@ mod tests {
             assert_eq!(viewer["panel_playback"]["microphone"], false);
             assert!(viewer["panel_playback"]["require"].as_str().unwrap().contains("limits.viewer_playback"));
             assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");
+            let shortcut = &viewer["panel_choices"]["menu"];
+            assert_eq!(shortcut["guest"], "sh ./install.sh --menu /absolute/first /absolute/second");
+            for key in ["automatic_launch", "saved_approval", "clipboard"] {
+                assert_eq!(shortcut[key], false);
+            }
             assert!(viewer["panel_animation"].as_str().unwrap().contains("app --paced /absolute/program"));
             assert!(viewer["panel_motion"].as_str().unwrap().contains("app --paired-motion /absolute/program"));
             assert!(viewer["panel_window"].as_str().unwrap().contains("app --window-state /absolute/program"));

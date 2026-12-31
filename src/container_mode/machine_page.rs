@@ -1532,6 +1532,15 @@ fn viewer_guide_rows(media: bool, clipboard: bool, playback: bool) -> Vec<(&'sta
             ), Body),
             ("sh ./install.sh", Mono),
             (app_text(
+                "Optional shortcut: if sh ./install.sh --help lists --menu, use this instead. Replace the paths with 1–8 installed Linux apps (ELF files, not scripts).",
+                "可选快捷方式：如 sh ./install.sh --help 中有 --menu，可改用下方命令。将路径换成 1 至 8 个已安装的 Linux 应用（ELF 程序，不含脚本）。",
+            ), Body),
+            ("sh ./install.sh --menu /absolute/first /absolute/second", Mono),
+            (app_text(
+                "Next time, open Cocoa-Way App Windows in the Linux menu and choose one app on the Mac. No saved approval or clipboard access.",
+                "以后在 Linux 菜单打开“Cocoa-Way 应用窗口”，再到 Mac 选择一个应用。不会保存授权，也不启用剪贴板。",
+            ), Body),
+            (app_text(
                 "After success, change to the installed folder. No existing version is replaced.",
                 "安装成功后进入下方目录。安装程序不会覆盖其他版本。",
             ), Body),
@@ -3225,6 +3234,7 @@ mod setup_tests {
                 .into_iter().map(|(line, _)| line).collect::<Vec<_>>().join("\n");
             assert_eq!(text.contains("COCOA_WAY"), media);
             assert_eq!(text.contains("sh ./install.sh"), media);
+            assert_eq!(text.contains("sh ./install.sh --menu"), media);
             assert_eq!(text.contains("cd \"$HOME/.local/bin\""), media);
             assert!(text.contains("chmod u+x ./cocoa-way-bridge"));
             assert!(text.contains("./cocoa-way-bridge check /absolute/program"));
