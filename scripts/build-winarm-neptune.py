@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the CWNC helper or assemble a source-built offline host. Never boot either."""
+"""Build the CWNC helper, build the offline renderer or assemble its host. Never boot either."""
 import argparse
 import ctypes
 from hashlib import sha256
@@ -50,6 +50,9 @@ SOURCE_HOST = {
     "Frameworks/libdxmt-native.dylib": "088e417ab59cfafe60b1a91f2d243fcc7f6886eef0eec462b9d07809f6ef6f84",
     "Frameworks/libMoltenVK.dylib": "e21bceade8d0638bb2bc041f3166fbd54da19fa0958d8bbaff584afd7958d542",
 }
+# Only inputs used by native/graphics. Receipts and notices are not link inputs.
+VIRGL_TREE = "5ff62c39f7a6931d248d64823f600fc6e9a7780ce5f1fa9107f7173f3db17b54"
+CW12_TREE = "7dcb1fe6e9a093678ff63c8e361829f898dc70d410f0c1cc5e80ebe06efd450c"
 FLOOR = 300 << 30
 SCRATCH = 2 << 30
 
@@ -197,8 +200,8 @@ def check_offline_links(paths, w, work, host, contents):
                 sha256=w.digest(resolved))
 
 
-def assemble(args):
-    # Keep this branch independent of the board, helper build and session imports.
+def offline_environment():
+    # No board, helper build or session imports on either offline path.
     sys.path.insert(0, str(ROOT / "tests/hvf/windows"))
     import lab_paths as paths
     import winarm_lab as w
@@ -208,6 +211,125 @@ def assemble(args):
               and platform.machine() == "arm64" and not any(k.startswith("DYLD_") for k in os.environ),
               "use python3 -IBS as an unprivileged native ARM64 owner without DYLD overrides")
     w.external_volume()
+    return paths, w
+
+
+def moltenvk_input(paths, w, path):
+    mvk = path.absolute()
+    w.require(mvk.name == "libMoltenVK.dylib", "expected libMoltenVK.dylib")
+    if mvk.is_relative_to(w.TARGET):
+        paths.target_directory(mvk.parent)
+    else:
+        w.require(mvk == paths.installed(paths.brew(), "Cellar/molten-vk/1.4.2/lib/" + mvk.name),
+                  "expected the local MoltenVK 1.4.2 keg or a private target copy")
+    return mvk
+
+
+def check_projection(paths, w, root, folders, count, pin):
+    """Bind both the compiler's header search trees and the actual link objects."""
+    h = sha256()
+    seen = 0
+    for folder in sorted(folders):
+        directory = paths.target_directory(root / folder)
+        for path in sorted(directory.rglob("*")):
+            info = w.node(path, directory=path.is_dir())
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            seen += 1
+            w.require(seen <= count and info.st_size <= 32 << 20, "unexpected renderer input")
+            h.update(path.relative_to(root).as_posix().encode() + b"\0" + bytes.fromhex(w.digest(path)))
+            w.require(w.stamp(info) == w.stamp(path.lstat()), "renderer input changed")
+    w.require(seen == count and h.hexdigest() == pin, "unexpected renderer input set: " + root.name)
+
+
+def build_host(args):
+    paths, w = offline_environment()
+    out = args.build_host.absolute()
+    tmp = paths.target_directory(w.TARGET / "tmp")
+    w.require(out.parent == tmp and out.name not in ("", ".", "..") and not os.path.lexists(out),
+              "expected a new CMake build directory directly under target/tmp")
+    reserve(w.TARGET, SCRATCH)
+    virgl, cw12, dxmt = (paths.target_directory(p.absolute()) for p in (args.virgl, args.cw12, args.dxmt))
+    mvk = moltenvk_input(paths, w, args.moltenvk)
+    aether = args.aether_sdk.absolute()
+    w.require(aether.resolve(strict=True) == aether and aether.is_dir()
+              and aether.stat().st_uid in (0, os.geteuid()) and not aether.stat().st_mode & 0o022,
+              "expected a trusted, canonical Aether 0.4.1 SDK directory")
+    # CMake pins the manifest, compiler, opt and clang before using any of them.
+    for name in ("manifest.json", "aethc-core", "llvm/bin/opt", "llvm/bin/clang"):
+        paths.installed(aether, name, executable=name != "manifest.json")
+    prefix = paths.brew()
+    cmake = paths.installed(prefix, "bin/cmake", executable=True)
+    ninja = paths.installed(prefix, "bin/ninja", executable=True)
+    developer = paths.installation("DEVELOPER_DIR")
+    tools, sdk = paths.xcode()
+    # Avoid the /usr/bin xcrun shims. Their lookup cache is outside the
+    # write-isolated build directory even when TMPDIR is explicitly set.
+    ar, ranlib = (paths.installed(developer, (tools / name).relative_to(developer), executable=True)
+                  for name in ("ar", "ranlib"))
+    for path in (out, virgl, cw12, dxmt, mvk, aether, prefix, developer):
+        w.require(not any(c in str(path) for c in ":;$\\\r\n"), "invalid CMake path")
+
+    def check_inputs():
+        check_projection(paths, w, virgl, ("virgl", "build", "include"), 664, VIRGL_TREE)
+        check_projection(paths, w, cw12, ("include", "lib"), 109, CW12_TREE)
+        lib = paths.target_directory(dxmt / "lib") / "libdxmt-native.dylib"
+        w.pinned(lib, lib.name, expected=SOURCE_HOST["Frameworks/" + lib.name])
+        info = mvk.lstat()
+        w.require(mvk.resolve(strict=True) == mvk and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                  and info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o7022
+                  and 0 < info.st_size <= 32 << 20 and w.digest(mvk) == SOURCE_HOST["Frameworks/" + mvk.name]
+                  and w.stamp(mvk.lstat()) == w.stamp(info), "unexpected MoltenVK library")
+
+    check_inputs()
+    settings = dict(CMAKE_MAKE_PROGRAM=ninja, CMAKE_C_COMPILER=tools / "clang",
+                    CMAKE_OBJC_COMPILER=tools / "clang", CMAKE_OSX_SYSROOT=sdk,
+                    CMAKE_AR=ar, CMAKE_RANLIB=ranlib,
+                    CMAKE_OSX_ARCHITECTURES="arm64", CMAKE_OSX_DEPLOYMENT_TARGET="14.0",
+                    CW_GRAPHICS_APPLE="ON", CW_NEPTUNE_HOST="ON", CW_NEPTUNE_VIRGL="ON",
+                    CW_NEPTUNE_WINDOW="ON", CW_NPT_START_GATE="ON", CW_NEPTUNE_BORROW_RT="OFF",
+                    CW_AETHER_ROOT=aether, CW_VIRGL_SOURCE_DIR=virgl / "virgl", CW_VIRGL_BUILD_DIR=virgl / "build",
+                    CW_VULKAN_INCLUDE=virgl / "include", CW_VKD3D_INCLUDE=cw12 / "include/vkd3d",
+                    CW_DXN_INCLUDE=cw12 / "include", CW_DXMT_NATIVE_INCLUDE=cw12 / "include/native",
+                    CW_VKD3D_LIBRARY_DIR=cw12 / "lib", CW_NEPTUNE_CW12_DIR=cw12 / "lib",
+                    CW_NEPTUNE_DXMT_DIR=dxmt / "lib", CW_NEPTUNE_MVK_DIR=mvk.parent)
+    # Configure at the final path: relocating a CMake cache invalidates its identity.
+    out.mkdir(mode=0o700)
+    created = out.lstat()
+    try:
+        sandbox = paths.sandbox(out)
+        with tempfile.TemporaryDirectory(dir=out, prefix=".scratch-") as scratch:
+            env = dict(PATH=f"{tools}:/usr/bin:/bin:/usr/sbin:/sbin",
+                       DEVELOPER_DIR=str(developer), SDKROOT=str(sdk),
+                       LC_ALL="C", HOME=scratch, CFFIXED_USER_HOME=scratch, TMPDIR=scratch,
+                       XDG_CACHE_HOME=scratch, CLANG_MODULE_CACHE_PATH=scratch + "/modules",
+                       XCRUN_NO_CACHE="1", ZERO_AR_DATE="1")
+
+            def run(*argv):
+                subprocess.run([*sandbox, cmake, *argv], cwd=out, env=env,
+                               stdin=subprocess.DEVNULL, check=True, timeout=600)
+
+            run("-S", ROOT / "native/graphics", "-B", out, "-G", "Ninja",
+                *(f"-D{k}={v}" for k, v in settings.items()))
+            outputs = cmake_inputs(paths, w, out, mvk)
+            run("--build", out, "--parallel", "2", "--target",
+                "cocoa_way_neptune_server", "cocoa_way_neptune_sponsor")
+        check_inputs()
+        w.require(cmake_inputs(paths, w, out, mvk) == outputs, "changed renderer configuration")
+        for name, file in outputs.items():
+            if name.startswith("MacOS/"):
+                w.pinned(file, name, expected=SOURCE_HOST[name])
+                w.require(os.access(file, os.X_OK), "non-executable renderer output")
+        reserve(w.TARGET)
+    except BaseException:
+        if os.path.samestat(created, out.lstat()):
+            shutil.rmtree(out)
+        raise
+    print("offline CMake build for --assemble-host (not boot-authorized):", out)
+
+
+def assemble(args):
+    paths, w = offline_environment()
     reserve(w.TARGET, 64 << 20)
     out = args.output.absolute()
     w.require(out.parent == w.TARGET and re.fullmatch(r"neptune-offline-[A-Za-z0-9_-]{1,48}", out.name)
@@ -221,13 +343,7 @@ def assemble(args):
         w.require({p.name for p in root.iterdir()} == names, "unexpected VMM layout")
     vmm = {n: w.pinned(contents / n, n, expected=h) for n, h in SOURCE_VMM.items()}
     w.require(os.access(contents / w.HELPER, os.X_OK), "non-executable VMM")
-    mvk = args.moltenvk.absolute()
-    w.require(mvk.name == "libMoltenVK.dylib", "expected libMoltenVK.dylib")
-    if mvk.is_relative_to(w.TARGET):
-        paths.target_directory(mvk.parent)
-    else:
-        w.require(mvk == paths.installed(paths.brew(), "Cellar/molten-vk/1.4.2/lib/" + mvk.name),
-                  "expected the local MoltenVK 1.4.2 keg or a private target copy")
+    mvk = moltenvk_input(paths, w, args.moltenvk)
     files = cmake_inputs(paths, w, args.assemble_host.absolute(), mvk)
     tmp = paths.target_directory(w.TARGET / "tmp")
     with tempfile.TemporaryDirectory(dir=tmp, prefix=".neptune-host-") as scratch:
@@ -369,14 +485,25 @@ def main():
                         help="offline build with source-built TPM and raw virgl client instead of a donor")
     parser.add_argument("--start-gate", action="store_true", help="require PROBE/READY before allocation")
     parser.add_argument("--check-sources", action="store_true", help="check repository sources only; no build")
+    parser.add_argument("--build-host", type=Path, metavar="NEW_CMAKE_BUILD",
+                        help="build only the pinned server and sponsor in a new target/tmp child")
+    parser.add_argument("--virgl", type=Path, help="output root from native/graphics/deps/virgl/build.py")
+    parser.add_argument("--cw12", type=Path, help="output root from native/graphics/deps/build.py cw12")
+    parser.add_argument("--dxmt", type=Path, help="output root from native/graphics/deps/build.py dxmt")
+    parser.add_argument("--aether-sdk", type=Path, help="canonical Aether 0.4.1 SDK directory")
     parser.add_argument("--assemble-host", type=Path, metavar="CMAKE_BUILD",
                         help="assemble only the offline renderer from this tree's start-gated CMake build")
     parser.add_argument("--contents", type=Path, help="matching --rebuilt-tpm VMM Contents (verified in place)")
     parser.add_argument("--moltenvk", type=Path, help="pinned 1.4.2 libMoltenVK.dylib used by CMake")
     parser.add_argument("--output", type=Path, help="fresh target/neptune-offline-NAME for assembly only")
     args = parser.parse_args()
+    renderer = (args.build_host, args.virgl, args.cw12, args.dxmt, args.aether_sdk)
     assembly = (args.assemble_host, args.contents, args.moltenvk, args.output)
-    if any(assembly):
+    if any(renderer):
+        if (not all(renderer) or not args.moltenvk or not args.start_gate or args.bundle or args.neptune_close
+                or args.rebuilt_tpm or args.check_sources or args.assemble_host or args.contents or args.output):
+            parser.error("renderer build takes only --build-host --virgl --cw12 --dxmt --aether-sdk --moltenvk --start-gate")
+    elif any(assembly):
         if (not all(assembly) or not args.start_gate or args.bundle or args.neptune_close
                 or args.rebuilt_tpm or args.check_sources):
             parser.error("assembly takes only --assemble-host --contents --moltenvk --output --start-gate")
@@ -389,6 +516,10 @@ def main():
     elif not args.bundle or not args.neptune_close:
         parser.error("bundle and --neptune-close are required for a build")
     try:
+        if args.build_host:
+            os.umask(0o077)
+            build_host(args)
+            return
         if args.assemble_host:
             os.umask(0o077)
             assemble(args)

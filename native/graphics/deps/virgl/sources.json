@@ -14,7 +14,7 @@
   "gl": {
     "registry": "khronos_api-3.1.0/api/xml/gl.xml",
     "sha256": "7dae830ddacefd2af92aef2b438ff89f90fb5496f596dec8282b212eb4fc51e3",
-    "generator": "experiments/windows-graphics/bridge/apple_gl.py",
+    "generator": "native/graphics/deps/virgl/apple_gl.py",
     "generator_sha256": "20371662f36e3b9bbb7fb56062ce45b0b36d2b058f610ab72217cdb5397252ff",
     "gl3.h": "47ff922c73e14c55abcec0a4469ab19c2d91714c8067d17e080f1d690976e34a"
   },
