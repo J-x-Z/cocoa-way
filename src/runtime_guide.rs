@@ -118,7 +118,9 @@ pub(crate) fn app_preview(
         "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
         "session":{
             "dx11":{"pinned_entry":session11, "launch":(suggest && session11).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
-            "dx12":{"pinned_entry":session12, "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
+            "dx12":{"pinned_entry":session12,
+                    "direct_composition_single_opaque_root":session12 && entries.dx12_opaque_root,
+                    "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
             "max_seconds":null, "startup_limit_seconds":140, "persistent_disk":false,
             "audio":session11 || session12, "microphone":false,
             "view":{

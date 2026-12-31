@@ -491,6 +491,12 @@ impl Cards<'_> {
             let long = view.local_modes.iter().any(|m| m.session);
             let short = view.local_modes.iter().any(|m| m.preview);
             self.label(&body, session_note(short, long), TextStyle::Caption);
+            if view.local_modes[1].session && view.dx12_opaque_root {
+                self.label(&body, app_text(
+                    "DX12 long session: DirectComposition is limited to one opaque root window.",
+                    "DX12 长会话：DirectComposition 仅支持单个不透明根窗口。",
+                ), TextStyle::Caption);
+            }
         }
         for (label, slot) in ["DX11", "DX12"].into_iter().zip(&view.local_apps) {
             if let Some(Preview::Finished(stats)) = slot {

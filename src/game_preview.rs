@@ -530,6 +530,10 @@ impl AppRoute {
     }
 
     pub(crate) fn runner(self, bin: &Path, dx12: bool) -> Option<PathBuf> {
+        self.checked_runner(bin, dx12).map(|(path, _)| path)
+    }
+
+    fn checked_runner(self, bin: &Path, dx12: bool) -> Option<(PathBuf, Vec<u8>)> {
         let stock = match self {
             Self::Preview => LOCAL_PROTON,
             Self::Session => LOCAL_SESSION,
@@ -537,13 +541,16 @@ impl AppRoute {
             Self::Wow64 => return None,
         };
         let generation = bin.join(self.built_folder().unwrap_or(stock));
-        let entry = app_runner(&generation, dx12, self)?;
+        let (entry, manifest) = app_runner(&generation, dx12, self)?;
         if self.portable() {
             app_assets(&generation)?;
-            return Some(entry);
+        } else {
+            local_media(&bin.join("FTEPayload3/FTEReady/kit/cw-fte"), false)?;
+            if self != Self::Preview {
+                return Some((window_runner(entry)?, manifest));
+            }
         }
-        local_media(&bin.join("FTEPayload3/FTEReady/kit/cw-fte"), false)?;
-        if self == Self::Preview { Some(entry) } else { window_runner(entry) }
+        Some((entry, manifest))
     }
 
     pub(crate) fn pin(self, dx12: bool) -> FtePin {
@@ -613,12 +620,22 @@ fn app_assets(generation: &Path) -> Option<()> {
     Some(())
 }
 
-fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<PathBuf> {
+fn addon_size(path: &Path) -> Option<u64> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_file()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.mode() & 0o7777 == 0o400
+        && m.nlink() == 1
+        && m.len() != 0)
+        .then_some(m.len())
+}
+
+fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<(PathBuf, Vec<u8>)> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return None;
     }
     let api = if dx12 { "dx12" } else { "dx11" };
-    let runner = journal_entry(&generation.join(api), false, route.pin(dx12))?;
+    let (runner, manifest) = journal_files(&generation.join(api), false, route.pin(dx12))?;
     let addons = runner.parent()?.parent()?.join("addons");
     for dir in [generation, &addons] {
         let m = fs::symlink_metadata(dir).ok()?;
@@ -632,14 +649,9 @@ fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<PathBuf>
         .chain((route != AppRoute::Preview).then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"]).into_iter().flatten())
         .chain((route == AppRoute::Wow64).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
     {
-        let m = fs::symlink_metadata(addons.join(name)).ok()?;
-        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o400
-            || m.nlink() != 1 || m.len() == 0
-        {
-            return None;
-        }
+        addon_size(&addons.join(name))?;
     }
-    Some(runner)
+    Some((runner, manifest))
 }
 
 // Scene12 borrows the same journal format, never FTE's app or its QA seat.
@@ -690,6 +702,11 @@ fn local_media(runner: &Path, qa: bool) -> Option<()> {
 }
 
 fn journal_entry(root: &Path, qa: bool, pin: FtePin) -> Option<PathBuf> {
+    journal_files(root, qa, pin).map(|(runner, _)| runner)
+}
+
+// Discovery must parse exactly the bytes checked against the built-in pin.
+fn journal_files(root: &Path, qa: bool, pin: FtePin) -> Option<(PathBuf, Vec<u8>)> {
     let kit = root.join(if qa { "QA/FTEReady/kit" } else { "FTEReady/kit" });
     if fs::canonicalize(&kit).ok()? != kit {
         return None;
@@ -707,26 +724,27 @@ fn journal_entry(root: &Path, qa: bool, pin: FtePin) -> Option<PathBuf> {
         }
     }
     let runner = kit.join("cw-fte");
-    (pinned_mode(&runner, pin.executable, true, Some(0o500))
-        && pinned_mode(&kit.join("manifest.json"), pin.manifest, false, Some(0o400)))
-    .then_some(runner)
+    pinned_bytes(&runner, pin.executable, true, Some(0o500))?;
+    let manifest = pinned_bytes(&kit.join("manifest.json"), pin.manifest, false, Some(0o400))?;
+    Some((runner, manifest))
 }
 
 pub(crate) fn pinned(path: &Path, size: u64, expected: &str, executable: bool) -> bool {
-    pinned_mode(path, (size, expected), executable, None)
+    pinned_bytes(path, (size, expected), executable, None).is_some()
 }
 
-fn pinned_mode(path: &Path, (size, expected): (u64, &str), executable: bool, mode: Option<u32>) -> bool {
-    let Ok(file) = OpenOptions::new()
+fn pinned_bytes(
+    path: &Path,
+    (size, expected): (u64, &str),
+    executable: bool,
+    mode: Option<u32>,
+) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-    else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file()
         || meta.nlink() != 1
         || meta.uid() != unsafe { libc::geteuid() }
@@ -735,12 +753,12 @@ fn pinned_mode(path: &Path, (size, expected): (u64, &str), executable: bool, mod
         || (executable && meta.mode() & 0o100 == 0)
         || meta.len() != size
     {
-        return false;
+        return None;
     }
     let mut data = Vec::with_capacity(size as usize);
-    file.take(size + 1).read_to_end(&mut data).is_ok()
-        && data.len() as u64 == size
-        && format!("{:x}", Sha256::digest(&data)) == expected
+    file.take(size + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 == size && format!("{:x}", Sha256::digest(&data)) == expected)
+        .then_some(data)
 }
 
 // An optional private sidecar, never a tool searched on PATH. The packaged
@@ -928,7 +946,7 @@ mod tests {
             assert!(journal_entry(&root, qa, pin()).is_none());
             fs::write(&manifest, b"hello").unwrap();
             fs::set_permissions(&manifest, fs::Permissions::from_mode(0o400)).unwrap();
-            assert_eq!(journal_entry(&root, qa, pin()), Some(exe.clone()));
+            assert_eq!(journal_files(&root, qa, pin()), Some((exe.clone(), b"hello".to_vec())));
             let mut wrong = pin();
             wrong.manifest.1 = wrong.executable.1;
             assert!(journal_entry(&root, qa, wrong).is_none());

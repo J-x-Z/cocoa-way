@@ -1431,6 +1431,8 @@ mod tests {
         assert_eq!(optional["large_assets"]["host_directory_shared"], false);
         assert!(optional["session"]["dx11"]["launch"].is_null());
         assert_eq!(optional["session"]["dx12"]["launch"], "cocoa-wayctl app-run --session dx12 FILE.exe");
+        assert_eq!(optional["session"]["dx12"]["direct_composition_single_opaque_root"], false);
+        assert!(optional["session"]["dx11"].get("direct_composition_single_opaque_root").is_none());
         assert!(optional["panel_stop"].as_str().unwrap().contains("preparation"));
         assert!(optional["session"]["pointer"].as_str().unwrap().contains("window title"));
         assert_eq!(optional["max_seconds"], 78);

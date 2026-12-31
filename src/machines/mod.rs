@@ -348,6 +348,7 @@ pub(crate) struct View {
     // Each API has two independent kits and one last result, never the selection.
     pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
     pub local_modes: [LocalModes; 2],
+    pub dx12_opaque_root: bool,
     pub heaven: Option<Preview<crate::game_session::local_app::Stats>>,
     pub local_run: Option<(LocalTarget, LocalPhase)>,
     pub libre: Option<Preview<LibreStats>>,
@@ -409,6 +410,7 @@ impl View {
         if replaced || selected != self.app_library_selected {
             self.local_apps = [None, None];
             self.local_modes = Default::default();
+            self.dx12_opaque_root = false;
             self.local_app_error = None;
             self.heaven = None;
             self.local_run = None;
@@ -879,6 +881,7 @@ impl Owner {
         let library::Selection { root, selected } = library::selection();
         let entries = library::Entries::scan(root.as_deref());
         self.view.update_app_library(selected, replaced);
+        self.view.dx12_opaque_root = entries.dx12_opaque_root;
         self.view.set_heaven(entries.heaven);
         for (i, dx12) in [false, true].into_iter().enumerate() {
             self.view.set_local_modes(

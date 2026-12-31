@@ -124,7 +124,31 @@ pub(crate) struct Entries {
     /// DX11, DX12 in that order for both x64 routes.
     pub preview: [bool; 2],
     pub session: [bool; 2],
+    pub dx12_opaque_root: bool,
     pub heaven: bool,
+}
+
+// Only the portable DX12 session passes its already-pinned manifest here.
+// The controller still verifies the complete payload under its launch lease.
+fn supports_opaque_root(runner: &Path, manifest: &[u8]) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest) else {
+        return false;
+    };
+    let Some(ready) = runner.parent().and_then(Path::parent) else {
+        return false;
+    };
+    doc["id"] == "local-app"
+        && doc["variant"] == "LocalSession-v1"
+        && doc["profile"] == "interactive"
+        && doc["arch"] == "windows-x86_64"
+        && doc["api"] == "dx12"
+        && doc["dxvk"] == "v2.6-cwcomp1"
+        && ["dxgi64.dll", "dcomp.dll"].into_iter().all(|name| {
+            let key = format!("runtime/guest-inputs/Ready/{name}");
+            doc["addons"][&key] == name
+                && super::addon_size(&ready.join("addons").join(name))
+                    .is_some_and(|size| doc["entries"][&key]["bytes"] == size)
+        })
 }
 
 impl Entries {
@@ -133,10 +157,12 @@ impl Entries {
         let Some(root) = root else {
             return Self::default();
         };
-        let pair = |route: AppRoute| [false, true].map(|api| route.runner(root, api).is_some());
+        let dx12 = AppRoute::Session.checked_runner(root, true);
         Self {
-            preview: pair(AppRoute::Preview),
-            session: pair(AppRoute::Session),
+            preview: [false, true].map(|api| AppRoute::Preview.runner(root, api).is_some()),
+            session: [AppRoute::Session.runner(root, false).is_some(), dx12.is_some()],
+            dx12_opaque_root: AppRoute::Session.portable()
+                && dx12.is_some_and(|(runner, manifest)| supports_opaque_root(&runner, &manifest)),
             heaven: AppRoute::Wow64.runner(root, false).is_some(),
         }
     }
@@ -150,6 +176,45 @@ impl Entries {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn dx12_opaque_root_requires_the_session_marker_and_both_addons() {
+        use serde_json::json;
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let runner = dir.path().join("kit/cw-fte");
+        let addons = dir.path().join("addons");
+        fs::create_dir(&addons).unwrap();
+        let mut doc = json!({
+            "id":"local-app", "variant":"LocalSession-v1", "profile":"interactive",
+            "arch":"windows-x86_64", "api":"dx12", "dxvk":"v2.6-cwcomp1",
+            "entries":{}, "addons":{}
+        });
+        for name in ["dxgi64.dll", "dcomp.dll"] {
+            let key = format!("runtime/guest-inputs/Ready/{name}");
+            doc["addons"][&key] = json!(name);
+            doc["entries"][&key] = json!({"bytes":1});
+            let file = addons.join(name);
+            fs::write(&file, b"x").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let supports = |doc: &serde_json::Value| supports_opaque_root(&runner, doc.to_string().as_bytes());
+        assert!(supports(&doc));
+        for (key, value) in [
+            ("dxvk", "2.6.0"), ("dxvk", "v2.6-cwcomp2"), ("api", "dx11"),
+            ("profile", "preview"), ("arch", "windows-x86"),
+        ] {
+            let mut other = doc.clone();
+            other[key] = json!(value);
+            assert!(!supports(&other));
+        }
+        assert!(!supports_opaque_root(&runner, b"{"));
+        fs::remove_file(addons.join("dcomp.dll")).unwrap();
+        assert!(!supports(&doc));
+        symlink("dxgi64.dll", addons.join("dcomp.dll")).unwrap();
+        assert!(!supports(&doc));
+    }
 
     #[test]
     fn default_preview_only_checks_one_bound_external_sibling() {

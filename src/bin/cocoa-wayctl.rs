@@ -715,11 +715,15 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
         (ErrorKind::PermissionDenied, "storage_unavailable"),
     ] {
         let app = runtime_guide::app_preview(
-            game_preview::library::Entries { preview: [true, false], session: [false, true], heaven: true },
+            game_preview::library::Entries {
+                preview: [true, false], session: [false, true], dx12_opaque_root: true, heaven: true,
+            },
             true, Some(Err(error)),
         );
         assert_eq!(app["library"]["readiness"], state);
         assert_eq!(app["library"]["matching_entries"], true);
+        assert_eq!(app["session"]["dx12"]["direct_composition_single_opaque_root"], true);
+        assert!(app["dx12"].get("direct_composition_single_opaque_root").is_none());
         for route in [&app["dx11"], &app["session"]["dx12"], &app["catalog"]["heaven-4.0"]] {
             assert_eq!(route["pinned_entry"], true);
             assert!(route["launch"].is_null());
@@ -750,6 +754,7 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
     };
     assert_eq!(absent["library"]["readiness"], expected);
     assert_eq!(absent["library"]["storage"], "not_checked");
+    assert_eq!(absent["session"]["dx12"]["direct_composition_single_opaque_root"], false);
 }
 
 #[cfg(test)]

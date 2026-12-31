@@ -2201,6 +2201,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         local_app_error: Some("private Windows app failure".into()),
         local_apps: [None, None],
         local_modes: Default::default(),
+        dx12_opaque_root: false,
         heaven: None,
         local_run: None,
         windows_game: None,
