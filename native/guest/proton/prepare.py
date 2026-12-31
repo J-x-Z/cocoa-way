@@ -267,7 +267,7 @@ class Components:
                 self.verified[source] = token, pin
             yield fd, src
             require(snapshot(os.fstat(fd)) == token == snapshot(source.lstat()),
-                    "component changed: " + source.name)
+                    "source component changed during use: " + source.name)
 
     def stage(self, path, pin, mode=0o400):
         if self.build_layout:
@@ -283,7 +283,7 @@ class Components:
             require(dst.st_dev == src.st_dev and dst.st_ino != src.st_ino
                     and dst.st_size == src.st_size and dst.st_nlink == 1
                     and stat.S_ISREG(dst.st_mode) and stat.S_IMODE(dst.st_mode) == mode,
-                    "component changed: " + source.name)
+                    "unexpected cloned component identity, size or mode: " + source.name)
 
     def assets(self, root):
         boot = GUEST + "Arch/guest-run.sh"
