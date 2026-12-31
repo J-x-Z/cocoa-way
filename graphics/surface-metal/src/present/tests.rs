@@ -133,7 +133,7 @@ fn patch(x: i32) -> Damage {
 fn ordered_retry_preserves_dirty_base() {
     let mut gpu = MetalReceiver::new().unwrap();
     upload(&mut gpu, 1, ROW, &INITIAL).unwrap();
-    let original = gpu.frame.as_ref().unwrap().texture.clone();
+    let original = gpu.frame.as_ref().unwrap().pixels.texture().clone();
     let (rx, key) = raster(5, ROW, &PATCHED);
     let image = rx.image(key).unwrap();
     let mut token = UploadRetry::default();
@@ -154,7 +154,7 @@ fn ordered_retry_preserves_dirty_base() {
     assert_eq!((done.serial, done.uploaded_bytes), (5, 4));
     assert!(std::ptr::eq(
         &*original,
-        &*gpu.frame.as_ref().unwrap().texture
+        &**gpu.frame.as_ref().unwrap().pixels.texture()
     ));
     assert_eq!(gpu.readback_blocking().unwrap().bgra, PATCHED.concat());
 }
@@ -309,7 +309,7 @@ fn linear_game_redraws_pin_every_reader_and_rebase_patches() {
         bytes: &top,
         ..image
     };
-    assert!(ReceivePixels::linear_texture(&top, root.device(), &image).is_none());
+    assert!(ReceivePixels::sample(&top, root.device(), &image).is_none());
     for (gpu, raster, owner, damage) in [
         (&mut root, image, &base, Damage::Full),
         (&mut popup, upper, &top, Damage::Pixels(vec![size.rect()])),
@@ -325,7 +325,7 @@ fn linear_game_redraws_pin_every_reader_and_rebase_patches() {
         }
         assert_eq!(gpu.linear_game_frames(), 1);
         assert!(gpu.slots.iter().all(|s| s.command.is_none()));
-        let tex = &gpu.frame.as_ref().unwrap().texture;
+        let tex = gpu.frame.as_ref().unwrap().pixels.texture();
         assert_eq!(tex.usage(), MTLTextureUsage::ShaderRead);
         assert_eq!((tex.bufferOffset(), tex.bufferBytesPerRow()), (0, 1024));
         assert!(std::ptr::eq(
@@ -382,7 +382,7 @@ fn linear_game_redraws_pin_every_reader_and_rebase_patches() {
     let sub = root.submit_raster(update, &patch(1)).unwrap();
     assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (len, 0));
     assert_eq!(root.linear_game_frames(), 1);
-    assert!(root.frame.as_ref().unwrap().linear.is_none());
+    assert!(root.frame.as_ref().unwrap().pixels.lease().is_none());
     for (i, (cmd, dst)) in draws.into_iter().enumerate() {
         for owner in [&base, &top] {
             assert_eq!(Arc::strong_count(owner), 3 - i);
@@ -403,6 +403,105 @@ fn linear_game_redraws_pin_every_reader_and_rebase_patches() {
         pixel[3] = 255;
     }
     assert_eq!(root.readback_blocking().unwrap().bgra, changed);
+}
+
+#[cfg(feature = "linear-game")]
+#[test]
+fn packed_frames_match_uploaded_filter_and_clipped_alpha() {
+    let mut gpu = MetalReceiver::new().unwrap();
+    gpu.prepare_present().unwrap();
+    let mut popup = gpu.overlay().unwrap();
+    let alignment = gpu
+        .device()
+        .minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    if !gpu.device().supportsFamily(MTLGPUFamily::Apple7) || alignment <= 4 {
+        return;
+    }
+    let size = Size { w: 257, h: 129 };
+    let len = (size.w * size.h * 4) as usize;
+    let mut pool = ReceivePool::new(true);
+    let mut snapshot = |alpha: u8| {
+        let mut pixels = pool.allocate(len, true);
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 257, i / 257);
+            pixel.copy_from_slice(&[
+                (x % 127) as u8,
+                (y % 123) as u8,
+                ((x + y) % 125) as u8,
+                alpha,
+            ]);
+        }
+        Arc::new(pixels)
+    };
+    let base = snapshot(0);
+    let top = snapshot(128);
+    let mut results = Vec::new();
+    for serial in 1..=2 {
+        for (receiver, owner, format) in [
+            (&mut gpu, &base, Format::Xrgb8888),
+            (&mut popup, &top, Format::Argb8888),
+        ] {
+            let image = Raster {
+                key: Key::new(1, 1).unwrap(),
+                serial,
+                desc: Buffer {
+                    pixels: size,
+                    stride: size.w * 4,
+                    format,
+                    storage: Storage::Copy,
+                },
+                bytes: owner,
+            };
+            receiver
+                .try_upload(image, &Damage::Full, None, (serial == 2).then_some(owner))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receiver.packed_game_frames(), serial - 1);
+            assert_eq!(receiver.linear_game_frames(), 0);
+        }
+        let mut shots = Vec::new();
+        for (width, height) in [(257, 129), (403, 218)] {
+            let dst = target(&gpu, width, height);
+            let cmd = gpu
+                .presenter
+                .as_ref()
+                .unwrap()
+                .encode(
+                    &gpu.queue,
+                    gpu.frame.as_ref().unwrap(),
+                    &dst,
+                    size,
+                    &mut [Overlay {
+                        source: &mut popup,
+                        x: 105,
+                        y: -32,
+                        logical: size,
+                    }],
+                )
+                .unwrap();
+            cmd.commit();
+            // SAFETY: wait only on our committed offscreen pass.
+            unsafe { cmd.waitUntilCompleted() };
+            assert_eq!(cmd.status(), Status::Completed);
+            shots.push(read_pixels(&dst));
+        }
+        results.push(shots);
+    }
+    assert_ne!(results[0][0][0], results[0][0][256]);
+    for (index, (reference, actual)) in results[0].iter().zip(&results[1]).enumerate() {
+        for (p, (a, b)) in reference.iter().zip(actual).enumerate() {
+            // Hardware bilinear weights can be quantized; 1:1 must be exact.
+            for i in 0..4 {
+                assert!(
+                    a[i].abs_diff(b[i]) <= if index == 0 { 0 } else { 2 },
+                    "shot {index} pixel {p}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+    let read = gpu.readback_blocking().unwrap();
+    assert_eq!(&read.bgra[..4], &[0, 0, 0, 255]);
+    assert_eq!(&read.bgra[257 * 4..257 * 4 + 4], &[0, 1, 1, 255]);
 }
 
 #[test]

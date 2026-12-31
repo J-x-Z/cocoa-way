@@ -58,9 +58,31 @@ pub fn viewport(size: Size, width: usize, height: usize) -> MTLViewport {
     }
 }
 
+#[cfg(feature = "linear-game")]
+const PACKED_SHADERS: &str = r#"
+// Same normalized clamp-to-edge bilinear filter as fit_fragment. No padding
+// is present between rows, including the last row of a clipped popup.
+fragment float4 packed_fragment(Vertex v [[stage_in]],
+                                const device uchar4 *src [[buffer(0)]],
+                                constant uint4 &info [[buffer(1)]]) {
+    const uint2 last = info.xy - 1u;
+    float2 pos = clamp(v.uv * float2(info.xy) - 0.5f, float2(0), float2(last));
+    uint2 lo = uint2(pos), hi = min(lo + 1u, last);
+    float2 f = pos - float2(lo);
+    uint y = lo.y * info.x, next = hi.y * info.x;
+    float4 a = mix(float4(src[y + lo.x]), float4(src[y + hi.x]), f.x);
+    float4 b = mix(float4(src[next + lo.x]), float4(src[next + hi.x]), f.x);
+    float4 rgba = mix(a, b, f.y).bgra * (1.0f / 255.0f);
+    if (info.z != 0u) rgba.a = 1.0f;
+    return rgba;
+}
+"#;
+
 pub(super) struct Presenter {
     pipeline: Metal<dyn MTLRenderPipelineState>,
     overlay_pipeline: Metal<dyn MTLRenderPipelineState>,
+    #[cfg(feature = "linear-game")]
+    packed: [Metal<dyn MTLRenderPipelineState>; 2],
     in_flight: Arc<AtomicUsize>,
     trace: bool,
     limit: usize,
@@ -244,9 +266,13 @@ impl MetalReceiver {
             serial: 0,
             #[cfg(feature = "linear-game")]
             linear_game_frames: 0,
+            #[cfg(feature = "linear-game")]
+            packed_game_frames: 0,
             presenter: self.presenter.as_ref().map(|p| Presenter {
                 pipeline: p.pipeline.clone(),
                 overlay_pipeline: p.overlay_pipeline.clone(),
+                #[cfg(feature = "linear-game")]
+                packed: p.packed.clone(),
                 in_flight: Arc::default(),
                 trace: p.trace,
                 limit: p.limit,
@@ -403,8 +429,12 @@ impl MetalReceiver {
 
 impl Presenter {
     fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        #[cfg(feature = "linear-game")]
+        let code = [SHADERS, PACKED_SHADERS].concat();
+        #[cfg(not(feature = "linear-game"))]
+        let code = SHADERS;
         let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), None)
+            .newLibraryWithSource_options_error(&NSString::from_str(code.as_ref()), None)
             .map_err(|e| Error::other(e.localizedDescription().to_string()))?;
         let function = |name: &str| {
             library
@@ -430,9 +460,19 @@ impl Presenter {
         };
         let pipeline = build()?;
         desc.setVertexFunction(Some(&*function("overlay_vertex")?));
+        let overlay_pipeline = build()?;
+        #[cfg(feature = "linear-game")]
+        let packed = {
+            desc.setFragmentFunction(Some(&*function("packed_fragment")?));
+            let overlay = build()?;
+            desc.setVertexFunction(Some(&*function("fit_vertex")?));
+            [build()?, overlay]
+        };
         Ok(Self {
             pipeline,
-            overlay_pipeline: build()?,
+            overlay_pipeline,
+            #[cfg(feature = "linear-game")]
+            packed,
             in_flight: Arc::default(),
             trace: false,
             limit: MAX_PRESENTS,
@@ -473,7 +513,7 @@ impl Presenter {
             || target.pixelFormat() != MTLPixelFormat::BGRA8Unorm
             || target.textureType() != MTLTextureType::MTLTextureType2D
             || target.sampleCount() != 1
-            || !std::ptr::eq(&*target.device(), &*frame.texture.device())
+            || !std::ptr::eq(&*target.device(), &*queue.device())
             || (!target.usage().is_empty()
                 && !target.usage().contains(MTLTextureUsage::RenderTarget))
         {
@@ -495,42 +535,65 @@ impl Presenter {
         let encoder = command
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| Error::other("Metal present encoder"))?;
-        encoder.setRenderPipelineState(&self.pipeline);
         encoder.setViewport(viewport(logical, w, h));
-        // Metal retains the texture, but the receive pool also needs an
-        // immutable CPU lease for each command, including every redraw.
-        #[cfg(feature = "linear-game")]
-        if let Some(owner) = &frame.linear {
-            ReceivePixels::pin(owner, &command);
-        }
-        // SAFETY: The command retains the tracked shader-readable texture on
-        // the upload queue. The vertex function uses only IDs 0..4, no buffers.
-        unsafe {
-            encoder.setFragmentTexture_atIndex(Some(&frame.texture), 0);
-            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
-        }
-        if let Some(draws) = &draws {
-            encoder.setRenderPipelineState(&self.overlay_pipeline);
-            for (source, quad) in draws.iter().flatten() {
+        let draw = |source: &Frame, overlay: bool| {
+            // Redraws also need a fresh hold until this command has finished.
+            #[cfg(feature = "linear-game")]
+            if let Some(owner) = source.pixels.lease() {
+                ReceivePixels::pin(owner, &command);
+            }
+            let texture = |tex: &Metal<dyn MTLTexture>| {
+                encoder.setRenderPipelineState(if overlay {
+                    &self.overlay_pipeline
+                } else {
+                    &self.pipeline
+                });
+                // SAFETY: shader-readable texture on this queue's device.
+                unsafe { encoder.setFragmentTexture_atIndex(Some(tex), 0) };
+            };
+            match &source.pixels {
+                FramePixels::Uploaded(tex) => texture(tex),
                 #[cfg(feature = "linear-game")]
-                if let Some(owner) = &source.linear {
-                    ReceivePixels::pin(owner, &command);
+                FramePixels::Linear(tex, _) => texture(tex),
+                #[cfg(feature = "linear-game")]
+                FramePixels::Packed(buffer, _) => {
+                    let Size { w, h } = source.desc.pixels;
+                    let info = [w, h, u32::from(source.desc.format == Format::Xrgb8888), 0];
+                    encoder.setRenderPipelineState(&self.packed[usize::from(overlay)]);
+                    // SAFETY: sample() checked tight pitch, device and allocation;
+                    // the shader clamps all four taps. Metal copies info now.
+                    unsafe {
+                        encoder.setFragmentBuffer_offset_atIndex(Some(buffer), 0, 0);
+                        encoder.setFragmentBytes_length_atIndex(
+                            NonNull::from(&info).cast(),
+                            size_of_val(&info),
+                            1,
+                        );
+                    }
                 }
+            }
+            // SAFETY: the strip uses only vertex IDs 0..4 and, for overlays,
+            // the two float4s installed below.
+            unsafe {
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+        };
+        draw(frame, false);
+        if let Some(draws) = &draws {
+            for (source, quad) in draws.iter().flatten() {
                 // SAFETY: Metal copies the two float4s into vertex buffer 0.
-                // The same viewport and tracked queue apply to every draw.
                 unsafe {
                     encoder.setVertexBytes_length_atIndex(
                         NonNull::from(quad).cast(),
                         size_of_val(quad),
                         0,
                     );
-                    encoder.setFragmentTexture_atIndex(Some(&source.texture), 0);
-                    encoder.drawPrimitives_vertexStart_vertexCount(
-                        MTLPrimitiveType::TriangleStrip,
-                        0,
-                        4,
-                    );
                 }
+                draw(source, true);
             }
         }
         encoder.endEncoding();

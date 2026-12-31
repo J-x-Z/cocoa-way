@@ -92,12 +92,39 @@ struct Slot {
     command: Option<Metal<dyn MTLCommandBuffer>>,
 }
 
+enum FramePixels {
+    Uploaded(Metal<dyn MTLTexture>),
+    #[cfg(feature = "linear-game")]
+    Linear(Metal<dyn MTLTexture>, Arc<ReceivePixels>),
+    #[cfg(feature = "linear-game")]
+    Packed(Metal<dyn MTLBuffer>, Arc<ReceivePixels>),
+}
+
+impl FramePixels {
+    #[cfg(feature = "linear-game")]
+    fn lease(&self) -> Option<&Arc<ReceivePixels>> {
+        match self {
+            Self::Uploaded(_) => None,
+            Self::Linear(_, owner) | Self::Packed(_, owner) => Some(owner),
+        }
+    }
+
+    #[cfg(test)]
+    fn texture(&self) -> &Metal<dyn MTLTexture> {
+        match self {
+            Self::Uploaded(tex) => tex,
+            #[cfg(feature = "linear-game")]
+            Self::Linear(tex, _) => tex,
+            #[cfg(feature = "linear-game")]
+            Self::Packed(..) => panic!("expected a texture"),
+        }
+    }
+}
+
 struct Frame {
     key: Key,
     desc: Buffer,
-    texture: Metal<dyn MTLTexture>,
-    #[cfg(feature = "linear-game")]
-    linear: Option<Arc<ReceivePixels>>,
+    pixels: FramePixels,
     slot: Option<usize>,
     reserved: Option<Arc<Blocked>>,
 }
@@ -124,6 +151,8 @@ pub struct MetalReceiver {
     serial: u64,
     #[cfg(feature = "linear-game")]
     linear_game_frames: u64,
+    #[cfg(feature = "linear-game")]
+    packed_game_frames: u64,
     #[cfg(feature = "present")]
     presenter: Option<present::Presenter>,
 }
@@ -255,6 +284,8 @@ impl MetalReceiver {
                 serial: 0,
                 #[cfg(feature = "linear-game")]
                 linear_game_frames: 0,
+                #[cfg(feature = "linear-game")]
+                packed_game_frames: 0,
                 #[cfg(feature = "present")]
                 presenter: None,
             })
@@ -266,6 +297,11 @@ impl MetalReceiver {
     #[cfg(feature = "linear-game")]
     pub fn linear_game_frames(&self) -> u64 {
         self.linear_game_frames
+    }
+
+    #[cfg(feature = "linear-game")]
+    pub fn packed_game_frames(&self) -> u64 {
+        self.packed_game_frames
     }
 
     fn texture(&self, size: Size) -> Result<Metal<dyn MTLTexture>> {
@@ -376,18 +412,21 @@ impl MetalReceiver {
             if let Some(owner) = source
                 && (matches!(damage, Damage::Full)
                     || matches!(damage, Damage::Pixels(rs) if rs.as_slice() == full))
-                && let Some(texture) = ReceivePixels::linear_texture(owner, &self.device, &image)
+                && let Some(pixels) = ReceivePixels::sample(owner, &self.device, &image)
             {
+                if matches!(pixels, FramePixels::Packed(..)) {
+                    self.packed_game_frames += 1;
+                } else {
+                    self.linear_game_frames += 1;
+                }
                 self.frame = Some(Frame {
                     key: image.key,
                     desc: image.desc,
-                    texture,
-                    linear: Some(owner.clone()),
+                    pixels,
                     slot: None,
                     reserved: None,
                 });
                 self.serial = image.serial;
-                self.linear_game_frames += 1;
                 return Ok(Some(Submission {
                     serial: self.serial,
                     uploaded_bytes: 0,
@@ -429,12 +468,15 @@ impl MetalReceiver {
             // Keep the previous lease through backpressure or empty damage,
             // but never patch it. The new Image already includes every delta.
             #[cfg(feature = "linear-game")]
-            let (rects, previous) =
-                if slot.is_some() && previous.as_ref().is_some_and(|f| f.linear.is_some()) {
-                    (full.as_slice(), None)
-                } else {
-                    (rects, previous)
-                };
+            let (rects, previous) = if slot.is_some()
+                && previous
+                    .as_ref()
+                    .is_some_and(|f| f.pixels.lease().is_some())
+            {
+                (full.as_slice(), None)
+            } else {
+                (rects, previous)
+            };
             // Two successive updates can cover the same large viewport. Merge
             // before capping, otherwise a repeated rectangle forces full staging.
             let total: usize = rects.iter().map(|r| (r.w * r.h * 4) as usize).sum();
@@ -445,20 +487,23 @@ impl MetalReceiver {
             } else {
                 (rects, bytes)
             };
-            #[cfg(feature = "linear-game")]
-            let linear = previous.as_ref().and_then(|f| f.linear.clone());
-            let texture = match previous {
-                Some(old) if old.desc.pixels == size => old.texture,
-                _ => self.texture(size)?,
+            let pixels = match previous {
+                Some(old) if old.desc.pixels == size => old.pixels,
+                _ => FramePixels::Uploaded(self.texture(size)?),
             };
             let mut shared_bytes = 0;
             if let Some(i) = slot {
+                let texture = match &pixels {
+                    FramePixels::Uploaded(tex) => tex,
+                    #[cfg(feature = "linear-game")]
+                    _ => return Err(Error::other("cannot patch a shared frame")),
+                };
                 let direct = self.encode(
                     i,
                     &image,
                     rects,
                     uploaded_bytes,
-                    &texture,
+                    texture,
                     #[cfg(feature = "game-session")]
                     source,
                 )?;
@@ -469,9 +514,7 @@ impl MetalReceiver {
             self.frame = Some(Frame {
                 key: image.key,
                 desc: image.desc,
-                texture,
-                #[cfg(feature = "linear-game")]
-                linear,
+                pixels,
                 slot,
                 reserved: None,
             });
@@ -615,18 +658,25 @@ impl MetalReceiver {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
                 size: grid(w, h),
             };
-            // Shared storage, no pending writers, exactly one BGRA8 mip.
-            unsafe {
-                frame.texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(bgra.as_mut_slice()).cast(),
-                    stride,
-                    region,
-                    0,
-                );
+            // Shared snapshots already hold the original BGRA bytes. Only
+            // the compute path has a separate, writable texture to read back.
+            match &frame.pixels {
+                // SAFETY: no pending writers, exactly one BGRA8 mip.
+                FramePixels::Uploaded(texture) => unsafe {
+                    texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                        NonNull::from(bgra.as_mut_slice()).cast(),
+                        stride,
+                        region,
+                        0,
+                    );
+                },
+                #[cfg(feature = "linear-game")]
+                FramePixels::Linear(_, owner) | FramePixels::Packed(_, owner) => {
+                    bgra.copy_from_slice(owner);
+                }
             }
-            // getBytes reads storage, not the fragment sampler's alpha swizzle.
             #[cfg(feature = "linear-game")]
-            if frame.linear.is_some() && frame.desc.format == Format::Xrgb8888 {
+            if frame.pixels.lease().is_some() && frame.desc.format == Format::Xrgb8888 {
                 for pixel in bgra.chunks_exact_mut(4) {
                     pixel[3] = 255;
                 }

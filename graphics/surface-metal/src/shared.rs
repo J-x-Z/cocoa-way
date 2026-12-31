@@ -167,11 +167,11 @@ impl ReceivePixels {
     }
 
     #[cfg(feature = "linear-game")]
-    pub(super) fn linear_texture(
+    pub(super) fn sample(
         owner: &Arc<Self>,
         device: &ProtocolObject<dyn MTLDevice>,
         image: &Raster<'_>,
-    ) -> Option<Metal<dyn MTLTexture>> {
+    ) -> Option<FramePixels> {
         // input proves this is the entire completed host allocation, starting
         // at offset zero. Never construct a view over arbitrary raster bytes.
         let buffer = Self::input(owner, device, image)?;
@@ -184,13 +184,18 @@ impl ReceivePixels {
         let alignment = device.minimumLinearTextureAlignmentForPixelFormat(format);
         let pitch = image.desc.stride as usize;
         let Size { w, h } = image.desc.pixels;
-        if alignment == 0
-            || !pitch.is_multiple_of(alignment)
-            || pitch != w as usize * 4
-            || pitch.checked_mul(h as usize)? != buffer.length()
-        {
+        if pitch != w as usize * 4 || pitch.checked_mul(h as usize)? != buffer.length() {
             return None;
         }
+        // Preserve the actual window and input coordinates even with an
+        // odd border width. A buffer read requires only texel alignment.
+        if alignment == 0 || !pitch.is_multiple_of(alignment) {
+            let Backing::Slot(slot) = &owner.0 else {
+                return None;
+            };
+            return Some(FramePixels::Packed(slot.0.clone(), owner.clone()));
+        }
+        // SAFETY: try_upload validated both extents and the packed byte count.
         // SAFETY: try_upload validated both extents and the packed byte count.
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -209,7 +214,7 @@ impl ReceivePixels {
             });
         }
         let texture = buffer.newTextureWithDescriptor_offset_bytesPerRow(&desc, 0, pitch)?;
-        (texture.swizzle() == desc.swizzle()).then_some(texture)
+        (texture.swizzle() == desc.swizzle()).then(|| FramePixels::Linear(texture, owner.clone()))
     }
 
     pub(super) fn pin(owner: &Arc<Self>, command: &ProtocolObject<dyn MTLCommandBuffer>) {
