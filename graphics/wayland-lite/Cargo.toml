@@ -12,7 +12,7 @@ app-slot = ["cocoa-way-core/app-slot", "rustix/time"]
 panel-keymap = []
 game-session = ["app-slot", "panel-keymap"]
 game-slot = ["game-session"]
-layer-lease = ["game-slot"]
+layer-lease = ["game-slot", "dep:cocoa-way-kernels", "cocoa-way-kernels/guest-pixels"]
 metal-check = ["dep:cocoa-way-surface-metal"]
 preview = [
     "dep:cocoa-way-surface-metal", "cocoa-way-surface-metal/present",
@@ -37,6 +37,7 @@ objc2-quartz-core = { version = "=0.2.2", optional = true, default-features = fa
 ] }
 
 [dependencies]
+cocoa-way-kernels = { path = "../../native/graphics", optional = true, default-features = false }
 cocoa-way-core = { path = "../core" }
 wayland-backend = "=0.3.11"
 wayland-server = "=0.31.10"

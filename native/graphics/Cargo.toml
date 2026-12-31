@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 default = ["std"]
 std = ["dep:cc", "dep:sha2"]
 game-session = ["std"]
+guest-pixels = []
 
 [build-dependencies]
 cc = { version = "1", optional = true }

@@ -65,22 +65,6 @@ pub(super) fn patch_root(root: &mut Frame, patch: &mut Frame) {
     }
 }
 
-#[cfg(feature = "layer-lease")]
-fn opaque(src: &[u8]) -> bool {
-    #[cfg(all(cw_layer_aether, target_endian = "little"))]
-    if src.as_ptr().cast::<u32>().is_aligned()
-        && let Ok(len) = u32::try_from(src.len())
-    {
-        unsafe extern "C" {
-            fn cw_bgra_opaque_v1(src: *const u8, len: u32) -> u32;
-        }
-        // SAFETY: the entire tightly packed private snapshot remains borrowed
-        // until the synchronous, read-only reduction returns.
-        return unsafe { cw_bgra_opaque_v1(src.as_ptr(), len) == 1 };
-    }
-    src.chunks_exact(4).all(|pixel| pixel[ALPHA] == 255)
-}
-
 pub(super) fn compose_into(
     root: &Frame,
     layers: &[Layer<'_>],
@@ -163,7 +147,7 @@ pub(super) fn compose_into(
         && (x.src, y.src, x.dst, y.dst) == (0, 0, 0, 0)
         && (x.len, y.len) == (f.width as usize, f.height as usize)
         && crate::forward::SPARE_BYTES.contains(&f.pixels.len())
-        && opaque(&f.pixels)
+        && cocoa_way_kernels::coverage::opaque(&f.pixels)
     {
         return Ok(output(f.pixels.clone()));
     }

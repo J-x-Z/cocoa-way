@@ -4,6 +4,9 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(feature = "guest-pixels")]
+pub mod coverage;
+
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 

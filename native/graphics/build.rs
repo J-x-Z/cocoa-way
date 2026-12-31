@@ -1,6 +1,74 @@
 // The checked-in C translations are emitted by Aether Core 0.4.1.
 // Explicit LLVM builds use the same sources and host ABI.
+#[cfg(feature = "guest-pixels")]
+fn build_guest_coverage() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=COCOA_WAY_AETHC_CORE");
+    let Some(cc) = env::var_os("COCOA_WAY_AETHC_CORE").map(PathBuf::from) else {
+        return;
+    };
+    if env::var("TARGET").as_deref() != Ok("aarch64-unknown-linux-musl") {
+        return;
+    }
+    // A pure integer guest object. Never link the host SDK into the Linux bridge.
+    let src = "core/opaque.aeth";
+    let llvm = cc
+        .parent()
+        .expect("absolute Aether compiler")
+        .join("llvm/bin");
+    let ar = llvm.join("llvm-ar");
+    for p in [cc.as_path(), ar.as_path(), std::path::Path::new(src)] {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    let obj = out.join("coverage.o");
+    assert!(
+        Command::new(&cc)
+            .args([
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--backend",
+                "llvm",
+                "--emit-obj",
+                "-O3",
+                src,
+                "-o"
+            ])
+            .arg(&obj)
+            .env(
+                "PATH",
+                env::join_paths([
+                    llvm.as_path(),
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin")
+                ])
+                .unwrap()
+            )
+            .status()
+            .unwrap()
+            .success(),
+        "failed to compile the guest coverage reduction"
+    );
+    assert!(
+        Command::new(ar)
+            .args(["--format=gnu", "rcs"])
+            .arg(out.join("libcoverage.a"))
+            .arg(obj)
+            .status()
+            .unwrap()
+            .success()
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=coverage");
+    println!("cargo:rustc-cfg=cw_layer_aether");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(cw_layer_aether)");
+    #[cfg(feature = "guest-pixels")]
+    build_guest_coverage();
     println!("cargo:rustc-check-cfg=cfg(cw_aether_surface)");
     #[cfg(feature = "std")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

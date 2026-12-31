@@ -891,7 +891,7 @@ pub fn run(
         let (frames, bytes) = sink.leased.get();
         eprintln!(
             "CW_LAYER_LEASE frames={frames} bytes={bytes} aether={}",
-            cfg!(cw_layer_aether)
+            cocoa_way_kernels::coverage::AETHER
         );
     }
     #[cfg(feature = "app-slot")]

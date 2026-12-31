@@ -68,6 +68,7 @@ name = "cocoa-wayland-lite"
 version = "0.1.0"
 dependencies = [
  "cocoa-way-core",
+ "cocoa-way-kernels",
  "cocoa-way-surface-metal",
  "libc",
  "objc2",
