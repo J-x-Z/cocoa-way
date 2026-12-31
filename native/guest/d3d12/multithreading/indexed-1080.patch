@@ -226,3 +226,63 @@ SOFTWARE.
 +        } else
          for (int j = threadIndex; j < _countof(SampleAssets::Draws); j += NumContexts)
          {
+--- Win32Application.cpp
++++ Win32Application.cpp
+@@ -20,39 +20,53 @@
+     int argc;
+     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
++    if (!argv) ExitProcess(140);
++    bool borderless = false;
++    for (int i = 1; i < argc; ++i)
++        if (wcscmp(argv[i], L"--cw-borderless") == 0) borderless = true;
+     pSample->ParseCommandLineArgs(argv, argc);
+     LocalFree(argv);
+
+     // Initialize the window class.
+     WNDCLASSEX windowClass = { 0 };
+     windowClass.cbSize = sizeof(WNDCLASSEX);
+     windowClass.style = CS_HREDRAW | CS_VREDRAW;
+     windowClass.lpfnWndProc = WindowProc;
+     windowClass.hInstance = hInstance;
+     windowClass.hCursor = LoadCursor(NULL, IDC_ARROW);
+     windowClass.lpszClassName = L"DXSampleClass";
+     RegisterClassEx(&windowClass);
+
+     RECT windowRect = { 0, 0, static_cast<LONG>(pSample->GetWidth()), static_cast<LONG>(pSample->GetHeight()) };
+-    AdjustWindowRect(&windowRect, WS_OVERLAPPEDWINDOW, FALSE);
++    const DWORD style = borderless ? WS_POPUP : WS_OVERLAPPEDWINDOW;
++    if (!AdjustWindowRect(&windowRect, style, FALSE)) ExitProcess(141);
+
+     // Create the window and store a handle to it.
+     m_hwnd = CreateWindow(
+         windowClass.lpszClassName,
+         pSample->GetTitle(),
+-        WS_OVERLAPPEDWINDOW,
+-        CW_USEDEFAULT,
+-        CW_USEDEFAULT,
++        style,
++        borderless ? 0 : CW_USEDEFAULT,
++        borderless ? 0 : CW_USEDEFAULT,
+         windowRect.right - windowRect.left,
+         windowRect.bottom - windowRect.top,
+         nullptr,        // We have no parent window.
+         nullptr,        // We aren't using menus.
+         hInstance,
+         pSample);
++    if (!m_hwnd) ExitProcess(142);
+
+     // Initialize the sample. OnInit is defined in each child-implementation of DXSample.
+     pSample->OnInit();
+
+     ShowWindow(m_hwnd, nCmdShow);
++    if (borderless) {
++        // The back buffer alone cannot prove the client was presented at 1:1.
++        RECT client;
++        if (!GetClientRect(m_hwnd, &client) ||
++            client.right - client.left != static_cast<LONG>(pSample->GetWidth()) ||
++            client.bottom - client.top != static_cast<LONG>(pSample->GetHeight()))
++            ExitProcess(143);
++    }
+
+     // Main sample loop.
+     MSG msg = {};

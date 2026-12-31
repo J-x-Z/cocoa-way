@@ -22,7 +22,10 @@ Cocoa-Way DX12 proxy. This is a separate workload, not a DX12 timing baseline.
 It needs the reviewed client DLL, owner-approved renderer and 960x540 grant;
 this builder neither assembles an authorized pair nor copies a DLL.
 For the normal DX12 path, run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
-Wine/vkd3d-proton provider. The Windows application is never run by this build.
+Wine/vkd3d-proton provider. Add --cw-borderless to request an exact 1920x1080
+client on a 1080p monitor and fail if Windows reports a different client size.
+This does not change the guest mode or imply physical scanout at 1:1.
+The Windows application is never run by this build.
 """
 import argparse
 import hashlib
@@ -107,8 +110,9 @@ def prepare(base, src, app, upstream, *, dx11=False, neptune=False):
     if dx11 or neptune:
         return
 
-    # Apply only to the private snapshot. Both postimages must match exactly.
+    # Apply only to the private snapshot and check all three postimages.
     patch(src, "indexed-1080.patch")
+    verify(src / "Win32Application.cpp", PINS["patched"]["Win32Application.cpp"])
     for original, name in (("Main.cpp", "Main1080.cpp"),
                            ("D3D12Multithreading.cpp", "Batch1080.cpp")):
         (src / original).rename(src / name)
