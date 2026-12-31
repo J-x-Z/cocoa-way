@@ -62,7 +62,9 @@ impl Action {
         match self {
             Self::DataIso(_) | Self::WindowsDiagnosticsIso(_) | Self::InstallerOnce(_) | Self::ViewerOptions(_)
             | Self::Send(Start(_, Boot::GuestTools | Boot::WindowsDiagnostics))
-            | Self::Confirm(_, _, _, Start(_, Boot::Installer | Boot::ViewerClipboard)) => Some(Secondary::Boot),
+            | Self::Confirm(_, _, _, Start(_, Boot::ViewerClipboard)) => Some(Secondary::Boot),
+            Self::Confirm(_, _, _, Start(entry, Boot::Installer)) if entry.spec.provider == Provider::MacOS =>
+                Some(Secondary::Boot),
             Self::Send(SetOffline(..)) | Self::Confirm(_, _, _, SetOffline(..)) => Some(Secondary::Network),
             Self::EditResources(_) | Self::Confirm(_, _, _, Forget(_) | Trash(_) | Control(_, _, Op::Force)) =>
                 Some(Secondary::Maintenance),
@@ -246,7 +248,7 @@ impl Cards<'_> {
         let mut more = Vec::new();
         for (title, action) in actions(row, view) {
             let retry = match &action {
-                Action::InstallerOnce(_) => row.saved_installer_failed || view.offer_replacement(row),
+                Action::InstallerOnce(_) => !row.can_install || row.state == State::Failed,
                 Action::Confirm(_, _, _, Request::Start(_, Boot::Installer)) => row.saved_installer_failed,
                 _ => false,
             };
@@ -1043,13 +1045,13 @@ impl Cards<'_> {
         }
         if view.offer_replacement(row) {
             self.label(&body, &tr("The original installer is unavailable. Start the installed system from disk, or choose another installer for this boot only."), TextStyle::Caption);
-        } else if row.saved_installer_failed {
-            let hint = if row.can_install {
-                "The installer could not start. Retry it on this machine instead of creating another disk."
-            } else {
-                "The saved installer is missing. Reconnect its volume or restore it to its original location."
-            };
-            self.label(&body, &tr(hint), TextStyle::Body);
+        } else if !row.active() && !row.busy && !view.working && row.allocated.is_some()
+            && view.supports(entry) && !row.can_install && let Some(image) = &spec.installer
+        {
+            let hint = tr("To reinstall, reconnect the original installer and recheck it. Disk startup does not require the installer.");
+            self.label(&body, &format!("{hint}\n{}", image.display()), TextStyle::Caption);
+        } else if row.saved_installer_failed && row.can_install {
+            self.label(&body, &tr("The installer could not start. Retry it on this machine instead of creating another disk."), TextStyle::Body);
         }
         if row.data_iso_attached {
             self.label(&body, &tr("Read-only data ISO attached for this session only."), TextStyle::Body);
@@ -1312,6 +1314,50 @@ fn network_action(entry: &Entry, view: &machines::View) -> Option<(&'static str,
         .then(|| ("Use Offline Mode", Action::Send(Request::SetOffline(entry.clone(), true))))
 }
 
+fn installer_warning(entry: &Entry, image: &Path, label: &str) -> String {
+    format!("{}\n\n{}\n{}\n\n{}\n{}",
+        tr("Installation can erase this virtual disk and all guest data. Back up the guest before proceeding. The next normal start uses the disk only."),
+        entry.spec.name, entry.bundle.join("Disk.raw").display(), tr(label), image.display())
+}
+
+fn boot_actions(entry: &Entry, can_install: bool, retry: bool, once: bool) -> Vec<(&'static str, Action)> {
+    let mut items = Vec::new();
+    let mac = entry.spec.provider == Provider::MacOS;
+    let start = if retry || once || entry.spec.installer.is_some() && (!mac || !can_install) {
+        "Start from Disk"
+    } else {
+        "Start"
+    };
+    items.push((start, Action::Send(Request::Start(entry.clone(), Boot::Disk))));
+    if let Some(image) = &entry.spec.installer {
+        if can_install {
+            let (title, question, button) = if mac {
+                (if retry { "Retry macOS installation…" } else { "Reinstall macOS..." },
+                 "Install macOS from the restore image?", "Install macOS")
+            } else {
+                let title = if retry { "Retry Installer" } else if entry.spec.provider.windows() {
+                    "Boot installer"
+                } else {
+                    "Boot from ISO"
+                };
+                (title, "Boot from the saved installer?", "Boot installer")
+            };
+            let action = Action::Confirm(question, installer_warning(entry, image, "Saved installer:"),
+                button, Request::Start(entry.clone(), Boot::Installer));
+            items.insert(if retry { 0 } else { 1 }, (title, action));
+        } else if !once {
+            // An IPSW (or an older helper) needs the original path. Rescan only;
+            // never replay the failed boot when the volume comes back.
+            items.push(("Recheck Installer", Action::Send(Request::Refresh)));
+        }
+    }
+    if once {
+        let title = if can_install { "Boot from Another Installer…" } else { "Choose Boot Installer…" };
+        items.push((title, Action::InstallerOnce(entry.clone())));
+    }
+    items
+}
+
 fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
     let entry = &row.entry;
     let name = &entry.spec.name;
@@ -1359,12 +1405,7 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
         if row.allocated.is_none() {
             items.push(("Locate...", Action::Locate(entry.clone())));
         } else if view.supports(entry) {
-            let start = if row.saved_installer_failed || view.offer_replacement(row) {
-                "Start from Disk"
-            } else {
-                "Start"
-            };
-            items.push((start, Action::Send(Request::Start(entry.clone(), Boot::Disk))));
+            items = boot_actions(entry, row.can_install, row.saved_installer_failed, view.installer_once_available(row));
             if view.limits.as_ref().is_some_and(|caps| caps.data_iso) && entry.spec.provider != Provider::MacOS {
                 items.push(("Start + Data ISO…", Action::DataIso(entry.clone())));
             }
@@ -1394,36 +1435,6 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                         )));
                     }
                 }
-            }
-            let mut recovery = Vec::new();
-            if row.can_install && entry.spec.provider == Provider::MacOS {
-                recovery.push((if row.saved_installer_failed { "Retry macOS installation…" } else { "Reinstall macOS..." },
-                    Action::Confirm(
-                        "Install macOS from the restore image?",
-                        format!("{name}\n{}", tr("This may erase the virtual disk. Back up the guest first.")),
-                        "Install macOS", Request::Start(entry.clone(), Boot::Installer))));
-            } else if row.can_install {
-                let title = if row.saved_installer_failed {
-                    "Retry Installer"
-                } else if entry.spec.provider.windows() {
-                    "Boot installer"
-                } else {
-                    "Boot from ISO"
-                };
-                recovery.push((title, Action::Send(Request::Start(entry.clone(), Boot::Installer))));
-            }
-            if view.installer_once_available(row) {
-                let replacement = ("Boot from Another Installer…", Action::InstallerOnce(entry.clone()));
-                if view.offer_replacement(row) {
-                    items.insert(1, replacement);
-                } else {
-                    recovery.push(replacement);
-                }
-            }
-            if row.saved_installer_failed {
-                items.splice(..0, recovery);
-            } else {
-                items.extend(recovery);
             }
         }
         if row.allocated.is_some() && matches!(row.state, State::Stopped | State::Failed) {
@@ -2663,10 +2674,7 @@ pub(super) fn dispatch(tag: usize) {
                 &installer_title(entry.spec.provider, &entry.spec.arch),
                 Some(entry.spec.provider.media()), None, Some((&notice, "Continue")),
             ) else { return };
-            let warning = format!("{}\n\n{}\n{}\n\n{}\n{}",
-                tr("Installation can erase this virtual disk and all guest data. Back up the guest before proceeding. The next normal start uses the disk only."),
-                entry.spec.name, entry.bundle.join("Disk.raw").display(),
-                tr("One-time installer:"), path.display());
+            let warning = installer_warning(&entry, &path, "One-time installer:");
             if let Err(err) = machines::start_with_installer_once(entry, &path, || {
                 confirm("Boot once from this installer?", &warning, "Boot Installer Once")
             }) {
@@ -3430,7 +3438,6 @@ mod setup_tests {
             Action::Confirm("", String::new(), "", Request::Start(entry.clone(), Boot::ViewerClipboard)).secondary(),
             Some(Secondary::Boot),
         ));
-        assert!(start(Boot::Installer).is_none());
         assert!(matches!(start(Boot::GuestTools), Some(Secondary::Boot)));
         assert!(matches!(start(Boot::WindowsDiagnostics), Some(Secondary::Boot)));
         assert!(matches!(Action::DataIso(entry.clone()).secondary(), Some(Secondary::Boot)));
@@ -3451,6 +3458,52 @@ mod setup_tests {
                      "arch":"arm64", "cpus":2, "memory_mib":4096, "disk_gib":32},
             "bundle":"/machines/linux", "seal":"test"
         })).unwrap()
+    }
+
+    #[test]
+    fn machine_boot_never_replays_a_missing_installer() {
+        let mut entry = linux_entry();
+        for image in [None, Some(PathBuf::from("/media/missing.iso"))] {
+            entry.spec.installer = image;
+            let choices = boot_actions(&entry, false, false, true);
+            assert!(matches!(choices.as_slice(), [
+                ("Start from Disk", Action::Send(Request::Start(disk, Boot::Disk))),
+                (_, Action::InstallerOnce(target)),
+            ] if disk == &entry && target == &entry));
+        }
+        for provider in [Provider::Linux, Provider::MacOS] {
+            entry.spec.provider = provider;
+            let choices = boot_actions(&entry, false, true, false);
+            assert!(matches!(choices.as_slice(), [
+                (_, Action::Send(Request::Start(_, Boot::Disk))),
+                (_, Action::Send(Request::Refresh)),
+            ]));
+        }
+    }
+
+    #[test]
+    fn machine_boot_confirms_saved_media_and_target_even_on_retry() {
+        let mut entry = linux_entry();
+        for (provider, image) in [
+            (Provider::Linux, "/media/linux.iso"),
+            (Provider::WindowsHvf, "/media/Windows Setup.raw"),
+            (Provider::WindowsTcg, "/media/setup.iso"),
+            (Provider::MacOS, "/media/restore.ipsw"),
+        ] {
+            entry.spec.provider = provider;
+            entry.spec.installer = Some(image.into());
+            for retry in [false, true] {
+                let choices = boot_actions(&entry, true, retry, false);
+                let (_, action) = &choices[usize::from(!retry)];
+                let Action::Confirm(_, text, _, Request::Start(target, Boot::Installer)) = action else {
+                    panic!("missing saved installer confirmation");
+                };
+                assert_eq!(target, &entry);
+                assert!(text.contains(image) && text.contains("/machines/linux/Disk.raw"));
+                assert_eq!(action.secondary().is_some(), provider == Provider::MacOS);
+                assert!(matches!(choices[usize::from(retry)].1, Action::Send(Request::Start(_, Boot::Disk))));
+            }
+        }
     }
 
     #[test]
