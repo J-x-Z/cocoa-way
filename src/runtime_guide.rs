@@ -449,6 +449,8 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
     }
     Ok(json!({
         "profiles":items, "read_only":true, "host_probed":false, "execution":"none",
+        "creation":{"free_margin_gib":1, "space":"Choose a volume with space for the full disk plus 1 GiB. Actual disk use grows as needed.",
+            "recovery":"If machines[].saved_installer_failed is true, use the registered VM, not New Virtual Machine. Check saved_installer_present and the local error before retrying. Back up guest data first."},
         "preflight":"Use machines for cached host availability. Reload Virtual Machines for the latest results. Availability does not verify media, OS boot or graphics acceleration."
     }))
 }

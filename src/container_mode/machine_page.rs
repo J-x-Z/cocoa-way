@@ -244,7 +244,9 @@ impl Cards<'_> {
         let mut primary = Vec::new();
         let mut more = Vec::new();
         for (title, action) in actions(row, view) {
-            if let Some(group) = action.secondary() {
+            let retry = row.saved_installer_failed && matches!(action, Action::InstallerOnce(_)
+                | Action::Confirm(_, _, _, Request::Start(_, Boot::Installer)));
+            if !retry && let Some(group) = action.secondary() {
                 more.push((group, tr(title).into_owned(), action));
             } else {
                 primary.push(self.button(title, action, enabled));
@@ -1024,6 +1026,14 @@ impl Cards<'_> {
         if spec.provider.windows() {
             self.label(&body, &tr("Experimental QEMU console. Closing its window may stop the guest."), TextStyle::Caption);
         }
+        if row.saved_installer_failed {
+            let hint = if row.can_install {
+                "The installer could not start. Retry it on this machine instead of creating another disk."
+            } else {
+                "The saved installer is missing. Reconnect its volume or restore it to its original location."
+            };
+            self.label(&body, &tr(hint), TextStyle::Body);
+        }
         if row.data_iso_attached {
             self.label(&body, &tr("Read-only data ISO attached for this session only."), TextStyle::Body);
         } else if row.installer && spec.provider == Provider::MacOS {
@@ -1332,7 +1342,8 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
         if row.allocated.is_none() {
             items.push(("Locate...", Action::Locate(entry.clone())));
         } else if view.supports(entry) {
-            items.push(("Start", Action::Send(Request::Start(entry.clone(), Boot::Disk))));
+            let start = if row.saved_installer_failed { "Start from Disk" } else { "Start" };
+            items.push((start, Action::Send(Request::Start(entry.clone(), Boot::Disk))));
             if view.limits.as_ref().is_some_and(|caps| caps.data_iso) && entry.spec.provider != Provider::MacOS {
                 items.push(("Start + Data ISO…", Action::DataIso(entry.clone())));
             }
@@ -1363,19 +1374,30 @@ fn actions(row: &Row, view: &machines::View) -> Vec<(&'static str, Action)> {
                     }
                 }
             }
+            let mut recovery = Vec::new();
             if row.can_install && entry.spec.provider == Provider::MacOS {
-                items.push(("Reinstall macOS...", Action::Confirm(
-                    "Install macOS from the restore image?",
-                    format!("{name}\n{}",tr("This may erase the virtual disk. Back up the guest first.")),
-                    "Install macOS", Request::Start(entry.clone(), Boot::Installer))));
+                recovery.push((if row.saved_installer_failed { "Retry macOS installation…" } else { "Reinstall macOS..." },
+                    Action::Confirm(
+                        "Install macOS from the restore image?",
+                        format!("{name}\n{}", tr("This may erase the virtual disk. Back up the guest first.")),
+                        "Install macOS", Request::Start(entry.clone(), Boot::Installer))));
             } else if row.can_install {
-                items.push((
-                    if entry.spec.provider.windows() { "Boot installer" } else { "Boot from ISO" },
-                    Action::Send(Request::Start(entry.clone(), Boot::Installer)),
-                ));
+                let title = if row.saved_installer_failed {
+                    "Retry Installer"
+                } else if entry.spec.provider.windows() {
+                    "Boot installer"
+                } else {
+                    "Boot from ISO"
+                };
+                recovery.push((title, Action::Send(Request::Start(entry.clone(), Boot::Installer))));
             }
             if view.installer_once_available(row) {
-                items.push(("Boot from Another Installer…", Action::InstallerOnce(entry.clone())));
+                recovery.push(("Boot from Another Installer…", Action::InstallerOnce(entry.clone())));
+            }
+            if row.saved_installer_failed {
+                items.splice(..0, recovery);
+            } else {
+                items.extend(recovery);
             }
         }
         if row.allocated.is_some() && matches!(row.state, State::Stopped | State::Failed) {
@@ -2661,6 +2683,41 @@ pub(super) fn create() {
     });
 }
 
+fn space_caption(disk: &str) -> String {
+    let Some(gib) = disk.trim().parse::<u64>().ok().filter(|g| (1..=16_384).contains(g)) else {
+        return tr("Disk capacity: 1 to 16,384 GiB.").into_owned();
+    };
+    let required = (gib + machines::CREATION_MARGIN_GIB).to_string();
+    tr_format(
+        "Free space needed: {size} GiB (disk + 1 GiB).",
+        &[("size", &required)],
+    )
+}
+
+declare_class!(
+    struct SpaceCaption;
+
+    unsafe impl ClassType for SpaceCaption {
+        type Super = NSObject;
+        type Mutability = MainThreadOnly;
+        const NAME: &'static str = "CocoaWayVMSpaceCaption";
+    }
+
+    impl DeclaredClass for SpaceCaption {
+        type Ivars = Retained<NSTextField>;
+    }
+
+    unsafe impl SpaceCaption {
+        #[method(controlTextDidChange:)]
+        fn disk_changed(&self, notification: &AnyObject) {
+            // Only the disk field has this delegate. Never stat a volume on the UI thread.
+            let field: Retained<NSTextField> = unsafe { msg_send_id![notification, object] };
+            let text = NSString::from_str(&space_caption(&field_string(&field)));
+            unsafe { let _: () = msg_send![&**self.ivars(), setStringValue: &*text]; }
+        }
+    }
+);
+
 fn edit_setup(mut draft: Draft) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let provider = draft.provider;
@@ -2676,41 +2733,48 @@ fn edit_setup(mut draft: Draft) {
         }
         draft.offline = false;
     }
-    let height = if can_choose { 216. } else { 180. };
+    let height = if can_choose { 228. } else { 192. };
     let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 448., height)) };
     let network = can_choose.then(|| {
         add_popup(
             &view,
-            rect(0., 182., 448., 30.),
+            rect(0., 194., 448., 30.),
             &[&tr(network_label(provider, false)), &tr(network_label(provider, true))],
             usize::from(draft.offline),
             mtm,
         )
     });
-    let image = add_label(&view, "", rect(0., 158., 448., 18.), mtm, TextStyle::Body);
-    let location = add_label(&view, "", rect(0., 136., 448., 18.), mtm, TextStyle::Body);
+    let image = add_label(&view, "", rect(0., 170., 448., 18.), mtm, TextStyle::Body);
+    let location = add_label(&view, "", rect(0., 148., 448., 18.), mtm, TextStyle::Body);
     add_label(
         &view,
         &tr("Name"),
-        rect(0., 110., 448., 18.),
+        rect(0., 122., 448., 18.),
         mtm,
         TextStyle::Caption,
     );
-    let name = add_text_field(&view, rect(0., 80., 448., 25.), label, &draft.name, mtm);
+    let name = add_text_field(&view, rect(0., 92., 448., 25.), label, &draft.name, mtm);
     let field = |column: f64, caption: &str, value: &str| {
         let x = column * 154.;
         add_label(
             &view,
             caption,
-            rect(x, 48., 140., 18.),
+            rect(x, 60., 140., 18.),
             mtm,
             TextStyle::Caption,
         );
-        add_text_field(&view, rect(x, 18., 140., 25.), "", value, mtm)
+        add_text_field(&view, rect(x, 30., 140., 25.), "", value, mtm)
     };
     let cpu = field(0., "vCPU", &draft.cpus.to_string());
     let ram = field(1., "RAM (MiB)", &draft.memory_mib.to_string());
     let disk = field(2., &format!("{} (GiB)", tr("Disk")), &draft.disk_gib.to_string());
+    let hint = add_label(&view, &space_caption(&draft.disk_gib.to_string()), rect(0., 5., 448., 19.), mtm, TextStyle::Caption);
+    // AppKit keeps a weak delegate, so retain it for the whole modal session.
+    let caption: Retained<SpaceCaption> = unsafe {
+        let this = mtm.alloc::<SpaceCaption>().set_ivars(hint);
+        msg_send_id![super(this), init]
+    };
+    unsafe { let _: () = msg_send![&*disk, setDelegate: &*caption]; }
     let alert = unsafe { NSAlert::new(mtm) };
     let mut info = format!("{label}   ·   {arch}");
     if network.is_none() {
@@ -3004,6 +3068,16 @@ mod setup_tests {
         assert_eq!(viewer_boot(false, true), Boot::ViewerClipboard);
         for clipboard in [false, true] {
             assert_eq!(viewer_boot(true, clipboard), Boot::ViewerAudio { clipboard });
+        }
+    }
+
+    #[test]
+    fn disk_caption_shows_the_required_total_for_the_current_size() {
+        for (size, expected) in [(" 32", "33"), ("64", "65"), ("16384", "16385")] {
+            assert!(space_caption(size).contains(expected));
+        }
+        for bad in ["", "0", "-1", "16385", "18446744073709551615"] {
+            assert_eq!(space_caption(bad), space_caption(""));
         }
     }
 

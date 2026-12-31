@@ -28,7 +28,7 @@ use crate::messages::CompositorMessage;
 pub(crate) use app_stage::AppStage;
 pub(crate) use guest_catalog::GuestCatalog;
 use library::Library;
-pub(crate) use library::architecture;
+pub(crate) use library::{architecture, CREATION_MARGIN_GIB};
 pub(crate) use library::{Draft, Entry, Provider, Translation};
 pub(crate) use viewer::{ViewerAction, ViewerPhase};
 pub(crate) use worker::Limits;
@@ -164,6 +164,7 @@ pub(crate) struct Row {
     pub owned: bool,
     pub allocated: Option<u64>,
     pub can_install: bool,
+    pub saved_installer_failed: bool,
     pub installer: bool,
     pub data_iso_attached: bool,
     pub install_percent: Option<u8>,
@@ -774,6 +775,7 @@ impl View {
                     "memory_mib":spec.memory_mib,"disk_gib":spec.disk_gib,
                     "allocated_bytes":r.allocated,"installer_attached":r.installer,
                     "saved_installer_present":r.can_install,
+                    "saved_installer_failed":r.saved_installer_failed,
                     "installer_once_available":self.installer_once_available(r),
                     "windows_diagnostics_iso_available":self.windows_diagnostics_iso_available(r),
                     "viewer_clipboard_available":self.viewer_clipboard_available(r),
@@ -875,6 +877,7 @@ struct Session {
     state: State,
     console: bool,
     installer: bool,
+    starting_installer: bool,
     data_iso_attached: bool,
     guest_catalog: Option<Arc<GuestCatalog>>,
     windows_graphics: Option<WindowsReport>,
@@ -891,6 +894,8 @@ struct Owner {
     helper: Helper,
     sender: mpsc::SyncSender<Message>,
     sessions: HashMap<ProfileId, Session>,
+    // A new bundle is registered before the helper starts, but not yet in rows.
+    installer_failure: Option<(Entry, String)>,
     serial: u64,
     view: View,
 }
@@ -958,7 +963,10 @@ impl Owner {
             .iter()
             .filter(|r| r.state == State::Failed && !r.active())
         {
-            previous.insert(row.entry.spec.id, (row.entry.clone(), row.issue.clone()));
+            previous.insert(row.entry.spec.id, (row.entry.clone(), row.issue.clone(), row.saved_installer_failed));
+        }
+        if let Some((entry, issue)) = self.installer_failure.take() {
+            previous.insert(entry.spec.id, (entry, Some(issue), true));
         }
         self.view.folder = catalog.folder;
         self.view.rows = catalog
@@ -972,7 +980,7 @@ impl Owner {
                 let info = inspection.as_ref().ok();
                 let failure = previous
                     .remove(&entry.spec.id)
-                    .filter(|(old, _)| old == &entry && info.is_some_and(|i| !i.busy));
+                    .filter(|(old, _, _)| old == &entry && info.is_some_and(|i| !i.busy));
                 Row {
                     state: if failure.is_some() {
                         State::Failed
@@ -995,10 +1003,11 @@ impl Owner {
                     owned: info.is_some_and(|i| i.owned),
                     allocated: info.map(|i| i.allocated),
                     can_install: info.is_some_and(|i| i.can_install),
+                    saved_installer_failed: failure.as_ref().is_some_and(|(_, _, failed)| *failed),
                     issue: inspection
                         .err()
                         .map(|e| e.to_string())
-                        .or_else(|| failure.and_then(|(_, msg)| msg)),
+                        .or_else(|| failure.and_then(|(_, msg, _)| msg)),
                     entry,
                 }
             })
@@ -1020,6 +1029,7 @@ impl Owner {
                 row.shutdown_requested =
                     session.shutdown_requested && session.state == State::Running;
                 row.installer = session.installer;
+                row.saved_installer_failed = false;
                 row.data_iso_attached = session.data_iso_attached;
                 row.guest_catalog = session.guest_catalog.clone();
                 row.windows_graphics = session.windows_graphics;
@@ -1121,6 +1131,7 @@ impl Owner {
                 state: State::Starting,
                 console: false,
                 installer,
+                starting_installer: installer,
                 data_iso_attached: false,
                 guest_catalog: GuestCatalog::initial(boot),
                 windows_graphics: matches!(boot, Boot::WindowsDiagnostics | Boot::WindowsDiagnosticsIso)
@@ -1132,6 +1143,15 @@ impl Owner {
                 deadline: Some(Instant::now() + Duration::from_secs(45)),
             },
         );
+        Ok(())
+    }
+
+    fn boot_installer(&mut self, entry: Entry) -> io::Result<()> {
+        self.idle(&entry)?;
+        if let Err(error) = self.boot(entry.clone(), Boot::Installer, None) {
+            self.installer_failure = Some((entry, error.to_string()));
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1237,7 +1257,7 @@ impl Owner {
                 let entry = library::create(&self.index, draft, &limits, |path, id| {
                     self.helper.prepare(path, id, provider, translation)
                 })?;
-                self.boot(entry, Boot::Installer, None)?;
+                self.boot_installer(entry).map_err(|_| invalid("Machine created. The installer could not start. Check the machine below."))?;
             }
             Request::Register(path, previous) => {
                 if let Some(e) = &previous {
@@ -1262,6 +1282,7 @@ impl Owner {
                 self.idle(&entry)?;
                 Library::edit(&self.index, |catalog| catalog.remove(&entry)?.trash(trash))?;
             }
+            Request::Start(entry, Boot::Installer) => self.boot_installer(entry)?,
             Request::Start(entry, boot) => self.boot(entry, boot, None)?,
             Request::StartMedia(entry, media) => self.boot(entry, media.boot(), Some(media))?,
             Request::Control(id, generation, op) => {
@@ -1299,6 +1320,10 @@ impl Owner {
             Some(Ok(mut event)) => {
                 s.state = event.state;
                 s.installer |= event.installer_once;
+                // A failure after the guest went live is not a failed installer launch.
+                if matches!(event.state, State::Running | State::Installing) {
+                    s.starting_installer = false;
+                }
                 s.data_iso_attached = event.data_iso_attached;
                 s.install_percent = event.install_percent.filter(|p| *p <= 100 && event.state == State::Installing);
                 s.console = event.console;
@@ -1358,9 +1383,12 @@ impl Owner {
                     row.viewer_clipboard = false;
                     row.viewer_playback = false;
                     row.install_percent = None;
+                    row.saved_installer_failed = failure.is_some() && s.starting_installer;
                     row.issue = failure;
                     if let Ok(info) = row.entry.inspect() {
                         row.allocated = Some(info.allocated);
+                        row.can_install = info.can_install;
+                        row.busy = info.busy;
                     }
                 }
             }
@@ -1507,6 +1535,7 @@ impl Controller {
             helper: Helper(helper),
             sender: sender.clone(),
             sessions: HashMap::new(),
+            installer_failure: None,
             serial: 0,
             view: View::default(),
         };

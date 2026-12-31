@@ -1325,6 +1325,7 @@ fn viewer_requires_a_supported_boot_and_a_complete_running_event() {
         index: PathBuf::new(),
         sender: mpsc::sync_channel(1).0,
         sessions: HashMap::new(),
+        installer_failure: None,
         serial: 0,
         preview: None,
         view: View { limits: Some(limits), ..View::default() },
@@ -1723,6 +1724,7 @@ fn viewer_rows_bind_requests_to_the_session_and_keep_offers_out_of_mcp() {
             owned: true,
             allocated: Some(1024),
             can_install: true,
+            saved_installer_failed: false,
             installer: false,
             data_iso_attached: false,
             install_percent: None,
@@ -1909,6 +1911,37 @@ fn guest_catalog_rejects_wrong_sources_and_bad_data_without_losing_vm_events() {
 }
 
 #[test]
+fn failed_saved_installer_is_bound_to_the_registered_machine() {
+    let (_root, index, draft, limits) = fixture();
+    let entry = library::create(&index, draft, &limits, prepare).unwrap();
+    let mut owner = Owner {
+        helper: Helper(index.with_extension("missing-helper")),
+        index,
+        sender: mpsc::sync_channel(1).0,
+        sessions: HashMap::new(),
+        installer_failure: None,
+        serial: 0,
+        preview: None,
+        view: View { limits: Some(limits), ..View::default() },
+    };
+    fs::remove_file(entry.spec.installer.as_ref().unwrap()).unwrap();
+    assert!(owner.boot_installer(entry.clone()).is_err());
+    assert!(owner.sessions.is_empty());
+    for _ in 0..2 {
+        owner.scan().unwrap();
+        let row = &owner.view.rows[0];
+        assert_eq!(row.state, State::Failed);
+        assert!(row.issue.is_some() && row.saved_installer_failed && !row.can_install);
+        let data = owner.view.summary(true);
+        assert_eq!(data["machines"][0]["saved_installer_failed"], true);
+        assert!(!data.to_string().contains(&entry.bundle.display().to_string()));
+    }
+    Library::edit(&owner.index, |list| list.remove(&entry).map(drop)).unwrap();
+    owner.scan().unwrap();
+    assert!(owner.view.rows.is_empty());
+}
+
+#[test]
 fn guest_catalog_survives_transient_events_but_not_exit_or_a_new_generation() {
     use serde_json::json;
     let (_root, index, draft, limits) = fixture();
@@ -1918,6 +1951,7 @@ fn guest_catalog_survives_transient_events_but_not_exit_or_a_new_generation() {
         index,
         sender: mpsc::sync_channel(1).0,
         sessions: HashMap::new(),
+        installer_failure: None,
         serial: 0,
         preview: None,
         view: View::default(),
@@ -2168,6 +2202,7 @@ fn shutdown_request_remains_distinct_from_a_stopped_machine() {
             owned: true,
             allocated: Some(1024),
             can_install: true,
+            saved_installer_failed: false,
             installer: false,
             data_iso_attached: false,
             install_percent: None,
@@ -2217,6 +2252,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
             owned: true,
             allocated: Some(1024),
             can_install: true,
+            saved_installer_failed: false,
             installer: false,
             data_iso_attached: false,
             install_percent: None,

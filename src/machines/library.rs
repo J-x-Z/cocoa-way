@@ -12,6 +12,7 @@ use crate::config_file::{self, ConfigLock, invalid};
 use crate::container_sessions::ProfileId;
 
 const GIB: u64 = 1 << 30;
+pub(crate) const CREATION_MARGIN_GIB: u64 = 1;
 const MAX_MACHINES: usize = 128;
 const FILES: [&str; 4] = ["machine.json", "MachineID.bin", "EFI.bin", "Disk.raw"];
 
@@ -255,7 +256,7 @@ fn installer(path: &Path, provider: Provider) -> io::Result<()> {
 
 pub(super) fn check_space(available: Option<u64>, required: u64) -> io::Result<()> {
     let available = available.ok_or_else(|| invalid("Cannot check free space on this volume."))?;
-    if available < required + GIB {
+    if available < required.saturating_add(CREATION_MARGIN_GIB * GIB) {
         return Err(invalid(
             "Insufficient space. Leave at least 1 GiB free beyond the requested disk size.",
         ));

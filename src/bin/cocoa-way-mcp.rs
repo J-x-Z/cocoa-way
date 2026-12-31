@@ -900,6 +900,7 @@ fn onboarding(arguments: &Value, socket: &Path) -> Result<Value, String> {
                 "Choose a location with room for the disk and at least 1 GiB to spare. Reconnect a missing drive and choose Locate rather than creating a replacement.",
                 "Wait until installation finishes. Start from disk after shutdown. Closing a Virtualization.framework console leaves the guest running; use Open Console to reconnect. Closing the separate QEMU window may stop the machine.",
                 "To deliver files to installed Linux or Windows, check limits.data_iso. Use Start + Data ISO… in the local panel with a non-bootable ISO 9660 image. It is read-only for one session. No folders or media paths are shared by MCP.",
+                "For a new VM leave the full disk size plus 1 GiB free. If saved_installer_failed is true, use the existing machine to retry locally, not a new disk.",
                 "If the saved Linux or Windows installer is missing, check installer_once_available. On a powered-off VM choose Boot from Another Installer… locally. Back up before confirming: setup can erase guest data. The saved installer is unchanged.",
                 "If the console has black borders after resizing on macOS 14 or later, select the preferred resolution in Linux display settings. Not every desktop applies a new display mode automatically. Do not force-stop a running guest to resize it.",
                 "shutdown_requested means the power button was sent, not that the guest stopped. If still running, save work and shut down inside the guest. Force Stop can lose data."
@@ -1589,6 +1590,8 @@ mod tests {
         assert!(query("cocoa_way_game_run", json!({})).is_err());
         let vm = query("cocoa_way_machine_plan", json!({"profile":"windows-hvf"})).unwrap();
         assert_eq!(vm["profiles"][0]["arch"], "arm64");
+        assert_eq!(vm["creation"]["free_margin_gib"], 1);
+        assert!(vm["creation"]["recovery"].as_str().unwrap().contains("saved_installer_failed"));
         assert_eq!(vm["profiles"][0]["hardware_3d_verified"], false);
         let media = &vm["profiles"][0]["data_iso"];
         assert_eq!(media["read_only"], true);
