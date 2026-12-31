@@ -134,7 +134,9 @@ pub(crate) fn app_preview(
     let mut preview = json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
         "library":{"user_selected":selected, "matching_entries":matched,
-                   "paired_directory":paired, "readiness":readiness, "storage":space, "reserve_gib":{"internal_home":32, "external":300},
+                   "paired_directory":paired, "readiness":readiness, "storage":space,
+                   "reserve_gib":{"internal_home":crate::game_preview::RUNTIME_RESERVE_GIB,
+                                  "external":crate::game_preview::RUNTIME_RESERVE_GIB},
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
         "godot_pack":{

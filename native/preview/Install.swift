@@ -7,8 +7,8 @@ private let cn = Locale.preferredLanguages.first?.hasPrefix("zh") == true
 private func t(_ en: String, _ zh: String) -> String { cn ? zh : en }
 private let folder = "Cocoa-Way 3.0 Developer Preview"
 private let gib: Int64 = 1 << 30
-private let homeReserve: Int64 = 32
-private let externalReserve: Int64 = 300
+// This is the installed runtime's reserve, not the workspace build budget.
+private let reserveGiB: Int64 = 32
 private let files = FileManager.default
 
 private struct Problem: LocalizedError {
@@ -86,7 +86,6 @@ private struct Installer {
         } else {
             guard dir.path.hasPrefix("/Volumes/"), device != users.st_dev else { throw invalid }
         }
-        let reserveGiB = internalDisk ? homeReserve : externalReserve
         let minimumGiB = installGiB + reserveGiB
         let result = dir.appendingPathComponent(folder, isDirectory: true)
         guard lstat(result.path, &s) != 0 && errno == ENOENT else {

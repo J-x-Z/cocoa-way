@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+// Match Install.swift and the native session supervisor on either APFS volume.
+pub(crate) const RUNTIME_RESERVE_GIB: u64 = 32;
+
 #[path = "game_preview/library.rs"]
 pub(crate) mod library;
 

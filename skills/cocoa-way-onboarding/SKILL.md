@@ -11,7 +11,7 @@ If `cocoa_way_app_preview.library.paired_directory` is set, keep that
 directory beside Cocoa-Way.app in the same installation folder. The
 Developer Preview checks that one location when no folder was selected.
 Use local writable APFS storage: a private folder in the owner's home
-directory (keep 32 GiB free) or on an external drive (keep 300 GiB free).
+directory or on an external drive. The runtime keeps 32 GiB free on either.
 Installation, VM disks and temporary application files need additional space. A
 matching entry is not a validation of the game or permission to launch it.
 

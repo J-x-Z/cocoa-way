@@ -49,11 +49,10 @@ NSString *kitDirectory(Session *s) {
         NSString *home = NSHomeDirectoryForUser(NSUserName());
         if (![home.stringByDeletingLastPathComponent isEqual:@"/Users"] ||
             ![kit hasPrefix:[home stringByAppendingString:@"/"]] || self.st_dev != users.st_dev) return nil;
-        s->reserve = CW_HOME_RESERVE;
     } else {
         if (strncmp(fs.f_mntonname, "/Volumes/", 9) || self.st_dev == users.st_dev) return nil;
-        s->reserve = CW_EXTERNAL_RESERVE;
     }
+    s->reserve = CW_RUNTIME_RESERVE;
     s->kitDevice = self.st_dev;
     return kit;
 }
