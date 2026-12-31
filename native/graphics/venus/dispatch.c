@@ -1,6 +1,25 @@
 /* C fallback for dispatch.aeth. Operates only on host-owned snapshots. */
 #include "dispatch.h"
 
+uint32_t cw_gpu_acquire_v1(CWGPUPage *pages, uint32_t capacity,
+                           const CWGPUHold *holds, uint32_t count, uint32_t context)
+{
+    if (!context || !capacity || capacity > 64 || count > capacity) return 1;
+    uint32_t i = 0, error = 1;
+    for (; i < count; ++i) {
+        const CWGPUHold *h = holds + i;
+        if (h->slot >= capacity || h->context != context || !h->id || !h->generation) break;
+        CWGPUPage *p = pages + h->slot;
+        if (p->context != context || p->id != h->id || p->blob != h->blob ||
+            p->generation != h->generation) break;
+        if (!p->mapped || p->pins) { error = 2; break; }
+        p->pins = 1;
+    }
+    if (i == count) return 0;
+    while (i) pages[holds[--i].slot].pins = 0;
+    return error;
+}
+
 enum { SUBMIT_3D = 0x207, OK_NODATA = 0x1100 };
 
 uint32_t cw_gpu_decode_v1(const uint32_t *arena, uint32_t bytes, CWGPUPacket *entries,

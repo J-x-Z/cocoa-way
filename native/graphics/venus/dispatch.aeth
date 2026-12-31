@@ -3,6 +3,39 @@
 // descriptor ordering, resource authorization and actual fence retirement.
 #![no_std]
 
+// The provider retains its native mappings; these records never come from
+// the guest. A pin on a previous page in the batch also detects duplicates.
+struct Page {
+    id:u32, context:u32, size:u64, blob:u64,
+    generation:u32, mapped:u16, pins:u16
+}
+struct Hold {
+    id:u32, context:u32, blob:u64, slot:u32, generation:u32
+}
+
+#[no_mangle]
+pub fn cw_gpu_acquire_v1(pages:*Page, capacity:u32, holds:*Hold, count:u32, context:u32)->u32 {
+    if context==0 || capacity==0 || capacity>64 || count>capacity {return 1;}
+    let mut i:u32=0;
+    let mut error:u32=1;
+    while i<count {
+        let slot:u32=holds[i].slot;
+        if slot>=capacity || holds[i].context!=context || holds[i].id==0 || holds[i].generation==0 {break;}
+        if pages[slot].context!=context || pages[slot].id!=holds[i].id ||
+           pages[slot].blob!=holds[i].blob || pages[slot].generation!=holds[i].generation {break;}
+        if pages[slot].mapped==0 || pages[slot].pins!=0 {error=2; break;}
+        pages[slot].pins=1;
+        i+=1;
+    }
+    if i==count {return 0;}
+    while i!=0 {
+        i-=1;
+        let slot:u32=holds[i].slot;
+        pages[slot].pins=0;
+    }
+    error
+}
+
 struct Packet {
     offset:u32, length:u32, capacity:u32, kind:u32,
     command:u32, flags:u32, context:u32, ring:u32,

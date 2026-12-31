@@ -3,6 +3,27 @@
 
 #include <stdint.h>
 
+/* Serial owner only. Page and hold arrays are non-overlapping, host-owned
+ * storage, not a wire format. A mapping's generation is unique per renderer. */
+typedef struct {
+    uint32_t id, context;
+    uint64_t size, blob;
+    uint32_t generation;
+    uint16_t mapped, pins;
+} CWGPUPage;
+typedef struct {
+    uint32_t id, context;
+    uint64_t blob;
+    uint32_t slot, generation;
+} CWGPUHold;
+_Static_assert(sizeof(CWGPUPage) == 32, "Cocoa-Way Venus page ABI 1");
+_Static_assert(sizeof(CWGPUHold) == 24, "Cocoa-Way Venus hold ABI 1");
+
+/* 0 = acquired all, 1 = wrong owner/identity, 2 = busy/duplicate.
+ * No change on rejection. Only the fence owner may release successful pins. */
+uint32_t cw_gpu_acquire_v1(CWGPUPage *pages, uint32_t capacity,
+                           const CWGPUHold *holds, uint32_t count, uint32_t context);
+
 typedef struct {
     uint32_t offset, length, capacity, kind;
     uint32_t command, flags, context, ring;

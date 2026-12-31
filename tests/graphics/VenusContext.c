@@ -6,6 +6,53 @@
 // Optional: -DCW_VENUS_AETHER and the same dispatch.o used by the launcher.
 #ifdef CW_VENUS_AETHER
 #include "../../native/graphics/venus/dispatch.h"
+static void acquire_pages(void) {
+    CWGPUPage pages[64] = {0};
+    CWGPUHold holds[64] = {0};
+    for (unsigned i = 0; i < 64; i++) {
+        unsigned slot = 63 - i;
+        uint64_t blob = (uint64_t)i << 43;
+        pages[slot] = (CWGPUPage){i+1, 3, 4096, blob, i+20, 1, 0};
+        holds[i] = (CWGPUHold){i+1, 3, blob, slot, i+20};
+    }
+    CWGPUPage clean[64];
+    memcpy(clean, pages, sizeof pages);
+    assert(!cw_gpu_acquire_v1(pages, 64, NULL, 0, 3));
+    assert(cw_gpu_acquire_v1(pages, 64, holds, 65, 3) == 1);
+    assert(cw_gpu_acquire_v1(pages, 65, holds, 1, 3) == 1);
+    assert(cw_gpu_acquire_v1(pages, 16, holds, 1, 3) == 1);
+    assert(cw_gpu_acquire_v1(pages, 64, holds, 64, 4) == 1);
+    for (unsigned i = 0; i < 64; ++i) {
+        CWGPUHold save = holds[i];
+        for (unsigned fault = 0; fault < 7; ++fault) {
+            uint32_t code = 1;
+            switch (fault) {
+            case 0: holds[i].slot = UINT32_MAX; break;
+            case 1: holds[i].generation++; break;
+            case 2: holds[i].blob ^= UINT64_C(1) << 36; break;
+            case 3: holds[i].id++; break;
+            case 4: holds[i].context++; break;
+            case 5: pages[save.slot].pins = 1; code = 2; break;
+            case 6: pages[save.slot].mapped = 0; code = 2; break;
+            }
+            CWGPUPage before[64];
+            memcpy(before, pages, sizeof pages);
+            assert(cw_gpu_acquire_v1(pages, 64, holds, 64, 3) == code);
+            assert(!memcmp(before, pages, sizeof pages));
+            holds[i] = save;
+            pages[save.slot] = clean[save.slot];
+        }
+        if (i) {
+            holds[i] = holds[0];
+            assert(cw_gpu_acquire_v1(pages, 64, holds, 64, 3) == 2);
+            assert(!memcmp(clean, pages, sizeof pages));
+            holds[i] = save;
+        }
+    }
+    assert(!cw_gpu_acquire_v1(pages, 64, holds, 64, 3));
+    for (unsigned i = 0; i < 64; ++i) assert(pages[i].pins == 1);
+}
+
 static void submit_reply(void) {
     const uint32_t flags[] = {0, 1, 2, 3, UINT32_MAX};
     CWGPUPacket p = {.command=519, .context=0x12876543, .fence_lo=0x22334455,
@@ -234,6 +281,7 @@ int main(void) {
     wake_hints();
 #endif
 #ifdef CW_VENUS_AETHER
+    acquire_pages();
     submit_reply();
     submit_span();
 #endif

@@ -1,5 +1,8 @@
 import Foundation
 import Darwin
+#if CW_GAME_SESSION
+import QuartzCore
+#endif
 
 struct RendererNativeError: Error { let operation: String; let status: Int32 }
 
@@ -26,6 +29,20 @@ enum VenusConfiguration {
     }
 }
 
+// Same host clock as the image receiver. Keep two spans, not a per-packet log.
+// A submit includes the synchronous fences; a gap only means no submit here.
+struct SubmitSpans {
+    private var first: (UInt64, UInt64) = (0, 0), second: (UInt64, UInt64) = (0, 0)
+
+    mutating func note(from: UInt64, to: UInt64) {
+        guard from != 0, to > from, to - from > second.1 else { return }
+        second = (from, to - from)
+        if second.1 > first.1 { swap(&first, &second) }
+    }
+
+    var pairsNS: [UInt64] { [first.0, first.1, second.0, second.1] }
+}
+
 // Actual native renderer owner for the standard Guest control queue. It never
 // creates a Vk allocation for an arbitrary nonzero blob ID.
 final class VenusWireOwner {
@@ -48,6 +65,9 @@ final class VenusWireOwner {
     private(set) var peakResources: UInt32 = 0
     private(set) var refusedSlots: UInt64 = 0, refusedBytes: UInt64 = 0, refusedSize: UInt64 = 0
     private(set) var wakeChecks: UInt64 = 0, wakeTimeouts: UInt64 = 0, sleepRetries: UInt64 = 0
+    private(set) var syncHolds: UInt64 = 0
+    private(set) var nativeSpans = SubmitSpans(), betweenSpans = SubmitSpans()
+    private var lastSubmitEnd: UInt64 = 0
     private var asyncPins: [UInt32] = []
     private(set) var asyncToken: UInt64 = 0
     var asyncContext: UInt32 = 0
@@ -113,13 +133,14 @@ final class VenusWireOwner {
         peakResources = max(peakResources, usage.resources)
         peakBytes = max(peakBytes, usage.bytes)
         var pointer: UnsafeMutableRawPointer?, bytes: UInt64 = 0, cache: UInt32 = 0
-        let result = g2_renderer_blob_map(native, resource, &pointer, &bytes, &cache)
+        var hold = CWGPUHold()
+        let result = g2_renderer_blob_map(native, resource, &pointer, &bytes, &cache, &hold)
         guard result == 0, let pointer, bytes == size, cache == 1 else {
             if result == 0 { _ = g2_renderer_blob_unmap(native, resource) }
             if g2_renderer_blob_destroy(native, resource) != 0 { failures += 1 }
             throw RendererNativeError(operation: "real Guest blob backing", status: result == 0 ? EIO : result)
         }
-        resources[resource] = (context, blob)
+        resources[resource] = hold
         do {
             let graphics = VenusGraphicsProfile(rawValue: maximumBytes >> 20)?.budget == maximumBytes
             let gameAllocation = maximumBytes == VenusGraphicsProfile.game.budget && blob != 0
@@ -181,19 +202,28 @@ final class VenusWireOwner {
     }
     func submit(context: UInt32, stream: UnsafeMutableRawBufferPointer, ring: UInt32) throws {
         guard contexts.contains(context), closing[context] == nil, let native else { throw GPUCode.invalidContext }
-        let holds = ring == 1 ? ringIndex.pins(resources, context: context) : []
-        for (i, record) in holds.enumerated() {
-            let result = g2_renderer_blob_pin(native, record.id, context, record.blob)
-            if result != 0 {
-                for hold in holds[..<i] { _ = g2_renderer_blob_unpin(native, hold.id) }
+#if CW_GAME_SESSION
+        let startNS = UInt64(CACurrentMediaTime() * 1e9)
+        betweenSpans.note(from: lastSubmitEnd, to: startNS)
+        defer {
+            lastSubmitEnd = UInt64(CACurrentMediaTime() * 1e9)
+            nativeSpans.note(from: startNS, to: lastSubmitEnd)
+        }
+#endif
+        let result: Int32
+        if ring == 1 {
+            var acquired: Int32 = 0
+            result = ringIndex.pins(resources, context: context).withUnsafeBufferPointer { holds in
+                g2_renderer_submit_pinned(native, context, stream.baseAddress, stream.count,
+                                          holds.baseAddress, holds.count, &acquired)
+            }
+            guard acquired != 0 else {
                 throw RendererNativeError(operation: "Guest GPU page hold", status: result)
             }
+        } else {
+            result = g2_renderer_submit_ring(native, context, stream.baseAddress, stream.count, ring)
         }
-        let result = g2_renderer_submit_ring(native, context, stream.baseAddress, stream.count, ring)
-        // A timed-out ring-1 fence leaves every native page pinned. Reset/stop
-        // cannot release it via the normal backing destructor and claim success.
         guard result == 0 else { failures += 1; throw RendererNativeError(operation: "Guest SUBMIT_3D/fence", status: result) }
-        for hold in holds { if g2_renderer_blob_unpin(native, hold.id) != 0 { failures += 1 } }
         submissions += 1; if ring == 1 { gpuCompletions += 1 }
     }
     func resourceIDs(context: UInt32) -> [UInt32] { ringIndex.resourceIDs(resources, context: context) }
@@ -246,6 +276,8 @@ final class VenusWireOwner {
         guard actual.contexts == 0, actual.resources == 0, actual.maps == 0, actual.pins == 0 else { failures += 1; return }
         let result = g2_renderer_close(native)
         if result == 0 {
+            lastSubmitEnd = 0
+            syncHolds += actual.sync_holds
             wakeChecks += actual.wake_checks
             wakeTimeouts += actual.wake_timeouts
             sleepRetries += actual.sleep_retries
@@ -433,16 +465,16 @@ func hostBlobSlots(game: Bool) -> Int { game ? Int(CW_VENUS_GAME_RESOURCES) : 16
 // Per-owner value snapshot, invalidated by every write to resources. An
 // insertion in another context can also change Dictionary traversal order.
 private struct VenusRingIndex {
-    typealias Pin = (id: UInt32, blob: UInt64)
-    typealias Table = [UInt32: (context: UInt32, blob: UInt64)]
+    typealias Pin = CWGPUHold
+    typealias Table = [UInt32: Pin]
     private var grouped: [UInt32: [Pin]]?
     private var ascending: [UInt32: [UInt32]] = [:]
 
     mutating func pins(_ resources: Table, context: UInt32) -> [Pin] {
         if grouped == nil {
             var rows: [UInt32: [Pin]] = [:]
-            for (id, record) in resources {
-                rows[record.context, default: []].append((id, record.blob))
+            for record in resources.values {
+                rows[record.context, default: []].append(record)
             }
             grouped = rows
         }

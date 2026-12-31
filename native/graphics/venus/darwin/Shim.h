@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../dispatch.h"
 
 /* Explicit host lab API. Not installed in G2Provider or exposed to a Guest. */
 typedef struct G2Renderer G2Renderer;
@@ -14,7 +15,7 @@ typedef struct {
 typedef struct {
     unsigned contexts, resources, maps, pins;
     uint64_t bytes, submissions, consumed_fences;
-    uint64_t wake_checks, wake_timeouts, sleep_retries;
+    uint64_t wake_checks, wake_timeouts, sleep_retries, sync_holds;
     uint64_t refused_slots, refused_bytes, refused_size;
 } G2RendererCounts;
 
@@ -31,7 +32,7 @@ int g2_renderer_submit(G2Renderer *renderer, uint32_t context, void *stream, siz
 int g2_renderer_blob_create(G2Renderer *renderer, uint32_t context, uint32_t resource,
                             uint64_t blob, uint64_t bytes, uint32_t flags);
 int g2_renderer_blob_map(G2Renderer *renderer, uint32_t resource, void **pointer,
-                         uint64_t *bytes, uint32_t *cache);
+                         uint64_t *bytes, uint32_t *cache, CWGPUHold *hold);
 int g2_renderer_blob_unmap(G2Renderer *renderer, uint32_t resource);
 int g2_renderer_blob_destroy(G2Renderer *renderer, uint32_t resource);
 int g2_renderer_blob_references(G2Renderer *renderer, uint32_t context, uint64_t blob);
@@ -44,6 +45,8 @@ int g2_renderer_capset_bytes(G2Renderer *renderer, uint32_t id, uint32_t version
                              void *bytes, size_t capacity, uint32_t *size);
 int g2_renderer_attach(G2Renderer *renderer, uint32_t context, uint32_t resource, int attach);
 int g2_renderer_submit_ring(G2Renderer *renderer, uint32_t context, void *stream, size_t bytes, uint32_t ring);
+int g2_renderer_submit_pinned(G2Renderer *renderer, uint32_t context, void *stream,
+                              size_t bytes, const CWGPUHold *holds, size_t count, int *acquired);
 /* Serial-owner split completion: EAGAIN retains all caller-owned page pins.
  * A token is consumed exactly once, only after the real ring-1 fence callback. */
 int g2_renderer_gpu_begin(G2Renderer *renderer, uint32_t context, void *stream, size_t bytes, uint64_t *token);

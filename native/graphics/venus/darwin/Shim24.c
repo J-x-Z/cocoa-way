@@ -73,17 +73,13 @@ static bool graphics_profile(uint64_t bytes)
            bytes == bridge_720_budget || bytes == bridge_1080_budget || bytes == app_1080_budget ||
            bytes == pe_scene_budget || bytes == pe_window_budget || bytes == game_budget;
 }
-struct resource {
-    uint32_t id, context;
-    uint64_t size, blob;
-    bool mapped;
-    unsigned pins;
-};
+_Static_assert(GAME_RESOURCES <= 64, "sync mapping kernel capacity");
 struct G2Renderer {
     uint64_t budget;
     struct virgl_renderer_callbacks callbacks;
     uint32_t contexts[MAX_CONTEXTS];
-    struct resource resources[GAME_RESOURCES];
+    CWGPUPage resources[GAME_RESOURCES];
+    uint32_t map_generation;
     pthread_mutex_t mutex;
     uint64_t next_fence, completed, fences;
     uint32_t waiting_context;
@@ -107,7 +103,7 @@ static bool has_context(G2Renderer *r, uint32_t id)
         if (r->contexts[i] == id) return true;
     return false;
 }
-static struct resource *lookup(G2Renderer *r, uint32_t id)
+static CWGPUPage *lookup(G2Renderer *r, uint32_t id)
 {
     if (!owns(r) || !id) return NULL;
     for (unsigned i = 0; i < (r->budget == game_budget ? GAME_RESOURCES : MAX_RESOURCES); ++i)
@@ -356,7 +352,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
         r->slot = slot ? SLOT_BOUND : SLOT_SPENT;
         if (slot) r->display_owner = context;
 #endif
-        r->resources[i] = (struct resource){.id = id, .context = context, .size = bytes, .blob = blob};
+        r->resources[i] = (CWGPUPage){.id = id, .context = context, .size = bytes, .blob = blob};
         r->counts.resources++;
         r->counts.bytes += bytes;
         return 0;
@@ -365,13 +361,14 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
     return ENOSPC;
 }
 int g2_renderer_blob_map(G2Renderer *r, uint32_t id, void **pointer,
-                         uint64_t *bytes, uint32_t *cache)
+                         uint64_t *bytes, uint32_t *cache, CWGPUHold *hold)
 {
-    if (!pointer || !bytes || !cache) return EINVAL;
-    *pointer = NULL; *bytes = 0; *cache = 0;
-    struct resource *res = lookup(r, id);
+    if (!pointer || !bytes || !cache || !hold) return EINVAL;
+    *pointer = NULL; *bytes = 0; *cache = 0; *hold = (CWGPUHold){0};
+    CWGPUPage *res = lookup(r, id);
     if (!res) return ENOENT;
     if (res->mapped) return EBUSY;
+    if (r->map_generation == UINT32_MAX) return EOVERFLOW;
     int ret = virgl_renderer_resource_get_map_info(id, cache);
     if (ret) return ret;
     if (*cache != VIRGL_RENDERER_MAP_CACHE_CACHED) return ENOTSUP;
@@ -385,12 +382,15 @@ int g2_renderer_blob_map(G2Renderer *r, uint32_t id, void **pointer,
         int undo = g2_renderer_blob_unmap(r, id);
         return undo ? undo : EIO;
     }
+    res->generation = ++r->map_generation;
+    *hold = (CWGPUHold){id, res->context, res->blob,
+                        (uint32_t)(res - r->resources), res->generation};
     *pointer = map; *bytes = size;
     return 0;
 }
 int g2_renderer_blob_unmap(G2Renderer *r, uint32_t id)
 {
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!res) return ENOENT;
     if (!res->mapped) return EINVAL;
     if (res->pins) return EBUSY;
@@ -403,7 +403,7 @@ int g2_renderer_blob_unmap(G2Renderer *r, uint32_t id)
 }
 int g2_renderer_blob_destroy(G2Renderer *r, uint32_t id)
 {
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!res) return ENOENT;
     if (res->mapped || res->pins) return EBUSY;
     virgl_renderer_resource_unref(id);
@@ -437,7 +437,7 @@ int g2_renderer_blob_export_fd(G2Renderer *r, uint32_t id, uint32_t *type, int *
 {
     if (!type || !fd) return EINVAL;
     *type = 0; *fd = -1;
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!res) return ENOENT;
 #if G2_GAME_SLOT
     if (r->budget == game_budget) {
@@ -462,7 +462,7 @@ int g2_renderer_blob_export_fd(G2Renderer *r, uint32_t id, uint32_t *type, int *
 }
 int g2_renderer_blob_pin(G2Renderer *r, uint32_t id, uint32_t context, uint64_t blob)
 {
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!res || res->context != context || res->blob != blob) return ENOENT;
     if (!res->mapped || res->pins) return EBUSY;
     res->pins++; r->counts.pins++;
@@ -470,7 +470,7 @@ int g2_renderer_blob_pin(G2Renderer *r, uint32_t id, uint32_t context, uint64_t 
 }
 int g2_renderer_blob_unpin(G2Renderer *r, uint32_t id)
 {
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!res) return ENOENT;
     if (!res->pins) return EINVAL;
     res->pins--; r->counts.pins--;
@@ -490,7 +490,7 @@ int g2_renderer_capset_bytes(G2Renderer *r, uint32_t id, uint32_t version,
 }
 int g2_renderer_attach(G2Renderer *r, uint32_t context, uint32_t id, int attach)
 {
-    struct resource *res = lookup(r, id);
+    CWGPUPage *res = lookup(r, id);
     if (!has_context(r, context) || !res || res->context != context) return ENOENT;
     if (attach) virgl_renderer_ctx_attach_resource((int)context, (int)id);
     else virgl_renderer_ctx_detach_resource((int)context, (int)id);
@@ -519,6 +519,29 @@ int g2_renderer_submit_ring(G2Renderer *r, uint32_t context, void *stream, size_
     }
     if (ret) r->poisoned = true;
     return ret;
+}
+
+/* The owner is serialized through the whole synchronous call. The fence
+ * callback can advance completion, but cannot replace or release a mapping. */
+int g2_renderer_submit_pinned(G2Renderer *r, uint32_t context, void *stream,
+                              size_t bytes, const CWGPUHold *holds, size_t count,
+                              int *acquired)
+{
+    if (!acquired) return EINVAL;
+    *acquired = 0;
+    if (!owns(r) || (!holds && count) || count > GAME_RESOURCES) return EINVAL;
+    uint32_t capacity = r->budget == game_budget ? GAME_RESOURCES : MAX_RESOURCES;
+    uint32_t status = cw_gpu_acquire_v1(r->resources, capacity, holds, (uint32_t)count, context);
+    if (status) return status == 2 ? EBUSY : ENOENT;
+    r->counts.pins += (unsigned)count;
+    r->counts.sync_holds += count;
+    *acquired = 1;
+    int ret = g2_renderer_submit_ring(r, context, stream, bytes, 1);
+    // Failure can mean the GPU still owns pages. Leave all of them pinned.
+    if (ret) return ret;
+    for (size_t i = 0; i < count; ++i) r->resources[holds[i].slot].pins = 0;
+    r->counts.pins -= (unsigned)count;
+    return 0;
 }
 
 int g2_renderer_gpu_begin(G2Renderer *r, uint32_t context, void *stream, size_t bytes, uint64_t *token)

@@ -96,7 +96,7 @@ impl Frame {
 struct Arrivals {
     last: f64,
     count: u64,
-    worst: [(f64, u64); 2],
+    worst: [(f64, u64, f64); 2],
 }
 
 #[cfg(feature = "game-session")]
@@ -107,7 +107,7 @@ impl Arrivals {
         }
         let gap = now - self.last;
         if self.count > 0 && gap > self.worst[1].0 {
-            self.worst[1] = (gap, self.count);
+            self.worst[1] = (gap, self.count, self.last);
             if gap > self.worst[0].0 {
                 self.worst.swap(0, 1);
             }
@@ -199,15 +199,17 @@ impl Report {
         }
         #[cfg(feature = "game-session")]
         if self.arrivals.count >= 2 {
-            let [(first, at), (second, other)] = self.arrivals.worst;
+            let [(first, at, from), (second, other, next)] = self.arrivals.worst;
             let _ = writeln!(
                 io::stdout().lock(),
-                "CW_RX_GAP observed={} after={} ns={} next_after={} next_ns={}",
+                "CW_RX_GAP observed={} after={} ns={} next_after={} next_ns={} from_ns={} next_from_ns={}",
                 self.arrivals.count,
                 at,
                 (first * 1e9).round() as u64,
                 other,
-                (second * 1e9).round() as u64
+                (second * 1e9).round() as u64,
+                (from * 1e9).round() as u64,
+                (next * 1e9).round() as u64
             );
         }
         let _ = self.write_lines(io::stdout().lock());
@@ -475,7 +477,7 @@ mod tests {
             arrivals.note(rx);
         }
         assert_eq!(arrivals.count, 5);
-        assert_eq!(arrivals.worst, [(3., 3), (1.75, 2)]);
+        assert_eq!(arrivals.worst, [(3., 3, 6702.), (1.75, 2, 6700.25)]);
     }
 
     #[cfg(feature = "game-session")]
