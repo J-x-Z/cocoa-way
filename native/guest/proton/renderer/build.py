@@ -220,9 +220,10 @@ def build(work, src, include, jobs):
     require(run("clang", "--version").splitlines()[0] == "Apple clang version 21.0.0 (clang-2100.3.34.2)",
             "need Apple clang 21.0.0 (clang-2100.3.34.2)")
     out = work / "build/out-thread"
-    # Prefix is also the thread server's argv[0] string. It is never installed
-    # or launched as a second process. No system venus-protocol or Vulkan link.
-    run("meson", "setup", out, src, "--prefix", brew, "--wrap-mode=nodownload",
+    # Meson embeds this logical install prefix in the thread's argv[0].
+    # It never installs or execs a server. Keep the pinned bytes independent
+    # of the build machine's Homebrew location.
+    run("meson", "setup", out, src, "--prefix", "/opt/homebrew", "--wrap-mode=nodownload",
         "--force-fallback-for=venus-protocol", "--buildtype=release",
         "-Dvenus=true", "-Dvrend=false", "-Dplatforms=[]", "-Ddrm-renderers=[]",
         "-Dvideo=false", "-Dtests=false", "-Dvulkan-dload=true", "-Dunstable-apis=true",

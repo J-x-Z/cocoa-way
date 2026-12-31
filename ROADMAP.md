@@ -68,6 +68,24 @@ selecting another directory is not permission to run an arbitrary helper.
   `--wine-source DIR --umu-source DIR`. Supply the matching native and
   PE drivers with `--unix` and `--pe`; for a source-built driver pass
   `--driver-receipt-sha256` with the reviewed digest of its `receipt.json`.
+* To reuse an offline set of the same outputs after moving checkouts, place
+  each build under one absolute external directory `$KIT`, using the names
+  `arch`, `renderer`, `umu`, `wayland`, `wayland-data`, `vkd3d`. Do not
+  include source trees or a running VM. For example, with the approved Arch
+  receipt, a matching renderer and the two copies of the Wayland driver
+  already packaged in the guest outputs:
+
+  ```sh
+  python3 -IBS native/guest/proton/prepare.py --build-root "$KIT" \
+    --arch-sha256 "$ARCH_JSON_SHA256" --preview-app --offline --destination "$OUT"
+  ```
+
+  `$OUT` must be new, on the same volume. Use `--include-wow64` for the
+  `wow64`, `wine32`, `dxvk` subdirectories, `--include-composition` for
+  [composition](native/guest/proton/composition/build.py), and
+  `--surface-kit-sha256 "$KIT_JSON_SHA256"` for `surface`. The directory
+  layout does not enable features or replace the original verification steps.
+  Match the build flags below to your outputs.
 * For a source-built library use `--guest-builds UMU WAYLAND DATA VKD3D`
   with `--arch-kit DIR --arch-sha256 HASH --renderer-kit DIR`. Add
   `--wow64-builds WOW64 WINE32 DXVK` for the 32-bit catalog. The directories
@@ -156,6 +174,16 @@ Fewer calls did not improve observed cadence. Each sample was about 5.5 s;
 the slowest five intervals dominate each 1% low. This is not a sustained
 throughput comparison. The separate 1080p High, 2× AA, tessellation-off
 Heaven DX11 session verified display, **not** a completed benchmark score.
+
+Windows x64 Godot 4.5.1 Forward+ also rendered a moving 10,000-instance
+scene with directional shadows at 1920 × 1080 inside the Linux guest.
+Two guest readbacks showed changing pixels; 180 distinct host frames
+had positive presentation timestamps. This uses the optional DX12
+composition pair, which binds one opaque window, not a general
+DirectComposition tree. Cold starts varied substantially. Sampling
+immutable shared frames directly in Metal (`--shared-frames --linear-frames`)
+remains opt-in: it avoided a second upload, but did not establish a
+repeatable frame-rate gain.
 
 **Linux ARM64, Apple M4.** [vkQuake 1.38.0 with LibreQuake lite v0.09-beta](experiments/gpu-vz-probe/G2/Games/)
 on the start map, three repeated turns in each direction. Venus / MoltenVK,

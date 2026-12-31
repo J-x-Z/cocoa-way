@@ -360,7 +360,7 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                 "viewer":{
                     "default":false, "source_only":true, "with_catalog":false,
                     "panel":"Check limits.surface_viewer in Virtual Machines. In a paired Developer Preview or the standalone --panel kit, choose Start + App Windows on an installed ARM64 Linux VM.",
-                    "preview_build":"For a local build append --surface-kit DIR --surface-kit-sha256 KIT_JSON_SHA256 to native/guest/proton/prepare.py --preview-app with its other required inputs.",
+                    "preview_build":"For a local build use native/guest/proton/prepare.py --preview-app --surface-kit-sha256 KIT_JSON_SHA256 with --surface-kit DIR or the surface directory under --build-root, plus the other required inputs.",
                     "panel_guest":"./cocoa-way-bridge app /absolute/program",
                     "panel_decorations":panel_decorations(),
                     "panel_choices":panel_choices(),

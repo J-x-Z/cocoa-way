@@ -2,6 +2,8 @@
 """Build an offline library or paired Developer Preview on an external APFS volume, without booting it.
 
 Components are owner-supplied files, named by the basenames in components.json.
+--build-root reads named build outputs from one relocatable directory. It
+never runs commands from that directory or trusts a local manifest for pins.
 Alternatively --guest-builds reads separate UMU, Wine/Wayland, Wayland data
 and VKD3D output directories. Use --wow64-builds for PE32. This layout
 requires --arch-kit and --renderer-kit and selects Aether topology unless
@@ -456,10 +458,36 @@ def preview(work, library, cache, wow, surface, *, offline=False):
             and state["catalog"]["heaven-4.0"]["pinned_entry"] == wow, "unpaired app or runtime")
 
 
+def select_builds(args):
+    root = args.build_root
+    if root is None:
+        require(not args.include_composition, "--include-composition requires --build-root")
+        return
+    require(not any((args.arch_kit, args.renderer_kit, args.virgl_headers, args.surface_kit,
+                     args.wow64_builds, args.composition_build)),
+            "use --guest-builds instead of --build-root for custom component paths")
+    private_root(root)
+    args.guest_builds = [root / name for name in ("umu", "wayland", "wayland-data", "vkd3d")]
+    args.arch_kit = root / "arch"
+    args.renderer_kit = root / "renderer"
+    # Do not change the paired runtime simply because optional outputs exist.
+    if args.include_wow64:
+        args.wow64_builds = [root / name for name in ("wow64", "wine32", "dxvk")]
+    if args.include_composition:
+        args.composition_build = root / "composition"
+    if args.surface_kit_sha256 is not None:
+        args.surface_kit = root / "surface"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--components", type=Path, help="existing flat component directory")
+    source.add_argument("--build-root", type=Path,
+                        help="parent of arch, renderer, umu, wayland, wayland-data and vkd3d outputs; "
+                             "add wow64/wine32/dxvk with --include-wow64, surface with --surface-kit-sha256")
+    parser.add_argument("--include-composition", action="store_true",
+                        help="use the composition output under --build-root for single-window DX12")
     source.add_argument("--guest-builds", type=Path, nargs=4, metavar=("UMU", "WAYLAND", "DATA", "VKD3D"),
                         help="use four local build outputs directly (defaults to --topology)")
     parser.add_argument("--wow64-builds", type=Path, nargs=3, metavar=("WOW64", "WINE32", "DXVK"),
@@ -499,6 +527,7 @@ def main():
     parser.add_argument("--linear-frames", action="store_true",
                         help="try direct Metal sampling of immutable full snapshots (needs --shared-frames)")
     args = parser.parse_args()
+    select_builds(args)
     require(not args.topology_c or args.guest_builds, "--topology-c requires --guest-builds")
     require(not args.linear_frames or args.shared_frames, "--linear-frames requires --shared-frames")
     require(not args.wow64_builds or args.guest_builds, "--wow64-builds requires --guest-builds")
