@@ -1,4 +1,5 @@
-use super::{Key, State, Tree};
+use super::{Key, Node, State, Tree, View};
+use cocoa_way_core::Rect;
 use wayland_backend::server::{ClientId, ObjectId};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, Resource,
@@ -78,6 +79,14 @@ impl Dispatch<WlRegion, ()> for State {
     }
 }
 
+impl Node {
+    fn logical_bounds(&self) -> Option<Rect> {
+        let frame = self.frame.as_ref()?;
+        let view = self.view.unwrap_or_else(|| View::whole(frame));
+        Some(view.logical.rect())
+    }
+}
+
 impl Tree {
     pub fn new_region(&mut self, id: ObjectId) -> bool {
         if self.regions.len() >= 128 {
@@ -100,7 +109,13 @@ impl Tree {
         grab: Option<&WlSurface>,
     ) -> Option<(WlSurface, (i64, i64))> {
         let (x, y) = (i64::from(x), i64::from(y));
-        for p in self.nodes.get(&key)?.layers.iter().rev() {
+        let root = self.nodes.get(&key)?;
+        // Composition clips every layer to the root raster. A held button
+        // still belongs to its original surface when dragged past that edge.
+        if grab.is_none() && !root.logical_bounds()?.contains(x, y) {
+            return None;
+        }
+        for p in root.layers.iter().rev() {
             let n = &self.nodes[&p.key];
             if let Some(grab) = grab {
                 if *grab == n.surface {
@@ -109,17 +124,7 @@ impl Tree {
                 continue;
             }
             let (lx, ly) = (x - p.x, y - p.y);
-            let f = n.frame.as_ref()?;
-            let (w, h) = if f.transform.quarter_turns.is_multiple_of(2) {
-                (f.width, f.height)
-            } else {
-                (f.height, f.width)
-            };
-            let (w, h) = n
-                .view
-                .map_or((w / f.scale, h / f.scale), |v| (v.logical.w, v.logical.h));
-            if (0..i64::from(w)).contains(&lx)
-                && (0..i64::from(h)).contains(&ly)
+            if (p.key == key || n.logical_bounds()?.contains(lx, ly))
                 && n.input.as_ref().is_none_or(|rules| {
                     rules
                         .iter()
@@ -132,5 +137,59 @@ impl Tree {
             }
         }
         None
+    }
+}
+
+#[test]
+fn clipped_popup_layers_only_keep_existing_grabs_outside_the_root() {
+    use super::Place;
+    use crate::{Frame, PixelFormat};
+    use std::{os::unix::net::UnixStream, sync::Arc};
+
+    let display = wayland_server::Display::<State>::new().unwrap();
+    let mut handle = display.handle();
+    let (server, _peer) = UnixStream::pair().unwrap();
+    let client = handle.insert_client(server, Arc::new(())).unwrap();
+    let mut tree = Tree::default();
+    let mut layer = |id, scale| {
+        let key = Key { id, generation: 1 };
+        let surface = client
+            .create_resource::<WlSurface, _, State>(&handle, 4, ())
+            .unwrap();
+        tree.created(key, surface.clone());
+        tree.node(key).frame = Some(Frame {
+            key,
+            surface_id: surface.id().protocol_id(),
+            width: 8,
+            height: 4,
+            scale,
+            viewport: None,
+            transform: Default::default(),
+            offset: (0, 0),
+            format: PixelFormat::Xrgb8888,
+            damage: None,
+            packed_damage: false,
+            pixels: vec![0; 8 * 4 * 4].into(),
+        });
+        key
+    };
+    let root = layer(1, 2);
+    let child = layer(2, 1);
+    tree.node(root).input = Some(Vec::new());
+    tree.node(root).layout.push(Place {
+        key: child,
+        x: -1,
+        y: -1,
+    });
+    let mut layers = Vec::new();
+    tree.flatten(root, 0, 0, &mut layers);
+    tree.node(root).layers = layers;
+    let surface = &tree.nodes[&child].surface;
+    let hit = Some((surface.clone(), (-1, -1)));
+    assert_eq!(tree.pick(root, (0, 0), None), hit);
+    assert_eq!(tree.pick(root, (3, 1), None), hit);
+    for pos in [(-1, 0), (0, -1), (4, 1), (3, 2)] {
+        assert_eq!(tree.pick(root, pos, None), None, "{pos:?}");
+        assert_eq!(tree.pick(root, pos, Some(surface)), hit);
     }
 }
