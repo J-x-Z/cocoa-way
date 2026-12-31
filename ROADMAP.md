@@ -173,6 +173,13 @@ selecting another directory is not permission to run an arbitrary helper.
   **Start + Diagnostics & Tools ISO…**. Select the data ISO and manually
   run `Diagnostics.cmd` inside Windows. The CD does not install a serial
   driver; see [Guest Tools](guest-tools/) for the prerequisites.
+* To build a cooperative x64 Windows application, link
+  `CocoaWay::NeptuneClient` directly into the EXE with `CW_NPT_CLOSE_PORT`
+  and `CW_NPT_START_GATE`. Follow the [single-owner lifetime contract](native/guest/d3d12/neptune_client.h).
+  The [scene builder](native/guest/d3d12/multithreading/build.py) accepts
+  `--neptune` for a separate two-buffer SquidRoom port. This is a cross-build,
+  not a driver installation or a grant to run it with an existing host.
+  The previously paired CWSCENE executable retains its own identity.
 * [Neptune host assembly](scripts/build-winarm-neptune.py) is a separate
   Windows graphics lab. `--build-host` rebuilds the server and sponsor from
   the pinned dependency outputs. `--assemble-host` checks the result against

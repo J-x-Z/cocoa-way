@@ -2,6 +2,7 @@
 
 python3 -IBS build.py --source FLAT_PORT --out NEW --prepare-only
 python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN --dx11 x86
+python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN --neptune
 python3 -IBS build.py --source FLAT_PORT --out NEW --tools LLVM_MINGW_BIN \
     --vulkan-include INCLUDE [--aether-root SDK]
 python3 -IBS build.py --source MIRROR --from-upstream --out NEW --prepare-only
@@ -17,7 +18,10 @@ build uses the native/graphics/deps cw12 prefix to compile and check both CSOs.
 For DX11, --dx11 x86 or --dx11 x64 builds a standalone City11.exe using the
 same pinned data and shaders. It renders 480 frames at 1280x720 without the
 Cocoa-Way DX12 proxy. This is a separate workload, not a DX12 timing baseline.
-For DX12, run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
+--neptune builds a separate cooperative x64 application, not a new permit.
+It needs the reviewed client DLL, owner-approved renderer and 960x540 grant;
+this builder neither assembles an authorized pair nor copies a DLL.
+For the normal DX12 path, run multithread.exe with --cw-direct, --cw-batch or --cw-pair on a compatible
 Wine/vkd3d-proton provider. The Windows application is never run by this build.
 """
 import argparse
@@ -71,7 +75,7 @@ def mingw_headers(src):
         b"#define PIXSetMarker(...) ((void)0)\n")
 
 
-def prepare(base, src, app, upstream, *, dx11=False):
+def prepare(base, src, app, upstream, *, dx11=False, neptune=False):
     paths = {}
     generated = ("MS_abi.h", "pix3.h")
     if upstream:
@@ -98,7 +102,9 @@ def prepare(base, src, app, upstream, *, dx11=False):
         for name in (*PINS["before_port"], *generated):
             verify(src / name, PINS["source"][name])
 
-    if dx11:
+    if neptune:
+        patch(src, "neptune.patch")
+    if dx11 or neptune:
         return
 
     # Apply only to the private snapshot. Both postimages must match exactly.
@@ -123,6 +129,21 @@ def shaders(prefix, src, app):
             verify(app / name, pin)
 
 
+def check_neptune(tools, exe):
+    # The system root signature serializers are fine; a second device is not.
+    info = subprocess.check_output([tools / "llvm-readobj", "--file-headers", "--coff-imports",
+                                    "--coff-exports", exe], text=True)
+    exports = re.findall(r"Export \{[^}]*?Name: (\S+)", info)
+    imports = set(re.findall(r"Symbol: ((?:D3D12|CreateDXGI)\w+)", info))
+    allowed = {"D3D12SerializeRootSignature", "D3D12SerializeVersionedRootSignature"}
+    reference = json.loads((HERE.parent / "scene/inputs.json").read_bytes())["reference"]
+    image = exe.read_bytes()
+    if ("IMAGE_FILE_MACHINE_AMD64" not in info or "IMAGE_SUBSYSTEM_WINDOWS_GUI" not in info
+            or exports != ["CWNeptuneContextReadyV1"] or not imports.issubset(allowed)
+            or b"CWCreateNptDevice" not in image or reference["CW12X.DLL"][1].encode() not in image):
+        raise ValueError("unexpected Neptune device bootstrap or system graphics imports")
+
+
 def build(args, src, app):
     tools = args.tools.resolve(strict=True)
     if args.from_upstream:
@@ -136,9 +157,19 @@ def build(args, src, app):
                         "-ld3d11", "-ldxgi", "-ldxguid", "-luser32", "-lgdi32", "-lole32"],
                        cwd=src, check=True)
         return
-    vk = args.vulkan_include.resolve(strict=True)
-    if not (vk / "vulkan/vulkan_core.h").is_file():
-        raise ValueError("expected vulkan/vulkan_core.h below --vulkan-include")
+    target = "cocoa_way_dxgi"
+    binary = "multithread.exe"
+    units = UNITS
+    if args.neptune:
+        target = "cocoa_way_neptune_client"
+        binary = "SquidNeptune.exe"
+        units = ("Main.cpp", "D3D12Multithreading.cpp", *UNITS[2:])
+        flags = ["-Wl,--strip-debug", "-Wl,--stack,8388608"]
+    else:
+        vk = args.vulkan_include.resolve(strict=True)
+        if not (vk / "vulkan/vulkan_core.h").is_file():
+            raise ValueError("expected vulkan/vulkan_core.h below --vulkan-include")
+        flags = ["-idirafter", vk]
     cc = tools / "x86_64-w64-mingw32-clang"
     cxx = tools / "x86_64-w64-mingw32-clang++"
     rc = tools / "x86_64-w64-mingw32-windres"
@@ -152,17 +183,24 @@ def build(args, src, app):
               "-DCMAKE_BUILD_TYPE=Release"]
     if args.aether_root:
         config.append(f"-DCW_AETHER_ROOT={args.aether_root.resolve(strict=True)}")
+    if args.neptune:
+        config.extend(["-DCW_NPT_CLOSE_PORT=ON", "-DCW_NPT_START_GATE=ON"])
+        libraries = [full / "libcocoa_way_neptune_client.a", full / "libcocoa_way_dxgi.a", "-lbcrypt"]
+    else:
+        libraries = [full / "libcocoa_way_dxgi.a"]
     subprocess.run(config, cwd=src.parent, check=True)
-    subprocess.run(["cmake", "--build", full, "--target", "cocoa_way_dxgi", "--parallel", "2"],
+    subprocess.run(["cmake", "--build", full, "--target", target, "--parallel", "2"],
                    cwd=src.parent, check=True)
     subprocess.run([cxx, "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-DNDEBUG",
                     "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00", "-static",
-                    f"-I{src}", f"-I{HERE.parent}", "-idirafter", vk,
+                    f"-I{src}", f"-I{HERE.parent}", *flags,
                     "-Wno-ignored-qualifiers", "-Wno-microsoft", "-Wno-address-of-temporary",
-                    "-fms-extensions", "-mwindows", "-Wl,--no-insert-timestamp", *UNITS,
-                    full / "libcocoa_way_dxgi.a", "-ld3d12", "-ldxgi", "-ldxguid",
+                    "-fms-extensions", "-mwindows", "-Wl,--no-insert-timestamp", *units,
+                    *libraries, "-ld3d12", "-ldxgi", "-ldxguid",
                     "-ld3dcompiler", "-lshell32", "-lole32", "-luuid", "-luser32",
-                    "-o", app / "multithread.exe"], cwd=src, check=True)
+                    "-o", app / binary], cwd=src, check=True)
+    if args.neptune:
+        check_neptune(tools, app / binary)
 
 
 def main():
@@ -177,12 +215,15 @@ def main():
     parser.add_argument("--vulkan-include", type=Path)
     parser.add_argument("--aether-root", type=Path)
     parser.add_argument("--dx11", choices=("x86", "x64"), help="build the standalone DX11 port instead of DX12")
+    parser.add_argument("--neptune", action="store_true", help="cooperative x64 D3D12, no system device fallback")
     args = parser.parse_args()
+    if args.neptune and (args.dx11 or args.prepare_only or args.vulkan_include):
+        parser.error("--neptune is a separate D3D12 build and takes no Vulkan headers")
     if args.dx11 and (args.prepare_only or args.vulkan_include or args.aether_root):
         parser.error("--dx11 builds from source without DX12 proxy options or --prepare-only")
     if not args.prepare_only and not args.tools:
         parser.error("building requires --tools")
-    if not (args.prepare_only or args.dx11 or args.vulkan_include):
+    if not (args.prepare_only or args.dx11 or args.neptune or args.vulkan_include):
         parser.error("DX12 requires --vulkan-include")
     if args.from_upstream and not args.prepare_only and not args.vkd3d_prefix:
         parser.error("building from upstream requires --vkd3d-prefix")
@@ -197,7 +238,7 @@ def main():
         src, app = work / "src", work / "app"
         os.environ.update(TMPDIR=str(work), TMP=str(work), TEMP=str(work),
                           CMAKE_BUILD_PARALLEL_LEVEL="2", CCACHE_DISABLE="1")
-        prepare(args.source, src, app, args.from_upstream, dx11=bool(args.dx11))
+        prepare(args.source, src, app, args.from_upstream, dx11=bool(args.dx11), neptune=args.neptune)
         if args.prepare_only:
             src.rename(app / "src")
         else:
