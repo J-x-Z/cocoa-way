@@ -77,6 +77,20 @@ def external(path):
     return dev
 
 
+def publish(staged, destination, parent):
+    # Pin the parent and refuse even an empty directory created during the build.
+    fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
+    try:
+        require(os.path.samestat(os.fstat(fd), parent), "output parent changed")
+        rename = LIBC.renameatx_np
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        if rename(-2, bytes(staged), fd, os.fsencode(destination.name), 4):  # AT_FDCWD, RENAME_EXCL
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), destination)
+    finally:
+        os.close(fd)
+
+
 def snapshot(s):
     return dict(device=s.st_dev, inode=s.st_ino, size=s.st_size, mode=s.st_mode & 0o7777,
                 allocated_blocks_512=s.st_blocks, mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns)
@@ -577,6 +591,7 @@ def main():
     dst = args.destination
     require(dst.name not in ("", ".", "..") and not os.path.lexists(dst), "choose a new destination")
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
+    parent = dst.parent.stat()
     require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
             "supply both the surface kit and its receipt digest")
     require(not args.windows_tools or args.surface_kit, "--windows-tools requires a paired --surface-kit")
@@ -638,10 +653,7 @@ def main():
             preview(Path(work), library, cache, args.include_wow64, surface,
                     tools_pin=tools_pin, offline=args.offline)
         budget(product)
-        rename = LIBC.renamex_np
-        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-        if rename(bytes(product), bytes(dst), 4):  # RENAME_EXCL
-            raise OSError(ctypes.get_errno(), "exclusive library publication failed")
+        publish(product, dst, parent)
     runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
     print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
                       "fence_wake": args.fence_wake, "shared_frames": args.shared_frames,

@@ -71,9 +71,14 @@ selecting another directory is not permission to run an arbitrary helper.
 * To reuse an offline set of the same outputs after moving checkouts, place
   each build under one absolute external directory `$KIT`, using the names
   `arch`, `renderer`, `umu`, `wayland`, `wayland-data`, `vkd3d`. Do not
-  include source trees or a running VM. For example, with the approved Arch
-  receipt, a matching renderer and the two copies of the Wayland driver
-  already packaged in the guest outputs:
+  include source trees or a running VM. To build directly into this layout,
+  create a new private `$KIT` under this checkout's `target/tmp` (e.g.
+  `KIT="$(mktemp -d "$PWD/target/tmp/kit.XXXXXXXX")"` after creating `target/tmp`).
+  Pre-create only the `umu` and `wayland-data` output directories with mode
+  0700. Use `--keep --output "$KIT/renderer"` with the renderer builder and
+  `--output "$KIT/vkd3d"` with the D3D12 builder. Both require new destinations.
+  For example, with the approved Arch receipt, a matching renderer and the
+  two copies of the Wayland driver already packaged in the guest outputs:
 
   ```sh
   python3 -IBS native/guest/proton/prepare.py --build-root "$KIT" \

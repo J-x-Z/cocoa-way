@@ -4,7 +4,9 @@
 Default: check the two source archives and Vulkan-Headers, or check a pinned
 vee7 archive on its own. --verify compiles just libvirglrenderer.1.dylib in
 disposable scratch. --keep retains the exact component, ABI headers and, with
---provider-archive, the supplied provider and notices under target/tmp.
+--provider-archive, the supplied provider and notices. Outputs default to a
+new directory in target/tmp. Use --keep --output "$BUILD_ROOT/renderer" for
+prepare.py --build-root.
 Nothing here runs a renderer, installs dependencies or signs files.
 """
 import argparse
@@ -14,6 +16,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
+import secrets
 import shlex
 import shutil
 import stat
@@ -241,6 +245,18 @@ def verify(args, archives, include, provider=None):
     SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(SCRATCH.resolve(strict=True) == SCRATCH and SCRATCH.stat().st_dev == PROTON.stat().st_dev,
             "expected target/tmp on the checkout volume")
+    if args.keep:
+        assembler = runpy.run_path(str(PROTON / "prepare.py"))
+        if args.output is None:
+            destination = SCRATCH / ("venus-component-" + secrets.token_hex(4))
+        else:
+            destination = args.output.absolute()
+            require(destination.name not in ("", ".", "..") and ":" not in destination.name
+                    and not os.path.lexists(destination), "choose a new renderer output directory")
+            # Match the assembler's ownership, canonical path and external APFS checks.
+            require(assembler["external"](destination.parent) == PROTON.stat().st_dev,
+                    "keep renderer output on the checkout volume")
+        parent = destination.parent.stat()
     with tempfile.TemporaryDirectory(prefix="venus-build-", dir=SCRATCH) as tmp:
         work = Path(tmp)
         src = unpack(archives, work)
@@ -262,11 +278,12 @@ def verify(args, archives, include, provider=None):
             staged = work / "verified"
             staged.mkdir()
             for path in (src / "COPYING", *headers.values(), library):
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "linked output: " + path.name)
                 path.rename(staged / path.name)
             if provider is not None:
                 stage_provider(staged, provider)
-            destination = Path(tempfile.mkdtemp(prefix="venus-component-", dir=SCRATCH))
-            staged.rename(destination)
+            assembler["publish"](staged, destination, parent)
             print(destination)
 
 
@@ -279,11 +296,15 @@ def main():
     provider_input.add_argument("--provider-archive", type=Path, help="verify the original " + VEE_FILE)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true", help="build, compare to the production pin and discard")
-    action.add_argument("--keep", action="store_true", help="as --verify, but retain exact results in new scratch")
+    action.add_argument("--keep", action="store_true", help="as --verify, but retain exact results")
+    parser.add_argument("--output", type=Path, help="with --keep: new directory on the same external APFS "
+                        "volume, under an existing private parent (default: target/tmp/venus-component-*)")
     parser.add_argument("--fence-wake", action="store_true",
                         help="build the separately pinned thread renderer with timeline wake hints")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
+    if args.output is not None and not args.keep:
+        parser.error("--output requires --keep")
     if args.fence_wake and not (args.keep or args.verify):
         parser.error("--fence-wake requires --keep or --verify")
     archive_only = args.provider_archive and not (args.archives or args.vulkan_headers or args.keep or args.verify)
@@ -312,4 +333,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(f"renderer: {error}")

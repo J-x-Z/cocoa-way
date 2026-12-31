@@ -9,11 +9,11 @@ both C pins are null the build reports measurements and refuses publication.
 No checkout, install, Wine or PE execution.
 """
 import argparse
-import ctypes
 from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import subprocess
@@ -290,7 +290,8 @@ def main():
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--sdk", type=Path, help="Aether SDK with manifest " + SDK)
     backend.add_argument("--topology-c", action="store_true", help="build the same IA policy via LLVM-MinGW C")
-    parser.add_argument("--output", type=Path, required=True, help="fresh directory under this tree's target/tmp")
+    parser.add_argument("--output", type=Path, required=True,
+                        help="new target/tmp/NAME or target/tmp/KIT/vkd3d for --build-root")
     for tool, version in TOOLS.items():
         parser.add_argument("--" + tool, type=Path, default=shutil.which(tool), help=f"{tool} {version}")
     a = parser.parse_args()
@@ -299,9 +300,16 @@ def main():
             "unprivileged macOS arm64 required")
     os.umask(0o077)
     out = a.output.absolute()
-    require(out.parent == TEMP and TEMP.resolve() == TEMP, "unsafe output directory")
+    require(out.name not in ("", ".", "..") and ":" not in out.name and TEMP.resolve() == TEMP,
+            "unsafe output directory")
     TEMP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assembler = runpy.run_path(str(HERE.parent / "prepare.py"))
+    if out.parent != TEMP:
+        require(out.name == "vkd3d" and out.parent.parent == TEMP
+                and assembler["external"](out.parent) == HERE.stat().st_dev,
+                "expected target/tmp/KIT/vkd3d on this checkout volume")
     require(TEMP.resolve(strict=True) == TEMP and not os.path.lexists(out), "unsafe or existing output")
+    parent = out.parent.stat()
     require(a.meson and a.ninja, "missing Meson or Ninja")
     a.meson, a.ninja = a.meson.absolute(), a.ninja.absolute()
     a.sources = a.sources.resolve(strict=True)
@@ -319,12 +327,7 @@ def main():
         patches, key = overlay(a, work, src, run, c_pins)
         dist, state = compile_pair(a, work, src["vkd3d"], run, key)
         files = package(work, src, patches, key, dist, state, c_pins)
-        # Darwin RENAME_EXCL also rejects an empty directory created mid-build.
-        rename = ctypes.CDLL(None, use_errno=True).renamex_np
-        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        if rename(os.fsencode(dist), os.fsencode(out), 4):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
+        assembler["publish"](dist, out, parent)
     print(json.dumps(files, sort_keys=True))
 
 
