@@ -1,0 +1,12 @@
+[package]
+name = "cocoa-way-core"
+edition = "2024"
+version = "0.1.0"
+publish = false
+license = "GPL-3.0-only"
+
+[features]
+default = ["std"]
+std = []
+app-slot = ["std"]
+frame-lease = ["std"]

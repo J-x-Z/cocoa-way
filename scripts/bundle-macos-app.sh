@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-    echo "usage: $0 <path-to-app-bundle>" >&2
+if [[ $# -ne 1 && ( $# -ne 2 || "${2:-}" != --preserve-surface-kit ) ]]; then
+    echo "usage: $0 <path-to-app-bundle> [--preserve-surface-kit]" >&2
     exit 1
 fi
 
@@ -10,9 +10,34 @@ APP_DIR=$1
 MAIN_BIN="${APP_DIR}/Contents/MacOS/cocoa-way"
 FRAMEWORKS_DIR="${APP_DIR}/Contents/Frameworks"
 RESOURCES_DIR="${APP_DIR}/Contents/Resources"
+MACOS_DIR="${APP_DIR}/Contents/MacOS"
+PRESERVED=()
 
-if [[ ! -f "${MAIN_BIN}" ]]; then
-    echo "error: missing app executable at ${MAIN_BIN}" >&2
+# supplychain-bundle.py stages and pins this set. Never edit their load
+# commands or re-sign nested code: the worker verifies the signed viewer bytes.
+media="${RESOURCES_DIR}/cocoa-way-tools.iso"
+[[ ! -e "${MACOS_DIR}/cocoa-way-tools.iso" && ! -L "${MACOS_DIR}/cocoa-way-tools.iso" ]] || exit 1
+viewer="${MACOS_DIR}/cocoa-way-viewer"
+viewer_app="${APP_DIR}/Contents/Helpers/Cocoa-Way Viewer.app"
+if [[ ${2:-} == --preserve-surface-kit ]]; then
+    if [[ -e "$viewer_app" || -L "$viewer_app" ]]; then
+        [[ -d "$viewer_app" && ! -L "$viewer_app" && ! -e "$viewer" && ! -L "$viewer" ]] || exit 1
+        /usr/bin/codesign --verify --strict "$viewer_app"
+        viewer="$viewer_app/Contents/MacOS/cocoa-way-viewer"
+    fi
+    for binary in "${MACOS_DIR}/cocoa-way-vm" "$viewer"; do
+        [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || exit 1
+        /usr/bin/codesign --verify --strict "$binary"
+        PRESERVED+=("$binary")
+    done
+    [[ -f "$media" && ! -L "$media" && -s "$media" ]] || exit 1
+elif [[ -e "$viewer" || -L "$viewer" || -e "$viewer_app" || -L "$viewer_app" || -e "$media" || -L "$media" ]]; then
+    echo "error: use supplychain-bundle.py with a verified surface kit" >&2
+    exit 1
+fi
+
+if [[ ! -f "${MAIN_BIN}" || -L "${MAIN_BIN}" || ! -x "${MAIN_BIN}" ]]; then
+    echo "error: missing or invalid app executable at ${MAIN_BIN}" >&2
     exit 1
 fi
 
@@ -56,11 +81,18 @@ if [[ ! -f "${RESOURCES_DIR}/xkb/rules/evdev" ]]; then
 fi
 
 APP_EXECUTABLES=("${MAIN_BIN}")
-for helper in cocoa-wayctl cocoa-way-mcp cocoa-way-research-mcp; do
-    helper_path="${APP_DIR}/Contents/MacOS/${helper}"
-    if [[ -f "${helper_path}" ]]; then
-        APP_EXECUTABLES+=("${helper_path}")
+for helper in cocoa-wayctl cocoa-way-mcp cocoa-way-research-mcp cocoa-way-vm; do
+    if [[ "${2:-}" == --preserve-surface-kit && "$helper" == cocoa-way-vm ]]; then
+        continue
     fi
+    helper_path="${MACOS_DIR}/${helper}"
+    [[ -e "$helper_path" || -L "$helper_path" ]] || continue
+    # Load command edits and signing must not follow links to a build output.
+    if [[ ! -f "$helper_path" || -L "$helper_path" || ! -x "$helper_path" ]]; then
+        echo "error: invalid staged helper at $helper_path" >&2
+        exit 1
+    fi
+    APP_EXECUTABLES+=("$helper_path")
 done
 
 QUEUE=("${APP_EXECUTABLES[@]}")
@@ -134,7 +166,7 @@ copy_and_rewrite_dependency() {
         add_rpath_if_needed "${current}" "@loader_path"
     fi
 
-    install_name_tool -change "${dependency}" "${rewritten_path}" "${current}" 2>/dev/null || true
+    install_name_tool -change "${dependency}" "${rewritten_path}" "${current}"
 }
 
 for executable in "${APP_EXECUTABLES[@]}"; do
@@ -146,13 +178,20 @@ while [[ ${index} -lt ${#QUEUE[@]} ]]; do
     current=${QUEUE[${index}]}
     index=$((index + 1))
 
+    # Strip otool's version suffix, not whitespace inside an install name.
+    # Capture the pipeline here so an otool failure stops the bundle.
+    dependencies=$(otool -L "${current}" | awk 'NR > 1 {
+        sub(/^[[:space:]]+/, "")
+        sub(/ \(compatibility version [^()]*\)$/, "")
+        print
+    }')
     while IFS= read -r dependency; do
         [[ -n "${dependency}" ]] || continue
 
         if is_bundle_candidate "${dependency}"; then
             copy_and_rewrite_dependency "${current}" "${dependency}"
         fi
-    done < <(otool -L "${current}" | tail -n +2 | awk '{print $1}')
+    done <<< "$dependencies"
 done
 
 # Homebrew bottles can require a newer macOS than the Rust deployment target.
@@ -164,7 +203,12 @@ version_number() {
 }
 
 MIN_MACOS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${APP_DIR}/Contents/Info.plist")
-for current in "${QUEUE[@]}"; do
+MINIMUM_FILES=("${QUEUE[@]}")
+if [[ ${2:-} == --preserve-surface-kit ]]; then
+    MINIMUM_FILES+=("${PRESERVED[@]}")
+fi
+for current in "${MINIMUM_FILES[@]}"; do
+    [[ "${2:-}" == --preserve-surface-kit || "$current" != "$APP_DIR/Contents/MacOS/cocoa-way-vm" ]] || continue
     while IFS= read -r required; do
         [[ -n "${required}" ]] || continue
         if [[ $(version_number "${required}") -gt $(version_number "${MIN_MACOS}") ]]; then
@@ -186,8 +230,14 @@ if command -v codesign >/dev/null 2>&1; then
     done < <(find "${FRAMEWORKS_DIR}" -type f -print)
 
     for executable in "${APP_EXECUTABLES[@]}"; do
-        codesign --force --sign - --timestamp=none "${executable}"
+        if [[ "$executable" == "$APP_DIR/Contents/MacOS/cocoa-way-vm" ]]; then
+            codesign --force --sign - --timestamp=none \
+                --entitlements "$(dirname "$0")/../native/machines/entitlements.plist" "$executable"
+        else
+            codesign --force --sign - --timestamp=none "$executable"
+        fi
     done
 
-    codesign --force --deep --sign - --timestamp=none "${APP_DIR}"
+    # Recursive signing would overwrite the VM worker's private entitlement.
+    codesign --force --sign - --timestamp=none "${APP_DIR}"
 fi

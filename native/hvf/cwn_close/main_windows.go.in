@@ -1,0 +1,313 @@
+// Run D:\MTEST.EXE without arguments. stdout is a replay of both journals.
+// The guard never accepts a topology from a file, a command or its worker.
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const (
+	guardFile  = "NPGUARD.LOG"
+	workerFile = "NPWORK.LOG"
+	workerArg  = "--private-display-worker"
+)
+
+type journal struct {
+	f    *os.File
+	size int
+	err  error
+}
+
+func (j *journal) log(format string, v ...any) {
+	if j.err != nil {
+		return
+	}
+	line := time.Now().UTC().Format(time.RFC3339Nano) + " " + fmt.Sprintf(format, v...) + "\r\n"
+	if j.size+len(line) > logLimit {
+		j.err = fmt.Errorf("journal full")
+		return
+	}
+	n, err := io.WriteString(j.f, line)
+	j.size += n
+	if err == nil {
+		err = j.f.Sync()
+	}
+	j.err = err
+}
+
+func parentGuard() bool {
+	s, err := os.Stdin.Stat()
+	if err != nil || s.Mode()&os.ModeNamedPipe == 0 {
+		return false
+	}
+	h, err := syscall.OpenProcess(0x1000, false, uint32(os.Getppid())) // query limited information
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+	var path [512]uint16
+	n := uint32(len(path))
+	ok, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0,
+		uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&n)))
+	return ok != 0 && strings.EqualFold(syscall.UTF16ToString(path[:]), self)
+}
+
+func promoted(plan config, log logger) bool {
+	got, err := query()
+	if err != nil {
+		log("post-change query: %v", err)
+		return false
+	}
+	ids := describe(got, "readback", log)
+	cards, err := dxgi(log)
+	if err != nil {
+		log("DXGI: %v", err)
+		return false
+	}
+	return primaryVerified(got, plan, ids, cards)
+}
+
+func worker(j *journal) (code int) {
+	log := j.log
+	if err := containChildren(); err != nil {
+		log("no child containment: %v", err)
+		return 2
+	}
+	original, plan, err := prepare(log)
+	if err != nil || j.err != nil {
+		log("worker preflight: %v", err)
+		return 2
+	}
+	// Ready only after both processes independently saw and validated the
+	// identical restorable desktop and candidate.
+	token := original.fingerprint() + " " + plan.fingerprint()
+	if _, err = fmt.Fprintln(os.Stdout, "READY "+token); err != nil {
+		return 2
+	}
+	r := bufio.NewReaderSize(os.Stdin, 512)
+	line, err := r.ReadSlice('\n')
+	if err != nil || string(line) != "ARM "+token+"\n" {
+		log("no matching guard")
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 68*time.Second)
+	defer cancel()
+	go func() { _, _ = r.ReadByte(); cancel() }() // supervisor exit closes its pipe
+	if !current(original, log) || set(original, validate, log) != 0 || set(plan, validate, log) != 0 ||
+		j.err != nil || ctx.Err() != nil || !parentGuard() {
+		log("refused: pre-apply conditions changed")
+		return 2
+	}
+	defer func() {
+		if !restored(original, log) {
+			code = 5
+		}
+	}()
+	log("armed; applying temporary configuration")
+	if j.err != nil || ctx.Err() != nil || set(plan, apply, log) != 0 {
+		return 3
+	}
+	// Do not benchmark a stale DXGI factory, a lost output or a failed switch.
+	ok := true
+	for i := range tests {
+		ready := false
+		for range 3 {
+			time.Sleep(350 * time.Millisecond)
+			if ctx.Err() != nil {
+				return 3
+			}
+			if promoted(plan, log) {
+				ready = true
+				break
+			}
+		}
+		if !ready || set(original, validate, log) != 0 || j.err != nil {
+			log("not verified as output zero or no longer restorable")
+			return 3
+		}
+		id := plan.Paths[0].Source.Adapter
+        log("scene12 primary verified luid=%08x%08x proposed=%s", uint32(id.High), id.Low, plan.fingerprint())
+        if j.err != nil || ctx.Err() != nil { return 3 }
+        if !benchmark(ctx, i, log) {
+			ok = false
+		}
+	}
+	if !ok {
+		return 4
+	}
+	return 0
+}
+
+func supervisor(j *journal) (code int) {
+	log := j.log
+	original, plan, err := prepare(log)
+	if err != nil || j.err != nil {
+		log("diagnostics only: %v", err)
+		return 2
+	}
+	// The deadline includes one fixed program under a combined 68-second cap and a restoration margin.
+	// Stop only the child we created. Its own kill-on-close job owns the probes.
+	ctx, cancel := context.WithTimeout(context.Background(), 76*time.Second)
+	defer cancel()
+	hard := time.AfterFunc(87*time.Second, func() { os.Exit(5) })
+	defer hard.Stop()
+	cmd := exec.CommandContext(ctx, self, workerArg)
+	cmd.Dir = root
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW; no console close broadcast
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		log("control pipe: %v", err)
+		return 2
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		log("ready pipe: %v", err)
+		return 2
+	}
+	defer out.Close()
+	if err = cmd.Start(); err != nil {
+		log("worker start: %v", err)
+		return 2
+	}
+	token := original.fingerprint() + " " + plan.fingerprint()
+	ready := make(chan bool, 1)
+	go func() {
+		line, err := bufio.NewReaderSize(out, 512).ReadSlice('\n')
+		ready <- err == nil && string(line) == "READY "+token+"\n"
+	}()
+	armed := false
+	select {
+	case agreed := <-ready:
+		armed = agreed && current(original, log) && set(original, validate, log) == 0 && j.err == nil
+	case <-time.After(8 * time.Second):
+		log("worker readiness timeout")
+	}
+	if !armed {
+		in.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		log("diagnostics only: guard handshake failed")
+		return 2
+	}
+	log("guard armed pid=%d deadline=76s", cmd.Process.Pid)
+	if j.err != nil {
+		in.Close()
+		_ = cmd.Wait()
+		return 2
+	}
+	// Once ARM is sent the guard must verify the snapshot even on a partial
+	// pipe failure, worker crash, or timeout.
+	defer func() {
+		if !restored(original, log) {
+			code = 5
+			return
+		}
+		final, err := query()
+		if err == nil {
+			describe(final, "final", log)
+		}
+		if err != nil || final.fingerprint() != original.fingerprint() {
+			code = 5
+			return
+		}
+		if _, err = dxgi(log); err != nil {
+			log("final DXGI query: %v", err)
+		}
+	}()
+	if _, err = fmt.Fprintln(in, "ARM "+token); err != nil {
+		in.Close()
+	}
+	done := make(chan workerExit, 1)
+	go func() {
+		err := cmd.Wait()
+		done <- workerExit{cmd.ProcessState.ExitCode(), err}
+	}()
+	result, reaped := awaitExit(done, ctx.Done(), time.Second)
+	in.Close()
+	log("worker exit=%d wait=%v reaped=%t context=%v", result.code, result.err, reaped, ctx.Err())
+	if !reaped || ctx.Err() != nil || result.code < 0 || result.code > 5 {
+		return 6
+	}
+	return result.code
+}
+
+func perform(j *journal, child bool) (rc int) {
+	defer func() {
+		if r := recover(); r != nil {
+			j.log("panic: %v", r)
+			rc = 6
+		}
+	}()
+	if child {
+		return worker(j)
+	}
+	if err := CWNCPrepareSerial(map[string]string{
+		// CWNC_INPUTS
+	}); err != nil {
+		j.log("serial refused: %v", err)
+		return 2
+	}
+	j.log("CWNC1 serial ready")
+	return supervisor(j)
+}
+
+func main() {
+	child := len(os.Args) == 2 && os.Args[1] == workerArg
+	if (len(os.Args) != 1 && !child) || (child && !parentGuard()) {
+		os.Exit(2)
+	}
+	if unsafe.Sizeof(path{}) != 72 || unsafe.Sizeof(mode{}) != 64 || unsafe.Sizeof(infoHeader{}) != 20 ||
+		unsafe.Sizeof(adapterDesc{}) != 312 || unsafe.Sizeof(outputDesc{}) != 96 || unsafe.Sizeof(monitorName{}) != 420 {
+		fmt.Fprintln(os.Stderr, "unexpected Windows ABI")
+		os.Exit(2)
+	}
+	if err := media(); err != nil {
+		fmt.Fprintln(os.Stderr, "diagnostics only:", err)
+		os.Exit(2)
+	}
+	name := guardFile
+	if child {
+		name = workerFile
+	} else {
+		for _, n := range []string{workerFile, "SCENE.LOG", "SCENE.ERR"} {
+			if _, err := os.Lstat(root + n); !os.IsNotExist(err) {
+				fmt.Println("fresh QA disk required:", n)
+				os.Exit(2)
+			}
+		}
+	}
+	f, err := fresh(name)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	j := &journal{f: f}
+	j.log("lab03 display QA pid=%d worker=%t", os.Getpid(), child)
+	rc := perform(j, child)
+	j.log("exit=%d (not a graphics acceptance claim)", rc)
+	if j.err != nil && rc == 0 {
+		rc = 6
+	}
+	f.Close()
+	if !child {
+		for _, n := range []string{guardFile, workerFile} {
+			if r, err := os.Open(root + n); err == nil {
+				fmt.Printf("=== %s ===\n", n)
+				io.Copy(os.Stdout, io.LimitReader(r, logLimit))
+				r.Close()
+			}
+		}
+		fmt.Printf("MTEST exit=%d\n", rc)
+	}
+	os.Exit(rc)
+}

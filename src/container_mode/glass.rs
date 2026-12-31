@@ -15,12 +15,19 @@ const WORDS: usize = 3 * POINTS * 2;
 
 unsafe extern "C" {
     fn cw_glass_frame(seconds: f64, out: *mut f32, capacity: u32) -> i32;
-    fn cw_play_opening(owner: *const NSWindow, reveal: bool);
+    fn cw_play_opening(owner: *const NSWindow, reveal: bool, mark: *const NSImage);
     fn cw_stop_opening();
 }
 
 pub(super) fn play_opening(window: &NSWindow, reveal: bool) {
-    unsafe { cw_play_opening(window, reveal) };
+    let mark = MainThreadMarker::new().and_then(crate::menu_bar::app_icon);
+    unsafe {
+        cw_play_opening(
+            window,
+            reveal,
+            mark.as_deref().map_or(std::ptr::null(), std::ptr::from_ref),
+        )
+    };
 }
 
 pub(super) fn stop_opening() {

@@ -1,0 +1,12 @@
+{
+  "SDL2.dll": {
+    "version": "2.32.10",
+    "bytes": 1586176,
+    "sha256": "b37740a72a7a9706216df9f0134894bb7a850b356fd149398c67d874cbcfacb4"
+  },
+  "SDL3.dll": {
+    "version": "3.4.22",
+    "bytes": 2876416,
+    "sha256": "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1"
+  }
+}

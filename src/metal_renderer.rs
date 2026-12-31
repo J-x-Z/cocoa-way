@@ -13,6 +13,10 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use winit::window::Window;
 
+#[path = "surface_upload.rs"]
+pub(crate) mod upload;
+use upload::DamagePlan;
+
 #[path = "texture_lifetime.rs"]
 mod texture_lifetime;
 use texture_lifetime::{
@@ -110,11 +114,89 @@ struct FrameState {
     lifetime: Arc<FrameLifetime>,
 }
 
+#[path = "linear_texture.rs"]
+mod linear_texture;
+use linear_texture::LinearStorage;
+
+// Bound each 2D axis before passing client dimensions to a Metal descriptor.
+// The byte limit matches the maximum private SHM snapshot (including pitch).
+const MAX_TEXTURE_SIDE: i32 = 16_384;
+const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+fn valid_texture_extent(width: i32, height: i32) -> bool {
+    (1..=MAX_TEXTURE_SIDE).contains(&width)
+        && (1..=MAX_TEXTURE_SIDE).contains(&height)
+        && width as usize * height as usize * 4 <= MAX_UPLOAD_BYTES
+}
+
+fn upload_descriptor(width: i32, height: i32) -> Option<Retained<MTLTextureDescriptor>> {
+    if !valid_texture_extent(width, height) {
+        return None;
+    }
+    let desc = unsafe { MTLTextureDescriptor::new() };
+    desc.setTextureType(MTLTextureType::MTLTextureType2D);
+    desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    unsafe {
+        desc.setWidth(width as usize);
+        desc.setHeight(height as usize);
+    }
+    Some(desc)
+}
+
+enum PixelUpload<'a> {
+    Staged(crate::render::PixelSnapshot<'a>),
+    Shared(TextureAlpha),
+}
+
+impl PixelUpload<'_> {
+    fn alpha(&self) -> TextureAlpha {
+        match self {
+            Self::Staged(snapshot) => snapshot.alpha,
+            Self::Shared(alpha) => *alpha,
+        }
+    }
+}
+
 struct TextureResource {
+    linear: Option<Rc<LinearStorage>>,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     width: i32,
     height: i32,
     reservation: Arc<TextureReservation>,
+    missing: Cell<DamagePlan>,
+}
+
+impl TextureVersions<TextureResource> {
+    fn retain_upload_spare(&mut self, width: i32, height: i32) {
+        self.retain_idle_spare_by_key(|slot| {
+            // Keep patchable history first. On a full repaint either slot
+            // needs a full copy, but only a linear one can take it directly.
+            ((slot.width, slot.height) == (width, height)).then(|| {
+                (
+                    slot.missing.get().is_full(width, height),
+                    slot.linear.is_none(),
+                )
+            })
+        });
+    }
+
+    fn finish_upload(&mut self, damage: DamagePlan, keep_history: bool) {
+        let current = self.current().unwrap();
+        let size = (current.width, current.height);
+        // A republished linear spare may still describe an older, stale image.
+        current.missing.set(DamagePlan::default());
+        for other in self.alternates() {
+            let missing = if keep_history && (other.width, other.height) == size {
+                other.missing.get().plus(damage, size.0, size.1)
+            } else {
+                DamagePlan::full(other.width, other.height)
+            };
+            // CPU metadata only; even an in-flight alternate needs this history.
+            other.missing.set(missing);
+        }
+        self.retain_upload_spare(size.0, size.1);
+    }
 }
 
 /// Short-lived admission, consumed synchronously before any other cache mutation.
@@ -126,14 +208,36 @@ pub(crate) struct PixelPreflight {
     width: i32,
     height: i32,
     format: Format,
-    damage: Option<BufferDamage>,
+    damage: DamagePlan,
+    patch: Option<PatchTarget>,
     resource: Option<TextureResource>,
     cached_image: Option<Weak<CachedImage>>,
 }
 
+// A GPU completion can change which slot looks writable between admission
+// and upload. A compact snapshot is valid only for this exact history.
+struct PatchTarget {
+    image: Weak<CachedImage>,
+    storage: Arc<TextureReservation>,
+    upload: DamagePlan,
+}
+
+impl PatchTarget {
+    fn matches(&self, candidate: &TextureResource) -> bool {
+        Arc::ptr_eq(&self.storage, &candidate.reservation)
+    }
+}
+
 impl PixelPreflight {
+    pub(crate) fn snapshot_plan(&self) -> DamagePlan {
+        self.patch.as_ref().map_or_else(
+            || DamagePlan::full(self.width, self.height),
+            |patch| patch.upload,
+        )
+    }
+
     fn accepts_cached_image(&self, image: Option<&Rc<CachedImage>>) -> bool {
-        self.damage.is_none()
+        self.damage.is_empty()
             && image.is_some_and(|image| {
                 image.compatible(self.width, self.height, self.format)
                     && self
@@ -206,6 +310,7 @@ struct CachedTexture {
     buffer_id: ObjectId,
     alpha: TextureAlpha,
     image: Rc<CachedImage>,
+    needs_full: bool,
 }
 
 type TextureCache = RefCell<HashMap<ObjectId, CachedTexture>>;
@@ -271,13 +376,9 @@ impl TextureAlpha {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BufferDamage {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
+pub(crate) use cocoa_way_kernels::BufferDamage;
+#[cfg(test)]
+use cocoa_way_kernels::coalesce_damage;
 
 pub struct MetalRenderer {
     pub window: Arc<Window>,
@@ -295,6 +396,7 @@ pub struct MetalRenderer {
     // surface ObjectId → cached GPU texture
     texture_cache: Rc<TextureCache>,
     texture_budget: Arc<TextureBudget>,
+    linear_alignment: Option<usize>,
     budget_wake: Arc<BudgetWake>,
     allocation_warning: Cell<bool>,
     trace: crate::latency_trace::LatencyTrace,
@@ -374,6 +476,7 @@ impl MetalRenderer {
                 width: size.width,
                 height: size.height,
                 window,
+                linear_alignment: LinearStorage::alignment(&device),
                 device,
                 layer,
                 command_queue,
@@ -476,14 +579,12 @@ impl MetalRenderer {
             return;
         }
         for entry in self.texture_cache.borrow_mut().values_mut() {
-            if entry.textures.has_alternates() {
-                let size = entry
-                    .textures
-                    .current()
-                    .map(|texture| (texture.width, texture.height));
+            if entry.textures.has_alternates()
+                && let Some(current) = entry.textures.current()
+            {
                 entry
                     .textures
-                    .retain_idle_spare(|texture| Some((texture.width, texture.height)) == size);
+                    .retain_upload_spare(current.width, current.height);
             }
         }
     }
@@ -752,52 +853,6 @@ impl MetalRenderer {
 
     // ── Draw calls ───────────────────────────────────────────────────────────
 
-    /// Draw a new buffer snapshot; cache-only draws must use `draw_from_cache`.
-    /// `Deferred` must not be counted as rendered or discard the caller's latest commit.
-    #[cfg(test)]
-    pub fn draw_pixels(
-        &self,
-        surface_id: ObjectId,
-        buffer_id: ObjectId,
-        x: i32,
-        y: i32,
-        geometry: DrawGeometry,
-        tex_w: i32,
-        tex_h: i32,
-        bytes_per_row: usize,
-        pixels: &[u8],
-        alpha: TextureAlpha,
-        damage: &[BufferDamage],
-    ) -> PixelDrawResult {
-        if geometry.width <= 0
-            || geometry.height <= 0
-            || !valid_pixel_range(tex_w, tex_h, bytes_per_row, pixels.len())
-        {
-            return PixelDrawResult::Rejected;
-        }
-        let format = match alpha {
-            TextureAlpha::Opaque => Format::Xrgb8888,
-            TextureAlpha::Premultiplied => Format::Argb8888,
-        };
-        let prepared = match self.preflight_pixels(&surface_id, tex_w, tex_h, format, damage) {
-            Ok(prepared) => prepared,
-            Err(result) => return result,
-        };
-        self.draw_prepared_pixels(
-            prepared,
-            surface_id,
-            buffer_id,
-            x,
-            y,
-            geometry,
-            tex_w,
-            tex_h,
-            bytes_per_row,
-            pixels,
-            alpha,
-        )
-    }
-
     /// Admit storage before calling the existing SIGBUS-guarded SHM snapshotter.
     /// No pixel pointer is needed here, and no extra host snapshot is retained.
     pub(crate) fn preflight_pixels(
@@ -808,7 +863,7 @@ impl MetalRenderer {
         format: Format,
         damage: &[BufferDamage],
     ) -> Result<PixelPreflight, PixelDrawResult> {
-        if tex_w <= 0 || tex_h <= 0 {
+        if !valid_texture_extent(tex_w, tex_h) {
             return Err(PixelDrawResult::Rejected);
         }
         let frame = self
@@ -817,8 +872,8 @@ impl MetalRenderer {
             .as_ref()
             .map(|frame| Arc::downgrade(&frame.lifetime))
             .ok_or(PixelDrawResult::Deferred)?;
-        let damage = coalesce_damage(damage, tex_w, tex_h);
-        let prepared = |resource, cached_image| PixelPreflight {
+        let damage = DamagePlan::build(damage, tex_w, tex_h);
+        let prepared = |resource, cached_image, patch| PixelPreflight {
             owner: Rc::downgrade(&self.texture_cache),
             surface_id: surface_id.clone(),
             frame: frame.clone(),
@@ -826,6 +881,7 @@ impl MetalRenderer {
             height: tex_h,
             format,
             damage,
+            patch,
             resource,
             cached_image,
         };
@@ -835,22 +891,56 @@ impl MetalRenderer {
         // caches, without borrowing them or invoking window code under a budget lock.
         for attempt in 0..2 {
             let mut cache = self.texture_cache.borrow_mut();
+            if damage.is_full(tex_w, tex_h)
+                && let Some(resource) = self.linear_target(cache.get_mut(surface_id), tex_w, tex_h)
+            {
+                return Ok(prepared(Some(resource), None, None));
+            }
             let mut retry_in_place = false;
             let allocation = if let Some(entry) = cache.get_mut(surface_id) {
-                if entry.textures.current().is_some_and(compatible)
-                    && let Some(image) = entry.image.preflight(tex_w, tex_h, format, damage)
+                let compatible_image =
+                    !entry.needs_full && entry.image.compatible(tex_w, tex_h, format);
+                if !entry.needs_full
+                    && entry.textures.current().is_some_and(compatible)
+                    && let Some(image) = entry.image.preflight(
+                        tex_w,
+                        tex_h,
+                        format,
+                        damage.regions().first().copied(),
+                    )
                 {
-                    return Ok(prepared(None, Some(image)));
+                    return Ok(prepared(None, Some(image), None));
                 }
-                entry.textures.retain_idle_spare(compatible);
+                entry.textures.retain_upload_spare(tex_w, tex_h);
                 retry_in_place = entry.textures.current_busy()
                     || entry
                         .textures
                         .current()
                         .is_some_and(|texture| texture.reservation.has_readers());
-                entry.textures.prepare_matching(compatible, |idle| {
-                    self.allocate_texture(tex_w, tex_h, idle.map(|texture| &texture.reservation))
-                })
+                match entry.textures.writable_matching(compatible) {
+                    Err(_) => Err(PrepareError::Busy),
+                    Ok(Some(idle)) if compatible(idle) => {
+                        if compatible_image && !damage.is_empty() {
+                            let upload = idle.missing.get().plus(damage, tex_w, tex_h);
+                            if !upload.is_full(tex_w, tex_h) {
+                                return Ok(prepared(
+                                    None,
+                                    None,
+                                    Some(PatchTarget {
+                                        image: Rc::downgrade(&entry.image),
+                                        storage: idle.reservation.clone(),
+                                        upload,
+                                    }),
+                                ));
+                            }
+                        }
+                        Ok(None)
+                    }
+                    Ok(idle) => self
+                        .allocate_texture(tex_w, tex_h, idle.map(|texture| &texture.reservation))
+                        .map(Some)
+                        .map_err(PrepareError::Allocation),
+                }
             } else {
                 self.allocate_texture(tex_w, tex_h, None)
                     .map(Some)
@@ -859,7 +949,7 @@ impl MetalRenderer {
             // A pressure sweep must be able to reclaim this cache too.
             drop(cache);
             let denial = match allocation {
-                Ok(resource) => return Ok(prepared(resource, None)),
+                Ok(resource) => return Ok(prepared(resource, None, None)),
                 Err(PrepareError::Busy) => {
                     self.frame_gate.defer_redraw();
                     return Err(PixelDrawResult::Deferred);
@@ -913,14 +1003,7 @@ impl MetalRenderer {
         height: i32,
         idle: Option<&Arc<TextureReservation>>,
     ) -> Result<TextureResource, Option<BudgetError>> {
-        let desc = unsafe { MTLTextureDescriptor::new() };
-        desc.setTextureType(MTLTextureType::MTLTextureType2D);
-        desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        unsafe {
-            desc.setWidth(width as usize);
-            desc.setHeight(height as usize);
-        }
-        desc.setUsage(MTLTextureUsage::ShaderRead);
+        let desc = upload_descriptor(width, height).ok_or(None)?;
         let layout = self.device.heapTextureSizeAndAlignWithDescriptor(&desc);
         let bytes = texture_reservation_bytes(layout, width, height).ok_or(None)?;
         let reservation = self
@@ -932,16 +1015,56 @@ impl MetalRenderer {
             return Err(None);
         }
         Ok(TextureResource {
+            linear: None,
             texture,
             width,
             height,
             reservation,
+            missing: Cell::new(DamagePlan::default()),
+        })
+    }
+
+    /// A full commit can be captured in a disjoint, unpublished shader
+    /// resource. Keep sparse updates on the exact-idle-slot staging path.
+    pub(crate) fn draw_prepared_shm(
+        &self,
+        mut prepared: PixelPreflight,
+        surface_id: ObjectId,
+        buffer_id: ObjectId,
+        x: i32,
+        y: i32,
+        geometry: DrawGeometry,
+        buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    ) -> Option<PixelDrawResult> {
+        if let Some(storage) = prepared.resource.as_mut().and_then(|r| r.linear.as_mut()) {
+            let alpha = Rc::get_mut(storage)?
+                .capture(buffer, (prepared.width, prepared.height, prepared.format))?;
+            return Some(self.draw_prepared_pixels(
+                prepared,
+                surface_id,
+                buffer_id,
+                x,
+                y,
+                geometry,
+                PixelUpload::Shared(alpha),
+            ));
+        }
+        crate::render::with_buffer_pixels(buffer, prepared.snapshot_plan(), |snapshot| {
+            self.draw_prepared_pixels(
+                prepared,
+                surface_id,
+                buffer_id,
+                x,
+                y,
+                geometry,
+                PixelUpload::Staged(snapshot),
+            )
         })
     }
 
     /// `prepared` must come from this renderer, for this surface and upload, with
     /// no intervening cache mutation. Snapshot failure simply drops the token.
-    pub(crate) fn draw_prepared_pixels(
+    fn draw_prepared_pixels(
         &self,
         prepared: PixelPreflight,
         surface_id: ObjectId,
@@ -949,11 +1072,7 @@ impl MetalRenderer {
         x: i32,
         y: i32,
         geometry: DrawGeometry,
-        tex_w: i32,
-        tex_h: i32,
-        bytes_per_row: usize,
-        pixels: &[u8],
-        alpha: TextureAlpha,
+        upload: PixelUpload<'_>,
     ) -> PixelDrawResult {
         let frame_ref = self.frame.borrow();
         if let Err(result) = prepared.validate(
@@ -969,17 +1088,9 @@ impl MetalRenderer {
         }
         let frame = frame_ref.as_ref().unwrap();
 
-        let texture = self.get_or_create_texture(
-            prepared,
-            surface_id,
-            buffer_id,
-            tex_w,
-            tex_h,
-            bytes_per_row,
-            pixels,
-            alpha,
-            &frame.lifetime,
-        );
+        let alpha = upload.alpha();
+        let texture =
+            self.get_or_create_texture(prepared, surface_id, buffer_id, upload, &frame.lifetime);
         let texture = match texture {
             Ok(texture) => texture,
             Err(result) => return result,
@@ -1015,7 +1126,9 @@ impl MetalRenderer {
         let Some(entry) = cache.get_mut(&surface_id) else {
             return PixelDrawResult::Rejected;
         };
-        if !prepared.accepts_cached_image(Some(&entry.image)) || entry.textures.current().is_none()
+        if entry.needs_full
+            || !prepared.accepts_cached_image(Some(&entry.image))
+            || entry.textures.current().is_none()
         {
             return PixelDrawResult::Rejected;
         }
@@ -1110,23 +1223,56 @@ impl MetalRenderer {
         prepared: PixelPreflight,
         surface_id: ObjectId,
         buffer_id: ObjectId,
-        tex_w: i32,
-        tex_h: i32,
-        bytes_per_row: usize,
-        pixels: &[u8],
-        alpha: TextureAlpha,
+        upload: PixelUpload<'_>,
         frame: &Arc<FrameLifetime>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, PixelDrawResult> {
         let mut cache = self.texture_cache.borrow_mut();
-
-        if (prepared.width, prepared.height) != (tex_w, tex_h)
-            || !valid_pixel_range(tex_w, tex_h, bytes_per_row, pixels.len())
-        {
+        let (tex_w, tex_h) = (prepared.width, prepared.height);
+        let plan = prepared.snapshot_plan();
+        let alpha = upload.alpha();
+        if prepared.cached_image.is_some() {
             return Err(PixelDrawResult::Rejected);
         }
-
-        if prepared.cached_image.is_some()
-            && !prepared.accepts_cached_image(cache.get(&surface_id).map(|entry| &entry.image))
+        match &upload {
+            PixelUpload::Staged(snapshot) => {
+                // Validate the entire batch before the first replaceRegion. There is no
+                // recovery half-way through mutating a live texture.
+                let valid_storage = match snapshot.full_stride {
+                    Some(pitch) => {
+                        plan.is_full(tex_w, tex_h)
+                            && valid_pixel_range(tex_w, tex_h, pitch, snapshot.pixels.len())
+                    }
+                    None => {
+                        !plan.is_empty()
+                            && plan.packed_len(tex_w, tex_h) == Some(snapshot.pixels.len())
+                    }
+                };
+                if (tex_w, tex_h, prepared.format)
+                    != (
+                        snapshot.data.width,
+                        snapshot.data.height,
+                        snapshot.data.format,
+                    )
+                    || !valid_storage
+                    || snapshot.plan != plan
+                {
+                    return Err(PixelDrawResult::Rejected);
+                }
+            }
+            PixelUpload::Shared(_) => {
+                if !plan.is_full(tex_w, tex_h)
+                    || !prepared.resource.as_ref().is_some_and(|r| {
+                        (r.width, r.height) == (tex_w, tex_h) && r.linear.is_some()
+                    })
+                {
+                    return Err(PixelDrawResult::Rejected);
+                }
+            }
+        }
+        if let Some(patch) = &prepared.patch
+            && !cache.get(&surface_id).is_some_and(|entry| {
+                !entry.needs_full && patch.image.ptr_eq(&Rc::downgrade(&entry.image))
+            })
         {
             return Err(PixelDrawResult::Rejected);
         }
@@ -1137,6 +1283,7 @@ impl MetalRenderer {
                 textures: TextureVersions::new(),
                 buffer_id: buffer_id.clone(),
                 alpha,
+                needs_full: true,
                 image: Rc::new(CachedImage {
                     width: tex_w,
                     height: tex_h,
@@ -1147,103 +1294,123 @@ impl MetalRenderer {
             .textures
             .current()
             .is_some_and(|texture| texture.width == tex_w && texture.height == tex_h);
-        let damage = prepared.damage;
         let same_format = entry.image.format == prepared.format;
-        if !same_size || !same_format || damage.is_some() {
-            let previous = entry
+        let keep_history = same_size && same_format && !entry.needs_full;
+        let previous = entry
+            .textures
+            .current()
+            .map(|texture| texture.reservation.clone());
+        let compatible = |texture: &TextureResource| {
+            texture.width == tex_w
+                && texture.height == tex_h
+                && prepared
+                    .patch
+                    .as_ref()
+                    .is_none_or(|patch| patch.matches(texture))
+        };
+        let result = match &upload {
+            PixelUpload::Shared(_) => entry
                 .textures
-                .current()
-                .map(|texture| texture.reservation.clone());
-            let result = entry.textures.update_matching(
-                |texture| texture.width == tex_w && texture.height == tex_h,
-                |idle, is_current| {
-                    let same_size = idle
-                        .is_some_and(|texture| texture.width == tex_w && texture.height == tex_h);
-                    // Idle alternates contain an older image (or old dimensions).
-                    let upload = texture_upload_damage(
-                        is_current,
-                        same_size && same_format,
-                        damage,
-                        tex_w,
-                        tex_h,
-                    )?;
-                    let byte_offset = (upload.y as usize)
-                        .checked_mul(bytes_per_row)?
-                        .checked_add((upload.x as usize).checked_mul(4)?)?;
-                    let region = MTLRegion {
-                        origin: MTLOrigin {
-                            x: upload.x as usize,
-                            y: upload.y as usize,
-                            z: 0,
-                        },
-                        size: MTLSize {
-                            width: upload.width as usize,
-                            height: upload.height as usize,
-                            depth: 1,
-                        },
-                    };
-                    let (texture, reservation) = if same_size {
-                        let idle = idle.unwrap();
-                        (idle.texture.clone(), idle.reservation.clone())
-                    } else {
-                        let resource = prepared.resource?;
-                        (resource.texture, resource.reservation)
-                    };
-                    // Excludes ALL encoded/submitted GPU readers of this storage.
-                    unsafe {
-                        texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                            region,
-                            0,
-                            NonNull::new_unchecked(pixels.as_ptr().add(byte_offset) as *mut _),
-                            bytes_per_row,
-                        );
+                .publish_separate(prepared.resource.ok_or(PixelDrawResult::Rejected)?),
+            PixelUpload::Staged(snapshot) => {
+                entry.textures.update_matching(compatible, |idle, _| {
+                    let (texture, reservation, linear) =
+                        if let Some(slot) = idle.filter(|v| compatible(v)) {
+                            (
+                                slot.texture.clone(),
+                                slot.reservation.clone(),
+                                slot.linear.clone(),
+                            )
+                        } else {
+                            // Compact snapshots never own an allocation and cannot
+                            // accidentally initialize a different or a newly idle slot.
+                            if prepared.patch.is_some() {
+                                return None;
+                            }
+                            let resource = prepared.resource?;
+                            (resource.texture, resource.reservation, resource.linear)
+                        };
+                    // update_matching excludes ALL encoded/submitted GPU readers.
+                    for (upload, pixels, pitch) in snapshot
+                        .regions()
+                        .flat_map(|(rect, bytes, pitch)| staged_regions(rect, bytes, pitch))
+                    {
+                        let region = MTLRegion {
+                            origin: MTLOrigin {
+                                x: upload.x as usize,
+                                y: upload.y as usize,
+                                z: 0,
+                            },
+                            size: MTLSize {
+                                width: upload.width as usize,
+                                height: upload.height as usize,
+                                depth: 1,
+                            },
+                        };
+                        unsafe {
+                            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                                region,
+                                0,
+                                NonNull::new_unchecked(pixels.as_ptr() as *mut _),
+                                pitch,
+                            );
+                        }
                     }
                     Some(TextureResource {
                         texture,
                         width: tex_w,
                         height: tex_h,
                         reservation,
+                        linear,
+                        missing: Cell::new(DamagePlan::default()),
                     })
-                },
-            );
-            if let Err(error) = result {
-                if entry.textures.current().is_none() {
-                    cache.remove(&surface_id);
+                })
+            }
+        };
+        if let Err(error) = result {
+            if entry.textures.current().is_none() {
+                cache.remove(&surface_id);
+            }
+            return Err(match error {
+                UpdateError::Busy => {
+                    self.frame_gate.defer_redraw();
+                    PixelDrawResult::Deferred
                 }
-                return Err(match error {
-                    UpdateError::Busy => {
-                        self.frame_gate.defer_redraw();
-                        PixelDrawResult::Deferred
-                    }
-                    UpdateError::Rejected => PixelDrawResult::Rejected,
-                });
-            }
-            let current = &entry.textures.current().unwrap().reservation;
-            current.set_retired(false);
-            if let Some(previous) = previous
-                && !Arc::ptr_eq(&previous, current)
-            {
-                previous.set_retired(true);
-            }
-            // Pair retirement with trimming: a completion racing retirement is
-            // either seen here or requests maintenance. Keep just one compatible spare.
-            entry
-                .textures
-                .retain_idle_spare(|texture| texture.width == tex_w && texture.height == tex_h);
-            entry.image = Rc::new(CachedImage {
-                width: tex_w,
-                height: tex_h,
-                format: prepared.format,
+                UpdateError::Rejected => PixelDrawResult::Rejected,
             });
+        }
+        let current = &entry.textures.current().unwrap().reservation;
+        current.set_retired(false);
+        if let Some(previous) = previous
+            && !Arc::ptr_eq(&previous, current)
+        {
+            previous.set_retired(true);
+        }
+        entry.textures.finish_upload(prepared.damage, keep_history);
+        entry.image = Rc::new(CachedImage {
+            width: tex_w,
+            height: tex_h,
+            format: prepared.format,
+        });
+        entry.needs_full = false;
+        match upload {
+            PixelUpload::Staged(snapshot) => upload::record_upload(&snapshot),
+            PixelUpload::Shared(_) => upload::record_shared(tex_w, tex_h),
         }
         entry.buffer_id = buffer_id;
         entry.alpha = alpha;
         self.allocation_warning.set(false);
-        // Default command buffers retain encoded Metal textures through completion;
-        // this CPU-only fence additionally prevents replaceRegion while they are read.
         entry.textures.mark_read(frame);
         frame.retain_reservation(&entry.textures.current().unwrap().reservation);
         Ok(entry.textures.current().unwrap().texture.clone())
+    }
+
+    /// After a rejected commit the next client's damage is no longer relative
+    /// to our cached image. Keep the old pixels visible until a full replacement.
+    pub(crate) fn invalidate_damage(&self, id: &ObjectId) {
+        if let Some(entry) = self.texture_cache.borrow_mut().get_mut(id) {
+            entry.needs_full = true;
+        }
     }
 }
 
@@ -1257,10 +1424,33 @@ fn valid_pixel_range(width: i32, height: i32, bytes_per_row: usize, len: usize) 
         .checked_sub(1)
         .and_then(|rows| rows.checked_mul(bytes_per_row))
         .and_then(|prefix| prefix.checked_add(row_bytes?));
-    width > 0
-        && height > 0
+    valid_texture_extent(width, height)
         && row_bytes.is_some_and(|row_bytes| bytes_per_row >= row_bytes)
-        && required.is_some_and(|required| len >= required)
+        && required.is_some_and(|required| required <= MAX_UPLOAD_BYTES && len >= required)
+}
+
+// The whole snapshot has already been validated. A legal SHM stride can be
+// odd or larger than a Metal row. In that case pass just the active row bytes.
+fn staged_regions(
+    rect: BufferDamage,
+    pixels: &[u8],
+    pitch: usize,
+) -> impl Iterator<Item = (BufferDamage, &[u8], usize)> {
+    let split = !pitch.is_multiple_of(4) || pitch > MAX_TEXTURE_SIDE as usize * 4;
+    let count = if split { rect.height } else { 1 };
+    (0..count).map(move |row| {
+        if !split {
+            return (rect, pixels, pitch);
+        }
+        let offset = row as usize * pitch;
+        let bytes = rect.width as usize * 4;
+        let line = BufferDamage {
+            y: rect.y + row,
+            height: 1,
+            ..rect
+        };
+        (line, &pixels[offset..offset + bytes], bytes)
+    })
 }
 
 fn texture_admission_result(
@@ -1310,57 +1500,13 @@ fn texture_reservation_bytes(layout: MTLSizeAndAlign, width: i32, height: i32) -
         .map(|bytes| bytes / align * align)
 }
 
-fn texture_upload_damage(
-    is_current: bool,
-    same_size: bool,
-    damage: Option<BufferDamage>,
-    width: i32,
-    height: i32,
-) -> Option<BufferDamage> {
-    if is_current && same_size {
-        damage
-    } else {
-        Some(BufferDamage {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        })
-    }
-}
-
-fn coalesce_damage(damage: &[BufferDamage], width: i32, height: i32) -> Option<BufferDamage> {
-    let mut bounds: Option<(i32, i32, i32, i32)> = None;
-    for rect in damage {
-        let x1 = rect.x.clamp(0, width);
-        let y1 = rect.y.clamp(0, height);
-        let x2 = rect.x.saturating_add(rect.width).clamp(0, width);
-        let y2 = rect.y.saturating_add(rect.height).clamp(0, height);
-        if x2 <= x1 || y2 <= y1 {
-            continue;
-        }
-        bounds = Some(match bounds {
-            Some((left, top, right, bottom)) => {
-                (left.min(x1), top.min(y1), right.max(x2), bottom.max(y2))
-            }
-            None => (x1, y1, x2, y2),
-        });
-    }
-    bounds.map(|(x1, y1, x2, y2)| BufferDamage {
-        x: x1,
-        y: y1,
-        width: x2 - x1,
-        height: y2 - y1,
-    })
-}
-
 #[cfg(test)]
 #[path = "render_metal_tests.rs"]
 mod headless_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{BufferDamage, TextureAlpha, coalesce_damage, texture_upload_damage};
+    use super::{BufferDamage, DamagePlan, TextureAlpha, coalesce_damage};
 
     #[test]
     fn empty_damage_routes_without_snapshot_only_for_the_same_image_layout() {
@@ -1395,7 +1541,8 @@ mod tests {
                 width,
                 height,
                 format,
-                damage,
+                damage: DamagePlan::build(damage.as_slice(), width, height),
+                patch: None,
                 resource: None,
                 cached_image: cached
                     .and_then(|image| image.preflight(width, height, format, damage)),
@@ -1458,7 +1605,8 @@ mod tests {
             width: 2,
             height: 3,
             format: Format::Argb8888,
-            damage: None,
+            damage: DamagePlan::default(),
+            patch: None,
             resource: None,
             cached_image: image.preflight(2, 3, Format::Argb8888, None),
         };
@@ -1564,6 +1712,45 @@ mod tests {
     }
 
     #[test]
+    fn texture_extent_limits_axes_independently_of_the_pixel_budget() {
+        use super::valid_texture_extent;
+        assert!(valid_texture_extent(16_384, 4096));
+        assert!(valid_texture_extent(4096, 16_384));
+        assert!(!valid_texture_extent(16_384, 4097));
+        for side in [-1, 0, 16_385, i32::MAX] {
+            assert!(!valid_texture_extent(1, side));
+            assert!(!valid_texture_extent(side, 1));
+        }
+    }
+
+    #[test]
+    fn staged_regions_keep_normal_batches_and_skip_non_pixel_padding() {
+        let rect = BufferDamage {
+            x: 3,
+            y: 5,
+            width: 2,
+            height: 2,
+        };
+        let bytes = [0x11; 24];
+        let mut normal = super::staged_regions(rect, &bytes, 16);
+        assert_eq!(normal.next(), Some((rect, bytes.as_slice(), 16)));
+        assert!(normal.next().is_none());
+        for pitch in [11, 65_540] {
+            let mut pixels = vec![0xcc; pitch + 8];
+            pixels[..8].fill(1);
+            pixels[pitch..].fill(2);
+            let mut rows = super::staged_regions(rect, &pixels, pitch);
+            for i in 0..2 {
+                let (part, data, stride) = rows.next().unwrap();
+                assert_eq!((part.x, part.y, part.width, part.height), (3, 5 + i, 2, 1));
+                assert_eq!(stride, 8);
+                assert_eq!(data, &[1 + i as u8; 8]);
+            }
+            assert!(rows.next().is_none());
+        }
+    }
+
+    #[test]
     fn upload_range_validation_remains_checked_before_any_cpu_write() {
         use super::valid_pixel_range;
         assert!(valid_pixel_range(2, 2, 16, 24));
@@ -1603,33 +1790,32 @@ mod tests {
     }
 
     #[test]
-    fn alternate_or_resized_slots_require_full_upload_even_with_empty_damage() {
-        let damage = BufferDamage {
+    fn missing_history_on_spare_cannot_be_lost_to_a_later_increment() {
+        let a = BufferDamage {
             x: 1,
             y: 2,
             width: 3,
             height: 4,
         };
-        let full = BufferDamage {
-            x: 0,
-            y: 0,
-            width: 20,
-            height: 30,
+        let b = BufferDamage {
+            x: 18,
+            y: 25,
+            width: 2,
+            height: 2,
         };
+        let aa = DamagePlan::build(&[a], 20, 30);
+        let bb = DamagePlan::build(&[b], 20, 30);
+        let all = DamagePlan::full(20, 30);
+        assert_eq!(all.plus(aa, 20, 30), all);
+        assert_eq!(aa.plus(all, 20, 30), all);
+        assert_eq!(aa.plus(DamagePlan::default(), 20, 30), aa);
+        let both = aa.plus(bb, 20, 30);
         assert_eq!(
-            texture_upload_damage(true, true, Some(damage), 20, 30),
-            Some(damage)
+            coalesce_damage(both.regions(), 20, 30),
+            coalesce_damage(&[a, b], 20, 30)
         );
-        assert_eq!(texture_upload_damage(true, true, None, 20, 30), None);
-        for (current, same_size) in [(false, false), (false, true), (true, false)] {
-            assert_eq!(
-                texture_upload_damage(current, same_size, Some(damage), 20, 30),
-                Some(full)
-            );
-            assert_eq!(
-                texture_upload_damage(current, same_size, None, 20, 30),
-                Some(full)
-            );
+        if cocoa_way_kernels::engine() != "rust" {
+            assert_eq!(both.packed_len(20, 30), Some(64));
         }
     }
 
@@ -1658,6 +1844,50 @@ mod tests {
                 height: 80,
             })
         );
+    }
+
+    #[test]
+    fn clipping_and_batch_overflow_preserve_every_changed_pixel() {
+        let mut rects: Vec<_> = (0..64)
+            .map(|i| BufferDamage {
+                x: (i % 8) * 27,
+                y: (i / 8) * 30,
+                width: 2,
+                height: 2,
+            })
+            .collect();
+        rects[61] = BufferDamage {
+            x: 239,
+            y: 240,
+            width: i32::MAX,
+            height: i32::MAX,
+        };
+        rects[62] = BufferDamage {
+            x: i32::MIN,
+            y: 0,
+            width: i32::MAX,
+            height: 42,
+        };
+        rects[63] = BufferDamage {
+            x: 5,
+            y: 7,
+            width: -100,
+            height: 4,
+        };
+        for n in [0, 1, 7, 8, 9, 24, 64] {
+            let plan = DamagePlan::build(&rects[..n], 257, 263);
+            assert!(plan.packed_len(257, 263).unwrap() <= 257 * 263 * 4);
+            for r in &rects[..n] {
+                if let Some(clipped) = coalesce_damage(&[*r], 257, 263) {
+                    assert!(plan.regions().iter().any(|slot| {
+                        slot.x <= clipped.x
+                            && slot.y <= clipped.y
+                            && slot.x + slot.width >= clipped.x + clipped.width
+                            && slot.y + slot.height >= clipped.y + clipped.height
+                    }));
+                }
+            }
+        }
     }
 
     #[test]

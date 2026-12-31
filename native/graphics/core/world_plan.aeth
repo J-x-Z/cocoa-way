@@ -1,0 +1,53 @@
+// Local frozen ranges. No allocation, platform handles or I/O.
+#![no_std]
+
+struct Run { first:u32, count:u32, material:u32 }
+
+#[no_mangle]
+pub fn cw_world_plan_v1(original:*Run, run_count:u32, index_count:u32, texture_count:u32,
+                        offsets:*u32, offset_capacity:u32, compact:*Run, compact_capacity:u32)->u32 {
+    if run_count==0 || index_count%3!=0 || run_count>index_count/3 || texture_count==0 ||
+       offset_capacity<=run_count || compact_capacity==0 {return 0;}
+
+    let src:u64=original as u64;
+    let dst:u64=offsets as u64;
+    let out:u64=compact as u64;
+    if src==0 || dst==0 || out==0 || ((src|dst|out)&3)!=0 {return 0;}
+    let src_end:u64=src+(run_count as u64)*12;
+    let dst_end:u64=dst+((run_count as u64)+1)*4;
+    let out_end:u64=out+(compact_capacity as u64)*12;
+    if src_end<src || dst_end<dst || out_end<out ||
+       (src<dst_end && dst<src_end) || (src<out_end && out<src_end) ||
+       (dst<out_end && out<dst_end) {return 0;}
+
+    let mut i:u32=0;
+    let mut end:u32=0;
+    let mut visible:u32=0;
+    let mut group:u32=0;
+    let mut start:u32=0;
+    let mut material:u32=0;
+    while i<run_count {
+        let r:Run=original[i];
+        if r.count==0 || r.count%3!=0 || r.first%3!=0 || r.first<end ||
+           r.first>index_count || r.count>index_count-r.first || r.material>=texture_count {
+            return 0;
+        }
+        // Merge in the destination only. Keep one copy offset per source range,
+        // even when the next material is identical across a gap in the IB.
+        if i!=0 && r.material!=material {
+            if group+1>=compact_capacity {return 0;}
+            compact[group]=Run {first:start, count:visible-start, material:material};
+            group+=1;
+            start=visible;
+        }
+        material=r.material;
+        offsets[i]=visible;
+        end=r.first+r.count;
+        // Ordered, disjoint source spans imply visible <= end <= index_count.
+        visible+=r.count;
+        i+=1;
+    }
+    compact[group]=Run {first:start, count:visible-start, material:material};
+    offsets[run_count]=visible;
+    group+1
+}

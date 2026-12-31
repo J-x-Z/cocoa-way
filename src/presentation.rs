@@ -642,7 +642,6 @@ fn render_surface_tree(
             let damage = std::mem::take(&mut current.damage);
             match buffer_assignment {
                 Some(BufferAssignment::NewBuffer(buffer)) => {
-                    let buffer_scale = current.buffer_scale.max(1);
                     let buffer_id = buffer.id();
                     // Read immutable protocol metadata only. Do not touch client
                     // pixels or invoke Metal while Smithay's SIGBUS guard is active.
@@ -650,20 +649,13 @@ fn render_surface_tree(
                         .ok_or(PixelDrawResult::Rejected)
                         .and_then(|data| {
                             let (width, height) = (data.width, data.height);
-                            let buffer_damage = buffer_damage_rects(
-                                &damage,
-                                width,
-                                height,
-                                buffer_scale,
-                                current.buffer_transform,
-                                mapping.viewport.src.is_some() || mapping.viewport.dst.is_some(),
-                            );
                             let Some(geometry) = mapping.geometry((width, height), scale) else {
                                 log::warn!(
                                     "Invalid committed surface/viewport geometry for {surface_id:?}"
                                 );
                                 return Err(PixelDrawResult::Rejected);
                             };
+                            let buffer_damage = buffer_damage_rects(&damage, width, height);
                             renderer
                                 .preflight_pixels(
                                     &surface_id,
@@ -687,28 +679,21 @@ fn render_surface_tree(
                                 )
                             },
                             |prepared| {
-                                // Reads still use the owned, SIGBUS-guarded snapshotter.
-                                crate::render::with_buffer_pixels(
+                                renderer.draw_prepared_shm(
+                                    prepared,
+                                    surface_id.clone(),
+                                    buffer_id.clone(),
+                                    x,
+                                    y,
+                                    geometry,
                                     &buffer,
-                                    |width, height, bytes_per_row, pixels, alpha| {
-                                        renderer.draw_prepared_pixels(
-                                            prepared,
-                                            surface_id.clone(),
-                                            buffer_id.clone(),
-                                            x,
-                                            y,
-                                            geometry,
-                                            width,
-                                            height,
-                                            bytes_per_row,
-                                            pixels,
-                                            alpha,
-                                        )
-                                    },
                                 )
                             },
                         )
                     });
+                    if result == PixelDrawResult::Rejected {
+                        renderer.invalidate_damage(&surface_id);
+                    }
                     rendered += finish_buffer_upload(
                         current,
                         buffer,
@@ -760,8 +745,8 @@ fn finish_buffer_upload(
 
     match result {
         PixelDrawResult::Deferred => {
-            // The surface lock prevents a newer commit while we restore this
-            // assignment and its original (not buffer-converted) damage.
+            // Restore the exact committed damage, not a clipped upload plan.
+            // Later commits can append damage without remapping these entries.
             current.buffer = Some(BufferAssignment::NewBuffer(buffer));
             current.damage = damage;
             let _ = draw_cached();
@@ -782,42 +767,99 @@ fn finish_buffer_upload(
     }
 }
 
+/// Smithay accumulates damage but replaces mapping state when commits merge,
+/// including synchronized child commits before the parent is applied. Normalize
+/// only pending metadata here; do not apply state or inspect the attachment.
+pub(crate) fn install_damage_hook<D: 'static>(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) {
+    use smithay::wayland::{
+        compositor::{Damage, SurfaceAttributes, add_pre_commit_hook, with_states},
+        seat::CURSOR_IMAGE_ROLE,
+        viewporter::ViewportCachedState,
+    };
+
+    add_pre_commit_hook::<D, _>(surface, |_, _, surface| {
+        with_states(surface, |states| {
+            if states.role == Some(CURSOR_IMAGE_ROLE) {
+                return;
+            }
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let pending = attributes.pending();
+            let Some(first) = pending
+                .damage
+                .iter()
+                .position(|d| matches!(d, Damage::Surface(_)))
+            else {
+                return;
+            };
+            let viewport = *states.cached_state.get::<ViewportCachedState>().pending();
+            normalize_damage(
+                &mut pending.damage[first..],
+                pending.buffer_scale,
+                pending.buffer_transform,
+                viewport.src.is_some() || viewport.dst.is_some(),
+            );
+        });
+    });
+}
+
+fn normalize_damage(
+    damage: &mut [smithay::wayland::compositor::Damage],
+    scale: i32,
+    transform: smithay::reexports::wayland_server::protocol::wl_output::Transform,
+    has_viewport: bool,
+) {
+    use smithay::reexports::wayland_server::protocol::wl_output::Transform;
+    use smithay::utils::Rectangle;
+    use smithay::wayland::compositor::Damage;
+
+    // Without a validated buffer extent these mappings need full coverage.
+    // Keep them surface-relative as a marker, never reinterpret them later.
+    if scale <= 0 || transform != Transform::Normal || has_viewport {
+        return;
+    }
+    // Scale endpoints, not origin and size independently: saturating a wide
+    // rectangle with a negative origin can otherwise erase its visible tail.
+    let axis = |origin: i32, length: i32| {
+        let edge = |value: i64| (value * i64::from(scale)).clamp(0, i64::from(i32::MAX)) as i32;
+        let start = edge(i64::from(origin));
+        let end = edge(i64::from(origin) + i64::from(length.max(0)));
+        (start, end - start)
+    };
+    for item in damage {
+        if let Damage::Surface(rect) = item {
+            let (x, w) = axis(rect.loc.x, rect.size.w);
+            let (y, h) = axis(rect.loc.y, rect.size.h);
+            *item = Damage::Buffer(Rectangle::new((x, y).into(), (w, h).into()));
+        }
+    }
+}
+
 fn buffer_damage_rects(
     damage: &[smithay::wayland::compositor::Damage],
     width: i32,
     height: i32,
-    buffer_scale: i32,
-    transform: smithay::reexports::wayland_server::protocol::wl_output::Transform,
-    has_viewport: bool,
 ) -> Vec<crate::metal_renderer::BufferDamage> {
-    use smithay::reexports::wayland_server::protocol::wl_output::Transform;
+    use crate::metal_renderer::BufferDamage;
     use smithay::wayland::compositor::Damage;
 
-    if damage.is_empty() {
-        return Vec::new();
-    }
     damage
         .iter()
         .map(|damage| match damage {
-            Damage::Buffer(rect) => crate::metal_renderer::BufferDamage {
+            Damage::Buffer(rect) => BufferDamage {
                 x: rect.loc.x,
                 y: rect.loc.y,
                 width: rect.size.w,
                 height: rect.size.h,
             },
-            Damage::Surface(_) if transform != Transform::Normal || has_viewport => {
-                crate::metal_renderer::BufferDamage {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                }
-            }
-            Damage::Surface(rect) => crate::metal_renderer::BufferDamage {
-                x: rect.loc.x.saturating_mul(buffer_scale),
-                y: rect.loc.y.saturating_mul(buffer_scale),
-                width: rect.size.w.saturating_mul(buffer_scale),
-                height: rect.size.h.saturating_mul(buffer_scale),
+            // Also covers child state collected by a parent transaction
+            // without an explicit child pre-commit hook in Smithay.
+            Damage::Surface(_) => BufferDamage {
+                x: 0,
+                y: 0,
+                width,
+                height,
             },
         })
         .collect()
@@ -1034,6 +1076,9 @@ mod tests {
         fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
             &client.get_data::<TestClient>().unwrap().0
         }
+        fn new_surface(&mut self, surface: &WlSurface) {
+            super::install_damage_hook::<Self>(surface);
+        }
         fn commit(&mut self, _surface: &WlSurface) {}
     }
 
@@ -1162,7 +1207,9 @@ mod tests {
             body.extend(interface.as_bytes());
             body.push(0);
             body.resize(body.len().next_multiple_of(4), 0);
-            body.extend(1u32.to_ne_bytes());
+            // wl_surface.set_buffer_scale and damage_buffer require v3/v4.
+            let version: u32 = if interface == "wl_compositor" { 4 } else { 1 };
+            body.extend(version.to_ne_bytes());
             body.extend(id.to_ne_bytes());
             self.write_request(registry, 0, &body);
             id
@@ -1719,6 +1766,108 @@ mod tests {
         assert!(rootless_hit(&scene, (50.0, 10.0).into()).is_none());
     }
 
+    fn committed_damage(surface: &WlSurface) -> Vec<(i32, i32, i32, i32)> {
+        compositor::with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            super::buffer_damage_rects(&attributes.current().damage, 200, 100)
+                .into_iter()
+                .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn coalesced_damage_uses_each_commit_scale_including_synchronized_children() {
+        for synchronized in [false, true] {
+            let mut scene = Scene::new();
+            let root = scene.surface((200, 100));
+            let surface = if synchronized {
+                scene.subsurface(&root, (0, 0), (200, 100))
+            } else {
+                root.clone()
+            };
+            let id = surface.id().protocol_id();
+            scene.request(id, 2, &[10, 5, 1, 2]); // damage before the scale request
+            scene.request(id, 9, &[3, 4, 5, 6]); // damage_buffer is already in pixels
+            scene.request(id, 8, &[2]);
+            scene.request(id, 6, &[]);
+            scene.request(id, 8, &[1]);
+            scene.request(id, 2, &[40, 12, 3, 2]);
+            scene.request(id, 6, &[]);
+            scene.sync();
+            if synchronized {
+                assert!(committed_damage(&surface).is_empty());
+                scene.request(root.id().protocol_id(), 6, &[]);
+                scene.sync();
+            }
+            assert_eq!(
+                committed_damage(&surface),
+                [(20, 10, 2, 4), (3, 4, 5, 6), (40, 12, 3, 2)]
+            );
+        }
+    }
+
+    #[test]
+    fn coalesced_damage_keeps_full_coverage_after_transform_or_viewport_reset() {
+        for use_viewport in [false, true] {
+            let mut scene = Scene::new();
+            let surface = scene.surface((200, 100));
+            let id = surface.id().protocol_id();
+            scene.request(id, 2, &[1, 2, 3, 4]);
+            if use_viewport {
+                let viewport = scene.id();
+                scene.request(scene.viewporter, 1, &[viewport, id]);
+                scene.request(viewport, 2, &[80, 40]); // set_destination
+                scene.request(id, 6, &[]);
+                scene.request(viewport, 0, &[]); // unset on next commit
+            } else {
+                scene.request(id, 7, &[1]); // 90 degrees
+                scene.request(id, 6, &[]);
+                scene.request(id, 7, &[0]);
+            }
+            scene.request(id, 2, &[7, 8, 1, 1]);
+            scene.request(id, 6, &[]);
+            scene.sync();
+            assert_eq!(committed_damage(&surface), [(0, 0, 200, 100), (7, 8, 1, 1)]);
+        }
+    }
+
+    #[test]
+    fn cursor_damage_stays_in_the_original_coordinate_space() {
+        let mut scene = Scene::new();
+        let cursor = scene.surface((32, 32));
+        compositor::give_role(&cursor, smithay::wayland::seat::CURSOR_IMAGE_ROLE).unwrap();
+        let id = cursor.id().protocol_id();
+        scene.request(id, 8, &[2]);
+        scene.request(id, 2, &[1, 2, 3, 4]);
+        scene.request(id, 6, &[]);
+        scene.sync();
+        compositor::with_states(&cursor, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let original = Damage::Surface(Rectangle::new((1, 2).into(), (3, 4).into()));
+            assert_eq!(attributes.current().damage, [original]);
+        });
+    }
+
+    fn mapped_damage<const N: usize>(
+        mut damage: [Damage; N],
+        transform: Transform,
+        viewport: bool,
+    ) -> Vec<crate::metal_renderer::BufferDamage> {
+        super::normalize_damage(&mut damage, 2, transform, viewport);
+        super::buffer_damage_rects(&damage, 200, 100)
+    }
+
+    #[test]
+    fn scaled_damage_clips_endpoints_without_losing_a_visible_tail() {
+        let damage = Damage::Surface(Rectangle::new(
+            (-1_073_741_824, 3).into(),
+            (1_073_741_825, 4).into(),
+        ));
+        let rect = mapped_damage([damage], Transform::Normal, false)[0];
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 6, 2, 8));
+    }
+
     #[test]
     fn crop_surface_damage_requires_a_complete_buffer_snapshot() {
         let damage = [Damage::Surface(Rectangle::new(
@@ -1726,7 +1875,7 @@ mod tests {
             (3, 4).into(),
         ))];
         assert_eq!(
-            super::buffer_damage_rects(&damage, 200, 100, 2, Transform::Normal, true),
+            mapped_damage(damage, Transform::Normal, true),
             vec![crate::metal_renderer::BufferDamage {
                 x: 0,
                 y: 0,
@@ -1740,10 +1889,12 @@ mod tests {
     fn buffer_damage_keeps_buffer_coordinates_with_every_transform_and_viewport() {
         use crate::metal_renderer::BufferDamage;
 
-        let damage = [Damage::Buffer(Rectangle::new(
-            (-2, 7).into(),
-            (3, 4).into(),
-        ))];
+        let damage = || {
+            [Damage::Buffer(Rectangle::new(
+                (-2, 7).into(),
+                (3, 4).into(),
+            ))]
+        };
         for transform in [
             Transform::Normal,
             Transform::_90,
@@ -1756,7 +1907,7 @@ mod tests {
         ] {
             for has_viewport in [false, true] {
                 assert_eq!(
-                    super::buffer_damage_rects(&damage, 200, 100, 2, transform, has_viewport),
+                    mapped_damage(damage(), transform, has_viewport),
                     vec![BufferDamage {
                         x: -2,
                         y: 7,
@@ -1765,10 +1916,7 @@ mod tests {
                     }],
                     "{transform:?}, viewport={has_viewport}",
                 );
-                assert!(
-                    super::buffer_damage_rects(&[], 200, 100, 2, transform, has_viewport)
-                        .is_empty()
-                );
+                assert!(mapped_damage([], transform, has_viewport).is_empty());
             }
         }
     }
@@ -1777,10 +1925,12 @@ mod tests {
     fn mixed_damage_only_converts_surface_coordinates() {
         use crate::metal_renderer::BufferDamage;
 
-        let damage = [
-            Damage::Buffer(Rectangle::new((1, 2).into(), (3, 4).into())),
-            Damage::Surface(Rectangle::new((5, 6).into(), (7, 8).into())),
-        ];
+        let damage = || {
+            [
+                Damage::Buffer(Rectangle::new((1, 2).into(), (3, 4).into())),
+                Damage::Surface(Rectangle::new((5, 6).into(), (7, 8).into())),
+            ]
+        };
         let buffer = BufferDamage {
             x: 1,
             y: 2,
@@ -1788,7 +1938,7 @@ mod tests {
             height: 4,
         };
         assert_eq!(
-            super::buffer_damage_rects(&damage, 200, 100, 2, Transform::Normal, false),
+            mapped_damage(damage(), Transform::Normal, false),
             vec![
                 buffer,
                 BufferDamage {
@@ -1805,7 +1955,7 @@ mod tests {
             (Transform::Flipped270, true),
         ] {
             assert_eq!(
-                super::buffer_damage_rects(&damage, 200, 100, 2, transform, viewport),
+                mapped_damage(damage(), transform, viewport),
                 vec![
                     buffer,
                     BufferDamage {

@@ -1,0 +1,524 @@
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_thread.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_thread.rs
+@@ -57,6 +57,8 @@
+     fn note_vm_pause(&mut self, paused: Duration);
+     fn note_dns_changes(&mut self, _changes: u64) {}
+     fn guest_powered_off(&mut self) {}
++    fn next_park(&self, tick: Duration) -> Duration { tick }
++    fn tx_posted(&mut self) {}
+ }
+
+ impl HostService for AgentConsoleHarness {
+@@ -87,6 +89,7 @@
+ pub enum Port {
+     Agent,
+     Clipboard,
++    GpuLab,
+ }
+
+ impl Port {
+@@ -94,6 +97,7 @@
+         match self {
+             Self::Agent => platform.virtio_console_agent_drain_inbound_into(out),
+             Self::Clipboard => platform.virtio_console_clipboard_drain_into(out),
++            Self::GpuLab => platform.gpu_lab_drain(out),
+         }
+     }
+ }
+@@ -244,10 +248,16 @@
+     tick: Duration,
+ ) {
+     raise_qos();
++    let mut blocked = false;
+     loop {
+         // Nothing else on this thread parks (channels are polled with try_recv),
+         // so an unpark is never used up elsewhere.
+-        std::thread::park_timeout(tick);
++        let wait = if blocked { tick } else { harness.next_park(tick) };
++        if wait == Duration::MAX {
++            std::thread::park();
++        } else if !wait.is_zero() {
++            std::thread::park_timeout(wait);
++        }
+         if shared.stop.load(Ordering::Acquire) {
+             if shared.guest_powered_off.load(Ordering::Acquire) {
+                 harness.guest_powered_off();
+@@ -255,7 +265,8 @@
+             return;
+         }
+         // A paused VM takes nothing; the exchange that does brings the next step.
+-        if lock(&shared.tx).len() >= MAX_WAITING_TX {
++        blocked = lock(&shared.tx).len() >= MAX_WAITING_TX;
++        if blocked {
+             continue;
+         }
+         // A guest reply's bytes are in the device already; no vCPU0 exit needed.
+@@ -273,9 +284,17 @@
+         let now = bridgevm_hvf::vm_clock::active_now();
+         let mut queued = Vec::new();
+         harness.advance(now, &mut |bytes| queued.extend_from_slice(bytes));
++        // This build only starts the exclusive GpuLab service. Use the
++        // existing vCPU poll wake for PORT_OPEN(0), never a fake RX record.
++        if bridgevm_hvf::virtio_console::GPU_INPUT_FAILED.load(Ordering::Acquire) {
++            shared.ring_waiting.store(true, Ordering::Release);
++            wake();
++            return;
++        }
+         let sending = !queued.is_empty();
+         if sending {
+             lock(&shared.tx).append(&mut queued);
++            harness.tx_posted();
+         }
+         // vCPU0 exchanges on a wake: to send, and to drain the device a full
+         // `rx` held back.
+@@ -345,6 +364,7 @@
+         match self.2 {
+             Port::Agent => self.0.virtio_console_agent_send(bytes, &mut *self.1),
+             Port::Clipboard => self.0.virtio_console_clipboard_send(bytes, &mut *self.1),
++            Port::GpuLab => self.0.gpu_lab_send(bytes, &mut *self.1),
+         }
+     }
+     fn dns_server_changes(&self) -> Option<u64> {
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_wake.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console/service_wake.rs
+@@ -1,6 +1,6 @@
+ //! Host-driven vCPU0 wakes: a periodic ticker, and the agent service's wakes.
+
+-use super::service_thread::{HostService, Port, ServiceSlot, ServiceThread};
++use super::service_thread::{Port, ServiceSlot, ServiceThread};
+ use super::*;
+
+ /// vCPU0's wakes for host-driven work. The probe's main loop blocks inside
+@@ -18,10 +18,7 @@
+ pub struct ServiceWake {
+     pub(crate) fired: Arc<AtomicBool>,
+     pub(crate) started: bool,
+-    agent_started: bool,
+-    /// The current boot's agent service thread, for the ctl watcher.
+     service: Arc<ServiceSlot>,
+-    clipboard: Arc<ServiceSlot>,
+ }
+
+ impl ServiceWake {
+@@ -29,9 +26,7 @@
+         Self {
+             fired: Arc::new(AtomicBool::new(false)),
+             started: false,
+-            agent_started: false,
+             service: Arc::default(),
+-            clipboard: Arc::default(),
+         }
+     }
+     /// Idempotently start the ticker thread. Runs for the probe's lifetime
+@@ -52,24 +47,18 @@
+             unsafe { hv_vcpus_exit(&v, 1) };
+         });
+     }
+-    /// This boot's agent service thread, on `platform`. The guest-reply hook
+-    /// and the ctl watcher are installed once, for the probe's lifetime.
+-    pub fn spawn_service(
++    /// One cold session. No agent control watcher or clipboard service.
++    pub fn spawn_close(
+         &mut self,
+         vcpu: HvVcpuT,
+-        harness: impl HostService,
++        harness: super::GpuLab,
+         platform: &Arc<std::sync::Mutex<VirtPlatform>>,
+-        port: Port,
+     ) -> ServiceThread {
+-        if !std::mem::replace(&mut self.agent_started, true) {
+-            super::ctl_wake::start(&self.service, &self.clipboard);
+-        }
++        let service = Arc::clone(&self.service);
++        assert!(bridgevm_hvf::virtio_console::GPU_INBOUND_HOOK
++            .set(Box::new(move || super::ctl_wake::guest_replied(&service))).is_ok());
+         let fired = Arc::clone(&self.fired);
+-        let slot = match port {
+-            Port::Agent => &self.service,
+-            Port::Clipboard => &self.clipboard,
+-        };
+-        ServiceThread::spawn(harness, Arc::clone(platform), port, slot, move || {
++        ServiceThread::spawn(harness, Arc::clone(platform), Port::GpuLab, &self.service, move || {
+             super::ctl_wake::request_wake(vcpu, &fired);
+         })
+     }
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/agent_console.rs
+@@ -95,6 +95,9 @@
+ mod service_queue;
+ #[path = "agent_console/ctl_wake.rs"]
+ mod ctl_wake;
++#[path = "agent_console/gpu_lab.rs"]
++mod gpu_lab;
++pub use gpu_lab::GpuLab;
+ #[path = "agent_console/service_thread.rs"]
+ mod service_thread;
+ #[path = "agent_console/service_wake.rs"]
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime/generation_start.rs
+@@ -4,7 +4,7 @@
+ use super::{
+     input_control_wake, BootAutomation, BootGeneration, Probe,
+ };
+-use crate::agent_console::{Port, QemuGuestAgent, SpiceClipboard};
++use bridgevm_hvf::virtio_console as vc;
+ use crate::*;
+
+ impl BootGeneration {
+@@ -63,18 +63,12 @@
+         pointer_deadline_wake: input_control_wake::PointerDeadlineWake,
+     ) -> Self {
+         let vcpu = probe.vcpu;
+-        let scripted_input = ScriptedInput::from_env();
++        let scripted_input = None;
+         let ramfb_sample_loop = RamfbSampleLoop::from_env();
+         let live_display_exporter = LiveDisplayExporter::from_env();
+         let setup_input_host_wake = SetupInputHostWake::new();
+-        // On VM time, like the service's ticks: its timeouts leave VM pauses out.
+-        let boot_started = bridgevm_hvf::vm_clock::active_now();
+         let services = &mut *probe.services;
+-        let agent_harness = AgentConsoleHarness::from_env(boot_started).map(|mut harness| {
+-            harness.share_agent_survives_battery(&services.agent_survives_battery);
+-            harness
+-        });
+-        let gate = AutomationGate::new(scripted_input.is_some());
++        let gate = AutomationGate::new(false);
+         // Host-driven vCPU0 work with no wake of its own: without a steady
+         // waker the main loop sleeps in hv_vcpu_run while the desktop idles
+         // (ServiceWake). So it does for a guest halted at a KD breakpoint,
+@@ -87,19 +81,15 @@
+             services.agent_service_wake.ensure_started(vcpu, interval);
+         }
+         let wake = &mut services.agent_service_wake;
+-        // The agent notes the control file's end before the clipboard reads the
+-        // file, and neither runs yet: no switch falls between them.
+-        let linux = probe.config.qemu_guest_agent.then(|| {
+-            (QemuGuestAgent::from_env(probe.config.suspended().is_some()), SpiceClipboard::from_env())
+-        });
+-        let (linux_agent, clipboard) = linux.map_or((None, None), |(agent, clipboard)| (agent, Some(clipboard)));
+-        let agent_console = if probe.config.qemu_guest_agent {
+-            linux_agent.map(|agent| wake.spawn_service(vcpu, agent, probe.platform, Port::Agent))
+-        } else {
+-            agent_harness.map(|harness| wake.spawn_service(vcpu, harness, probe.platform, Port::Agent))
+-        };
+-        let clipboard = clipboard
+-            .map(|clipboard| wake.spawn_service(vcpu, clipboard, probe.platform, Port::Clipboard));
++        // Reuse only the existing lifecycle slot (exchange, pause, stop).
++        // No BridgeVM agent is constructed and no port is shared with it.
++        let close = crate::agent_console::GpuLab::new(vc::GPU_PORT_ID, vc::GPU_PORT_NAME,
++            vc::MAX_CONTROL_MESSAGE_LEN, vc::QUEUE_GPU_RX, vc::QUEUE_GPU_TX)
++            .expect("CWNC requires a fresh session and fixed console layout");
++        probe.platform.lock().unwrap().enable_gpu_lab();
++        let agent_console = Some(wake.spawn_close(vcpu, close, probe.platform));
++        let clipboard = None;
++        eprintln!("CWNC_PORT id=3 rx=8 tx=9 name=org.cocoaway.gpu.lab.v1");
+         services.input_control_wake.ensure_started(vcpu, &mut services.live_input);
+         // A finished NVMe flush completes at the next pre-run drain: run one now.
+         // (vCPU0's live handle; the call only asks it to leave hv_vcpu_run.)
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/probe_runtime.rs
+@@ -50,6 +50,11 @@
+ /// None, with the reason in a line, when one of them can't be had.
+ fn prepare() -> Option<(ProbeConfig, RuntimeLease, Tpm)> {
+     let mut config = ProbeConfig::from_env();
++    if !config.platform_cfg.devices.virtio_console_present || config.qemu_guest_agent
++        || config.suspended().is_some() || config.linux_share.is_some() {
++        eprintln!("CWNC_REJECT dedicated cold console required");
++        return None;
++    }
+     let lease = acquire(&mut config.media)
+         .map_err(|error| {
+             eprintln!("media ownership/selection refused before VM creation: {error}")
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe.rs
+@@ -123,7 +123,6 @@
+ mod hda_coreaudio;
+ #[path = "hvf_gic_boot_probe/vcpu_latency.rs"]
+ mod vcpu_latency;
+-use agent_console::AgentConsoleHarness;
+ use live_display_export::LiveDisplayExporter;
+ use live_display_export::RamfbDisplayThread;
+ use ramfb_sample_loop::RamfbSampleLoop;
+@@ -166,6 +165,10 @@
+ use platform_lock_holds::HoldSite;
+
+ fn main() -> ExitCode {
++    if !crate::agent_console::GpuLab::adopt() {
++        eprintln!("CWNC_REJECT private endpoint required");
++        return ExitCode::FAILURE;
++    }
+     open_file_limit::raise();
+     probe_runtime::run()
+ }
+--- a/crates/bridgevm-hvf/src/pcie/endpoint_ids.rs
++++ b/crates/bridgevm-hvf/src/pcie/endpoint_ids.rs
+@@ -280,7 +280,7 @@
+ pub const VIRTIO_CONSOLE_MSIX_CAP_OFFSET: u8 = 0x84;
+
+ /// One vector per virtio-console queue.
+-pub const VIRTIO_CONSOLE_MSIX_VECTOR_COUNT: u16 = 6;
++pub const VIRTIO_CONSOLE_MSIX_VECTOR_COUNT: u16 = 11;
+
+ /// Offset of the virtio-console MSI-X table in BAR1.
+ pub const VIRTIO_CONSOLE_MSIX_TABLE_OFFSET: u32 = 0x0000;
+--- a/crates/bridgevm-hvf/src/platform_virt/console_device.rs
++++ b/crates/bridgevm-hvf/src/platform_virt/console_device.rs
+@@ -6,6 +6,21 @@
+ use crate::virtio_console::VirtioPciConsole;
+
+ impl VirtPlatform {
++    pub fn enable_gpu_lab(&mut self) {
++        let dev = self.virtio_console.as_mut().expect("CWNC requires virtio-console");
++        assert!(!dev.console.clipboard_port);
++        dev.console.gpu.enabled = true;
++    }
++
++    pub fn gpu_lab_drain(&mut self, out: &mut Vec<u8>) {
++        self.virtio_console.as_mut().unwrap().console.gpu.drain(out);
++    }
++
++    pub fn gpu_lab_send(&mut self, bytes: &[u8], mem: &mut dyn GuestMemoryMut) {
++        self.virtio_console.as_mut().unwrap().console.gpu.send(bytes);
++        self.poll_virtio_console(mem);
++    }
++
+     /// Not part of the device config: a suspended VM's file compares that text.
+     pub fn set_linux_guest(&mut self) {
+         if let Some(dev) = self.virtio_console.as_mut() {
+--- a/crates/bridgevm-hvf/src/virtio_console/agent_data_path.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/agent_data_path.rs
+@@ -74,6 +74,7 @@
+         mem: &mut dyn GuestMemoryMut,
+     ) -> bool {
+         let clipboard = queue_index == QUEUE_CLIPBOARD_TX;
++        let gpu = queue_index == QUEUE_GPU_TX;
+         let queue = self.pci.queues[queue_index];
+         if !queue.ready || queue.size == 0 || queue.desc == 0 {
+             return false;
+@@ -86,7 +87,9 @@
+         let mut descs = std::mem::take(&mut self.descriptor_scratch);
+         let mut bytes = std::mem::take(&mut self.read_scratch);
+         for _ in 0..pending_entries(queue.last_avail_idx, avail_idx, queue.size) {
+-            let waiting = if clipboard {
++            let waiting = if gpu {
++                &self.gpu.inbound
++            } else if clipboard {
+                 &self.clipboard_inbound
+             } else {
+                 &self.host_inbound
+@@ -105,9 +108,11 @@
+                 head,
+                 &mut descs,
+                 &mut bytes,
+-                MAX_AGENT_MESSAGE_LEN,
++                if gpu { 64 } else { MAX_AGENT_MESSAGE_LEN },
+             ) {
+-                if clipboard {
++                if gpu {
++                    self.gpu.write(&bytes);
++                } else if clipboard {
+                     self.clipboard_write(&bytes);
+                 } else {
+                     // Any guest TX proves vioser latched HostConnected (its
+@@ -118,6 +123,8 @@
+                     }
+                     self.host_inbound.extend_from_slice(&bytes);
+                 }
++            } else if gpu {
++                self.gpu.reject();
+             } else {
+                 self.agent_tx_dropped += 1;
+                 let dropped = self.agent_tx_dropped;
+@@ -143,7 +150,9 @@
+         bytes.clear();
+         self.descriptor_scratch = descs;
+         self.read_scratch = bytes;
+-        if progressed {
++        if progressed && gpu {
++            self.gpu.notify();
++        } else if progressed {
+             notify_inbound(&self.host_inbound, &self.clipboard_inbound);
+         }
+         progressed
+--- a/crates/bridgevm-hvf/src/virtio_console/control_plane.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/control_plane.rs
+@@ -65,7 +65,11 @@
+         match control.event {
+             VIRTIO_CONSOLE_DEVICE_READY if control.value == 1 => {
+                 self.enqueue_control(Control::new(0, VIRTIO_CONSOLE_DEVICE_ADD, 0));
+-                self.enqueue_control(Control::new(1, VIRTIO_CONSOLE_DEVICE_ADD, 0));
++                if self.gpu.enabled {
++                    self.enqueue_control(Control::new(GPU_PORT_ID, VIRTIO_CONSOLE_DEVICE_ADD, 0));
++                } else {
++                    self.enqueue_control(Control::new(1, VIRTIO_CONSOLE_DEVICE_ADD, 0));
++                }
+                 if self.clipboard_port {
+                     self.enqueue_control(Control::new(
+                         CLIPBOARD_PORT_ID,
+@@ -78,7 +82,10 @@
+                 if let Some(port) = self.ports.get_mut(control.id as usize) {
+                     port.ready = true;
+                 }
+-                if control.id == AGENT_PORT_ID {
++                if control.id == GPU_PORT_ID && self.gpu.enabled {
++                    self.gpu_ready();
++                }
++                if control.id == AGENT_PORT_ID && !self.gpu.enabled {
+                     self.enqueue_control(PendingControlMessage::port_name(
+                         AGENT_PORT_ID,
+                         self.port_name,
+@@ -98,6 +105,9 @@
+             VIRTIO_CONSOLE_PORT_OPEN => {
+                 if let Some(port) = self.ports.get_mut(control.id as usize) {
+                     port.guest_open = control.value != 0;
++                }
++                if control.id == GPU_PORT_ID && self.gpu.enabled && control.value == 0 {
++                    self.gpu.closed();
+                 }
+                 if control.id == AGENT_PORT_ID && control.value == 0 {
+                     self.host_inbound.push(AGENT_PORT_CLOSED);
+--- a/crates/bridgevm-hvf/src/virtio_console/device_state.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/device_state.rs
+@@ -10,6 +10,7 @@
+     pub(crate) clipboard_port: bool,
+     pub(crate) clipboard_to_guest: VecDeque<u8>,
+     pub(crate) clipboard_inbound: Vec<u8>,
++    pub(crate) gpu: gpu_port::GpuPort,
+     pub(crate) pci: VirtioPciState<QueueCounters, QUEUE_COUNT>,
+     pub(crate) emerg_wr: u32,
+     pub(crate) ports: [PortState; PORT_COUNT],
+@@ -122,6 +123,7 @@
+             clipboard_port: false,
+             clipboard_to_guest: VecDeque::new(),
+             clipboard_inbound: Vec::new(),
++            gpu: gpu_port::GpuPort::default(),
+             pci: VirtioPciState::new(),
+             emerg_wr: 0,
+             ports: [PortState::new(); PORT_COUNT],
+@@ -171,11 +173,7 @@
+     }
+
+     pub(crate) fn port_count(&self) -> usize {
+-        if self.clipboard_port {
+-            PORT_COUNT
+-        } else {
+-            PORT_COUNT - 1
+-        }
++        if self.gpu.enabled { PORT_COUNT } else if self.clipboard_port { 3 } else { 2 }
+     }
+
+     pub fn interrupt_line_level(&self) -> bool {
+@@ -183,6 +181,7 @@
+     }
+
+     pub fn reset_runtime_state(&mut self) {
++        self.gpu.reset();
+         self.pci.reset();
+         self.emerg_wr = 0;
+         self.ports = [PortState::new(); PORT_COUNT];
+--- a/crates/bridgevm-hvf/src/virtio_console/mod.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/mod.rs
+@@ -5,6 +5,8 @@
+
+ mod agent_data_path;
+ mod agent_inbound;
++mod gpu_port;
++pub use gpu_port::{GPU_INBOUND_HOOK, GPU_INPUT_FAILED};
+ mod clipboard_port;
+ mod control_message;
+ mod control_plane;
+--- a/crates/bridgevm-hvf/src/virtio_console/notify.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/notify.rs
+@@ -23,13 +23,16 @@
+                 self.flush_pending_control(mem);
+             }
+             QUEUE_CONTROL_TX => {
++                if self.gpu.enabled { self.process_port_tx_queue(QUEUE_GPU_TX, mem); }
+                 self.process_control_tx_queue(mem);
+                 self.flush_pending_control(mem);
+             }
+-            QUEUE_AGENT_RX => {
++            QUEUE_GPU_RX if self.gpu.enabled => { self.gpu_deliver(mem); }
++            QUEUE_GPU_TX if self.gpu.enabled => { self.process_port_tx_queue(QUEUE_GPU_TX, mem); }
++            QUEUE_AGENT_RX if !self.gpu.enabled => {
+                 self.deliver_agent_rx(mem);
+             }
+-            QUEUE_AGENT_TX => {
++            QUEUE_AGENT_TX if !self.gpu.enabled => {
+                 self.process_agent_tx_queue(mem);
+             }
+             QUEUE_CLIPBOARD_RX if self.clipboard_port => {
+--- a/crates/bridgevm-hvf/src/virtio_console/pci_transport.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/pci_transport.rs
+@@ -98,6 +98,18 @@
+     ) {
+         self.console
+             .drain_msix_into(&mut self.msix, function_enabled, function_masked, out);
++        // The shared fast mask is only eight bits wide. Queue flags remain
++        // authoritative and drain_msix_into also clears them on PBA delivery.
++        if self.console.gpu.enabled {
++            for q in &mut self.console.pci.queues[QUEUE_GPU_RX..=QUEUE_GPU_TX] {
++                if q.pending_msix && q.msix_vector != VIRTIO_MSI_NO_VECTOR {
++                    if let Some(msg) = self.msix.raise(q.msix_vector, function_enabled, function_masked) {
++                        q.pending_msix = false;
++                        out.push(msg);
++                    }
++                }
++            }
++        }
+     }
+ }
+
+--- a/crates/bridgevm-hvf/src/virtio_console/poll.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/poll.rs
+@@ -11,10 +11,18 @@
+             return false;
+         }
+         let mut progressed = false;
++        if self.gpu.enabled {
++            progressed |= self.process_port_tx_queue(QUEUE_GPU_TX, mem);
++            self.gpu_retry();
++        }
+         progressed |= self.process_control_tx_queue(mem);
+         progressed |= self.flush_pending_control(mem);
+-        progressed |= self.deliver_agent_rx(mem);
+-        progressed |= self.process_agent_tx_queue(mem);
++        if self.gpu.enabled {
++            progressed |= self.gpu_deliver(mem);
++        } else {
++            progressed |= self.deliver_agent_rx(mem);
++            progressed |= self.process_agent_tx_queue(mem);
++        }
+         if self.clipboard_port {
+             progressed |= self.deliver_clipboard_rx(mem);
+             progressed |= self.process_port_tx_queue(QUEUE_CLIPBOARD_TX, mem);
+--- a/crates/bridgevm-hvf/src/virtio_console/protocol.rs
++++ b/crates/bridgevm-hvf/src/virtio_console/protocol.rs
+@@ -21,11 +21,11 @@
+
+ pub(crate) const QUEUE_CLIPBOARD_TX: usize = 7;
+
+-pub(crate) const QUEUE_COUNT: usize = 8;
++pub(crate) const QUEUE_COUNT: usize = 10;
+
+ pub(crate) const QUEUE_MAX: u16 = 64;
+
+-pub(crate) const PORT_COUNT: usize = 3;
++pub(crate) const PORT_COUNT: usize = 4;
+
+ pub(crate) const AGENT_PORT_ID: u32 = 1;
+
+@@ -57,7 +57,12 @@
+
+ pub(crate) const CONTROL_LEN: usize = 8;
+
+-pub(crate) const MAX_CONTROL_MESSAGE_LEN: usize = CONTROL_LEN + QEMU_GUEST_AGENT_PORT_NAME.len();
++pub const GPU_PORT_ID: u32 = 3;
++pub const GPU_PORT_NAME: &[u8] = b"org.cocoaway.gpu.lab.v1";
++pub const QUEUE_GPU_RX: usize = 8;
++pub const QUEUE_GPU_TX: usize = 9;
++pub const MAX_CONTROL_MESSAGE_LEN: usize = CONTROL_LEN + GPU_PORT_NAME.len();
++const _: () = assert!(GPU_PORT_NAME.len() >= QEMU_GUEST_AGENT_PORT_NAME.len());
+
+ // The most one guest TX chain may carry. vioser hands each WriteFile over as
+ // one chain. Agents since 2026-11-07 write at most 32 KiB at a time, but older

@@ -1,6 +1,6 @@
 #![no_main]
 // Native bridge for the AetherGlass field. From this directory, regenerate with:
-// aethc-native build backdrop.aeth -I . --backend c --emit-c -o backdrop.c
+// AetherLang 0.4.1: aethc-core build backdrop.aeth -I . --backend c --emit-c -o backdrop.c
 use field::{field,Field};
 use sky::{sky,SKY_WORDS};
 use clockwork::opening_phase;

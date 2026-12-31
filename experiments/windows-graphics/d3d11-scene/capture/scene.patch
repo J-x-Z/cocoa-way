@@ -1,0 +1,67 @@
+--- scene.c
++++ scene.c
+@@ -50,4 +50,6 @@
+ }
+ 
++#include "capture.h"
++
+ #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
+ #define CHECK(call) do { HRESULT status = (call); if (FAILED(status)) { \
+@@ -76,4 +78,6 @@
+         } else if (!wcscmp(key, L"--sample-every")) {
+             if (!number(v, &sample_every)) return 0;
++        } else if (!wcscmp(key, L"--capture")) {
++            if (!number(v, &capture) || capture > 1) return 0;
+         } else if (!wcscmp(key, L"--offscreen")) {
+             if (!number(v, &offscreen) || offscreen > 1) return 0;
+@@ -85,4 +89,5 @@
+         } else return 0;
+     }
++    if (capture && (frames != 121 || sync_interval || sample_every != 60)) return 0;
+     return !offscreen || (sample_every && !sync_interval);
+ }
+@@ -248,5 +253,5 @@
+ 
+ // Read the actual RGBA8 target before discard. Never hash row padding.
+-static int sample(Row *r) {
++static int sample(Row *r, unsigned frame) {
+     D3D11_MAPPED_SUBRESOURCE m;
+     ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)back);
+@@ -254,6 +259,11 @@
+     uint64_t hash = UINT64_C(14695981039346656037);
+     const BYTE *base = m.pData;
+-    for (unsigned y = 0; y < HEIGHT; ++y) {
+-        const BYTE *line = base + (size_t)y * m.RowPitch;
++    if (capture && (!base || m.RowPitch < WIDTH * 4 || frame > 120 || frame % 60)) {
++        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
++        return 0;
++    }
++    for (unsigned y = 0; y < HEIGHT; ++y) {
++        const BYTE *line = base + (size_t)y * m.RowPitch;
++        if (capture) __builtin_memcpy(snapshots[frame / 60][y], line, WIDTH * 4);
+         for (unsigned x = 0; x < WIDTH * 4; x += 4) {
+             r->different += __builtin_memcmp(line + x, base, 4) != 0;
+@@ -317,5 +327,5 @@
+         LONGLONG t1 = now(), t2 = t1;
+         if (sample_every && (count % sample_every == 0 || count + 1 == frames)) {
+-            if (!sample(r)) {
++            if (!sample(r, count)) {
+                 result = 1;
+                 reason = "readback_failed";
+@@ -348,4 +358,8 @@
+     // Defer formatting and output until the last Present, even when redirected.
+     if (window) ShowWindow(window, SW_HIDE);
++    if (capture && !result && (sampled != 3 || !save_capture())) {
++        result = 1;
++        reason = "capture_failed";
++    }
+     if (offscreen) {
+         // Readback is a synchronization point. Never publish FPS or a fake Present.
+@@ -387,5 +401,6 @@
+     if (!valid) {
+         out("usage: d3d11-scene [--frames 1..100000] [--sync 0|1] [--sample-every 0..100000] "
+-            "[--driver auto|hardware|warp] [--offscreen 0|1 (requires sync=0 and sampling)]\n");
++            "[--driver auto|hardware|warp] [--offscreen 0|1 (requires sync=0 and sampling)] "
++            "[--capture 0|1 (requires frames=121 sync=0 sample-every=60)]\n");
+         return 2;
+     }

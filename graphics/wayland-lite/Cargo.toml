@@ -1,0 +1,54 @@
+[package]
+name = "cocoa-wayland-lite"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[features]
+app-slot = ["cocoa-way-core/app-slot", "rustix/time"]
+panel-keymap = []
+game-session = ["app-slot", "panel-keymap"]
+game-slot = ["game-session"]
+layer-lease = ["game-slot", "dep:cocoa-way-kernels", "cocoa-way-kernels/guest-pixels"]
+metal-check = ["dep:cocoa-way-surface-metal"]
+preview = [
+    "dep:cocoa-way-surface-metal", "cocoa-way-surface-metal/present",
+    "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa-way-surface-metal = { path = "../surface-metal", optional = true }
+objc2 = { version = "=0.5.3", optional = true, default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "NSString", "NSRunLoop", "NSDate", "NSThread",
+] }
+objc2-app-kit = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "NSApplication", "NSWindow", "NSView", "NSRunningApplication", "NSResponder",
+    "NSGraphics", "NSEvent", "objc2-quartz-core",
+] }
+objc2-metal = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "MTLPixelFormat",
+] }
+objc2-quartz-core = { version = "=0.2.2", optional = true, default-features = false, features = [
+    "std", "CABase", "CALayer", "CAMetalLayer", "objc2-metal",
+] }
+
+[dependencies]
+cocoa-way-kernels = { path = "../../native/graphics", optional = true, default-features = false }
+cocoa-way-core = { path = "../core" }
+wayland-backend = "=0.3.11"
+wayland-server = "=0.31.10"
+wayland-protocols = { version = "=0.32.9", features = ["server", "staging", "unstable"] }
+
+libc = "=0.2.191"
+rustix = { version = "=1.1.6", features = ["fs", "event", "net", "process"] }
+
+[dev-dependencies]
+wayland-client = "=0.31.11"
+wayland-protocols = { version = "=0.32.9", features = ["client"] }
+
+[patch.crates-io]
+wayland-backend = { path = "../../vendor/wayland-backend" }

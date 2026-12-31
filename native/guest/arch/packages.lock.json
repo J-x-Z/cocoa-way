@@ -1,0 +1,786 @@
+[
+  {
+    "name": "xcb-proto",
+    "version": "1.17.0-4",
+    "size": 127676,
+    "sha256": "c494c60bbb63fe42cd68a37710d389818611775fd74dcb228d901003958aa8ee",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/xcb-proto-1.17.0-4-any.pkg.tar.xz",
+    "filename": "xcb-proto-1.17.0-4-any.pkg.tar.xz"
+  },
+  {
+    "name": "xorgproto",
+    "version": "2026.1-1",
+    "size": 238996,
+    "sha256": "8869e139c5f9fd2df006a01f45ec4d2173ef2f7f8e03d54bfcda9ab38370ae81",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/xorgproto-2026.1-1-any.pkg.tar.xz",
+    "filename": "xorgproto-2026.1-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "linux-api-headers",
+    "version": "7.3-1",
+    "size": 1521832,
+    "sha256": "134ec46c9c6f5f639a2090d9b2e4b854cdab30444cdc2ba5bc104f84d86c075e",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/linux-api-headers-7.3-1-aarch64.pkg.tar.xz",
+    "filename": "linux-api-headers-7.3-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "tzdata",
+    "version": "2026e-1",
+    "size": 293780,
+    "sha256": "d7d3c754efda7194c0b931c457436f5215e1ca51835cbfac228e70c46112f22f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/tzdata-2026e-1-aarch64.pkg.tar.xz",
+    "filename": "tzdata-2026e-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "iana-etc",
+    "version": "20260617-1",
+    "size": 394152,
+    "sha256": "09fced67d5a7e1e2380fe5aaf0ff257aff8a6866e87f3388f506e379c5ed01b5",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/iana-etc-20260617-1-any.pkg.tar.xz",
+    "filename": "iana-etc-20260617-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "libxdmcp",
+    "version": "1.1.5-2",
+    "size": 26648,
+    "sha256": "aaf3575b4139a0ee675cbc15c03324d09892ded2188ac7cc326a8b36ef308496",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxdmcp-1.1.5-2-aarch64.pkg.tar.xz",
+    "filename": "libxdmcp-1.1.5-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxau",
+    "version": "1.0.12-1",
+    "size": 11664,
+    "sha256": "f9abaead8ca4f0d4f9a6e181c3fcad8f96ddb9cf1d75d1d82a81c0ca8ad08a50",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxau-1.0.12-1-aarch64.pkg.tar.xz",
+    "filename": "libxau-1.0.12-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxcb",
+    "version": "1.17.0-1",
+    "size": 996228,
+    "sha256": "329a41249a09b4bb7f9b5f9694c1848c971188243cc1c0a479df4227800214c0",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxcb-1.17.0-1-aarch64.pkg.tar.xz",
+    "filename": "libxcb-1.17.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libx11",
+    "version": "1.8.14-1",
+    "size": 2011296,
+    "sha256": "0cdaa6fafbcfddc005d6e30ae1f0a00d1692879f05cc12eb4f002d86a15f6e29",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libx11-1.8.14-1-aarch64.pkg.tar.xz",
+    "filename": "libx11-1.8.14-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-icd-loader",
+    "version": "1.4.363.0-1",
+    "size": 164352,
+    "sha256": "aac2d10b977d9a0e7f7e45a4dd0799aa0256f6df2a32baf8231cd027b342e993",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-icd-loader-1.4.363.0-1-aarch64.pkg.tar.xz",
+    "filename": "vulkan-icd-loader-1.4.363.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libffi",
+    "version": "3.8.0-1",
+    "size": 51464,
+    "sha256": "dfece459e053d53a5a7fdfbb2caf1b0fa662470220f86615a7789eba8571c0ff",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libffi-3.8.0-1-aarch64.pkg.tar.xz",
+    "filename": "libffi-3.8.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "expat",
+    "version": "2.9.0-1",
+    "size": 119344,
+    "sha256": "c2bc1dd56d595b24f561e9514f0e82eaee1da5e7b1e0d46126868b9defe4e06a",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/expat-2.9.0-1-aarch64.pkg.tar.xz",
+    "filename": "expat-2.9.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "readline",
+    "version": "8.3.6-1",
+    "size": 400496,
+    "sha256": "6e81d2cf14bf0309761d4c65a0a46f181f61c5a6b83aa64928f1ab12cf6f5797",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/readline-8.3.6-1-aarch64.pkg.tar.xz",
+    "filename": "readline-8.3.6-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "bash",
+    "version": "5.3.20-1",
+    "size": 1825508,
+    "sha256": "e660aa3506d29ba0284c97467712ca6cbcf261bb5bc5917e14c96462aad186d6",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/bash-5.3.20-1-aarch64.pkg.tar.xz",
+    "filename": "bash-5.3.20-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "zlib",
+    "version": "1:1.3.2-4",
+    "size": 77204,
+    "sha256": "545fe3a3645c098d24bf583481b2259bddb54712c2e6fec633e6f7f94b8fb385",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/zlib-1:1.3.2-4-aarch64.pkg.tar.xz",
+    "filename": "zlib-1:1.3.2-4-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxml2",
+    "version": "2.15.4-1",
+    "size": 694244,
+    "sha256": "c86239f383dc47736c4f6851063fb034edcda5ed59c7cafbe694e5f65e2d0da0",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libxml2-2.15.4-1-aarch64.pkg.tar.xz",
+    "filename": "libxml2-2.15.4-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "default-cursors",
+    "version": "3-1",
+    "size": 2412,
+    "sha256": "19a87290af8829271e9670576096b08b9262d8fac1e3deb4167d7cd3d3ae1830",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/default-cursors-3-1-any.pkg.tar.xz",
+    "filename": "default-cursors-3-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "wayland",
+    "version": "1.26.0-1",
+    "size": 143632,
+    "sha256": "9382b38f97ee3841597f89aa6ca1fceea3d968ae759151eaab9c4b5373d1ce72",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/wayland-1.26.0-1-aarch64.pkg.tar.xz",
+    "filename": "wayland-1.26.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-tools",
+    "version": "1.4.363.0-1",
+    "size": 348088,
+    "sha256": "00f51cf5f7674856677502aa4ee0002e99513e2f59dfcef5d4c10efe921bd7ef",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-tools-1.4.363.0-1-aarch64.pkg.tar.xz",
+    "filename": "vulkan-tools-1.4.363.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libdisplay-info",
+    "version": "0.3.0-1",
+    "size": 113384,
+    "sha256": "73af5a8923b764610ed281c3d1529c73bfeb40dcb3a4015a1e36ef4fc1ba7e5d",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libdisplay-info-0.3.0-1-aarch64.pkg.tar.xz",
+    "filename": "libdisplay-info-0.3.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libpciaccess",
+    "version": "0.19-1",
+    "size": 20856,
+    "sha256": "d490a86384c25a9258e7eec84f5eaceca072e6ca45c37972e12f6e8a3da3766d",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libpciaccess-0.19-1-aarch64.pkg.tar.xz",
+    "filename": "libpciaccess-0.19-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libdrm",
+    "version": "2.4.134-1",
+    "size": 400060,
+    "sha256": "d4173d7adc60d32d389e44e976447962c31bc23ff9a2153539bd8ad766e307b8",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libdrm-2.4.134-1-aarch64.pkg.tar.xz",
+    "filename": "libdrm-2.4.134-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxshmfence",
+    "version": "1.3.3-1",
+    "size": 6188,
+    "sha256": "d137d6cc13a75284267cd56beabfde6094fb1a4f8fb373af555c2e47c0e6b636",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxshmfence-1.3.3-1-aarch64.pkg.tar.xz",
+    "filename": "libxshmfence-1.3.3-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "xz",
+    "version": "5.8.4-1",
+    "size": 822656,
+    "sha256": "0a72061585c62a92d1a38348bc7f160665b0b508ddc92fd289b6b2ca12785150",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/xz-5.8.4-1-aarch64.pkg.tar.xz",
+    "filename": "xz-5.8.4-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "llvm-libs",
+    "version": "23.1.3-3",
+    "size": 37590720,
+    "sha256": "f235d7bda7a3285e86d30929a623361d5680d1a439ecead00f3d6ae9feb55102",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/llvm-libs-23.1.3-3-aarch64.pkg.tar.xz",
+    "filename": "llvm-libs-23.1.3-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "spirv-tools",
+    "version": "1:1.4.363.0-1",
+    "size": 1961056,
+    "sha256": "d282448db01407a880b50ba5cc03b86bb1e36bf7d5b90ef7d0ab54644aecacfb",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/spirv-tools-1:1.4.363.0-1-aarch64.pkg.tar.xz",
+    "filename": "spirv-tools-1:1.4.363.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libgcrypt",
+    "version": "1.12.4-1",
+    "size": 598400,
+    "sha256": "f1401f6381963b666109465ccc88dace60af7aa0d912aa04ca8c905e02f57394",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libgcrypt-1.12.4-1-aarch64.pkg.tar.xz",
+    "filename": "libgcrypt-1.12.4-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "systemd-libs",
+    "version": "262.1-1",
+    "size": 1304696,
+    "sha256": "d92981141d9ccc2fb50cd409f65441b4aeb24ce99abf7cddcf3b8d1e3410c3ec",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/systemd-libs-262.1-1-aarch64.pkg.tar.xz",
+    "filename": "systemd-libs-262.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-mesa-implicit-layers",
+    "version": "1:26.2.5-1",
+    "size": 42252,
+    "sha256": "b4c06df4e287d8b2847810ee07c14d244634405d19fadadb65628e64026c3ef2",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-mesa-implicit-layers-1:26.2.5-1-aarch64.pkg.tar.xz",
+    "filename": "vulkan-mesa-implicit-layers-1:26.2.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "xcb-util-keysyms",
+    "version": "0.4.1-5",
+    "size": 7568,
+    "sha256": "05bd273ab344ea9d8fd44d1688f8ac5aa009071672bbc8b50571c252c39dfe7a",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/xcb-util-keysyms-0.4.1-5-aarch64.pkg.tar.xz",
+    "filename": "xcb-util-keysyms-0.4.1-5-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-swrast",
+    "version": "1:26.2.5-1",
+    "size": 1895820,
+    "sha256": "2ac4ed8e3c1ad937baceb0291017545688e74c688ac8c0ef1e08e0d7171dacf9",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-swrast-1:26.2.5-1-aarch64.pkg.tar.xz",
+    "filename": "vulkan-swrast-1:26.2.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-virtio",
+    "version": "1:26.2.5-1",
+    "size": 446820,
+    "sha256": "c56dbbae2d0a68b0ec38864a47ec368f93422b38e61b4c148f6993bb2786eac4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-virtio-1:26.2.5-1-aarch64.pkg.tar.xz",
+    "filename": "vulkan-virtio-1:26.2.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "openssl",
+    "version": "3.6.5-1",
+    "size": 5895660,
+    "sha256": "f60b3c69329784d1218ba098a46b092bb42ecc68f0424f01ce2873353a667c20",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/openssl-3.6.5-1-aarch64.pkg.tar.xz",
+    "filename": "openssl-3.6.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libldap",
+    "version": "2.7.1-1",
+    "size": 263796,
+    "sha256": "09423337d9311f65e2cdd298ff7a2bbfbfdd7f5cbccfc21e42d8b82de669c737",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libldap-2.7.1-1-aarch64.pkg.tar.xz",
+    "filename": "libldap-2.7.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "sqlite",
+    "version": "3.54.0-1",
+    "size": 1849948,
+    "sha256": "88c1b8d04c68597ea09bc1e393ad79fb0faf94b7fe45f507f663a6e68c1c7102",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/sqlite-3.54.0-1-aarch64.pkg.tar.xz",
+    "filename": "sqlite-3.54.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "util-linux-libs",
+    "version": "2.42.4-1",
+    "size": 505908,
+    "sha256": "fc33959229b44ee81ab4c66177783b65cae4390868552a81493dc94be0cf9c60",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/util-linux-libs-2.42.4-1-aarch64.pkg.tar.xz",
+    "filename": "util-linux-libs-2.42.4-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libtirpc",
+    "version": "1.3.8-1",
+    "size": 171572,
+    "sha256": "4b233a7e527e4874aa4622166333f13ba1a5da187f3a1d7a347f3895a8c360a4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libtirpc-1.3.8-1-aarch64.pkg.tar.xz",
+    "filename": "libtirpc-1.3.8-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libcap-ng",
+    "version": "0.9.6-1",
+    "size": 68624,
+    "sha256": "969fcda6dd3b20850288dd7f2a26f22554e2e99dcee5bcff838f7587dc8b15cb",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libcap-ng-0.9.6-1-aarch64.pkg.tar.xz",
+    "filename": "libcap-ng-0.9.6-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "pam",
+    "version": "1.7.3-1",
+    "size": 593028,
+    "sha256": "5170b81779f108a305025d10f1f694e8bad8e910f613f318a4965fcafcb03c79",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/pam-1.7.3-1-aarch64.pkg.tar.xz",
+    "filename": "pam-1.7.3-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "coreutils",
+    "version": "9.12-2",
+    "size": 2854560,
+    "sha256": "855b6439cc94fe5d0a3b1428e63ca785c0fa83135e0c0d59277d704d8f4dd647",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/coreutils-9.12-2-aarch64.pkg.tar.xz",
+    "filename": "coreutils-9.12-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libp11-kit",
+    "version": "0.26.5-1",
+    "size": 416988,
+    "sha256": "0d8da62f6e0fb213858619d928b4b25afb9e783b8285dfdfbef54339584b35ef",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libp11-kit-0.26.5-1-aarch64.pkg.tar.xz",
+    "filename": "libp11-kit-0.26.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "p11-kit",
+    "version": "0.26.5-1",
+    "size": 249124,
+    "sha256": "7e5c2facac3abd9b51709e081e8720dc7ccc0f27d6c9b49bcb3d188fa91e75f1",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/p11-kit-0.26.5-1-aarch64.pkg.tar.xz",
+    "filename": "p11-kit-0.26.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "ca-certificates-mozilla",
+    "version": "3.131-1",
+    "size": 380492,
+    "sha256": "9703baef3672ee4c44edca301c4e2524414bef82e81ac30345e2f1751ae5672d",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/ca-certificates-mozilla-3.131-1-aarch64.pkg.tar.xz",
+    "filename": "ca-certificates-mozilla-3.131-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "leancrypto",
+    "version": "1.9.1-1",
+    "size": 1391096,
+    "sha256": "dff917183d2a2149c6a698ca3bbf6f645accdcf632b404159ff85d4e4a711fbb",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/leancrypto-1.9.1-1-aarch64.pkg.tar.xz",
+    "filename": "leancrypto-1.9.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gnutls",
+    "version": "3.8.13-3",
+    "size": 1727672,
+    "sha256": "aa74e78dc3f954e2b5399e1da8f89e926190aa64ffd57cf30006b3c1e2e037b1",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gnutls-3.8.13-3-aarch64.pkg.tar.xz",
+    "filename": "gnutls-3.8.13-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "curl",
+    "version": "8.23.0-1",
+    "size": 1291964,
+    "sha256": "55078cc1416504596d5c31fbd7b5fc21c63f333d476cc5907ceecfcb03b99a92",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/curl-8.23.0-1-aarch64.pkg.tar.xz",
+    "filename": "curl-8.23.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libelf",
+    "version": "0.196-1",
+    "size": 577236,
+    "sha256": "a8f417d24a297384b27935381a0a4f892b121956066c09a3c9cd1e3a47c6d214",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libelf-0.196-1-aarch64.pkg.tar.xz",
+    "filename": "libelf-0.196-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxext",
+    "version": "1.3.7-1",
+    "size": 103732,
+    "sha256": "bff987768ac6bb9ed809d49f3c171c93ccf0c7264c59ec7b0940e844ba4e53ac",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxext-1.3.7-1-aarch64.pkg.tar.xz",
+    "filename": "libxext-1.3.7-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libglvnd",
+    "version": "1.7.0-3",
+    "size": 315240,
+    "sha256": "5a163e41583346b55f25de580e10c2edb31f5c8662667531d0e476b7b1336338",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libglvnd-1.7.0-3-aarch64.pkg.tar.xz",
+    "filename": "libglvnd-1.7.0-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libxxf86vm",
+    "version": "1.1.7-1",
+    "size": 15016,
+    "sha256": "9c07efd6fe6040a7e2d19af307c74d5f2235b6313e74710a29ecedb56f9a6ded",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libxxf86vm-1.1.7-1-aarch64.pkg.tar.xz",
+    "filename": "libxxf86vm-1.1.7-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "lm_sensors",
+    "version": "1:3.6.2-1",
+    "size": 125904,
+    "sha256": "dc855daccb5fe4a7f89702db47bd3c53b3047dee8de92df2de975fe130985eb5",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/lm_sensors-1:3.6.2-1-aarch64.pkg.tar.xz",
+    "filename": "lm_sensors-1:3.6.2-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "mesa",
+    "version": "1:26.2.5-1",
+    "size": 12653872,
+    "sha256": "a5a52d9989fdf6091e671661a7aa350542131da5a2ff1b42060425c0c0f9e775",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/mesa-1:26.2.5-1-aarch64.pkg.tar.xz",
+    "filename": "mesa-1:26.2.5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vulkan-headers",
+    "version": "1:1.4.363.0-1",
+    "size": 2045808,
+    "sha256": "ed90fb67e0e2c49f9871f5f2d7d62f9e41b58e058481400bf8da580225cde88f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vulkan-headers-1:1.4.363.0-1-any.pkg.tar.xz",
+    "filename": "vulkan-headers-1:1.4.363.0-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "libisl",
+    "version": "0.28-1",
+    "size": 1625616,
+    "sha256": "09fbdc36a162be970ca6a2bdf95e778b998eeaacfc1655a8d73ae262ad1f9298",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libisl-0.28-1-aarch64.pkg.tar.xz",
+    "filename": "libisl-0.28-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libmpc",
+    "version": "1.4.1-1",
+    "size": 91352,
+    "sha256": "91c23ad752247d9784bbd2c3da96f379efd6360a5a88c2316d458bb2ecda093c",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libmpc-1.4.1-1-aarch64.pkg.tar.xz",
+    "filename": "libmpc-1.4.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "jansson",
+    "version": "2.15.1-1",
+    "size": 77460,
+    "sha256": "bffe44d5a784c7cac0a478cfb6caefe065fb59c907c1d182f60750d2873f261f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/jansson-2.15.1-1-aarch64.pkg.tar.xz",
+    "filename": "jansson-2.15.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gcc",
+    "version": "16.1.1+r12+g301eb08fa2c5-1",
+    "size": 46558316,
+    "sha256": "067a2aa64f5c7e626e3910fed6fd1f173a1fd9eb6bebaebdd7a7f5be58e170c4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gcc-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz",
+    "filename": "gcc-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "glslang",
+    "version": "1:1.4.363.0-1",
+    "size": 2137988,
+    "sha256": "fac61677cf91fce746bb96f4fabfe4042a4c32f1b4d9833acf00bb81f4300c11",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/glslang-1:1.4.363.0-1-aarch64.pkg.tar.xz",
+    "filename": "glslang-1:1.4.363.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gc",
+    "version": "8.2.12-1",
+    "size": 226420,
+    "sha256": "6667e978482949ffc35931f1ef195354e14af47c3783dd62b2646a4d25573aa3",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gc-8.2.12-1-aarch64.pkg.tar.xz",
+    "filename": "gc-8.2.12-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "guile",
+    "version": "3.0.11-1",
+    "size": 7900976,
+    "sha256": "28fdd4e5d274c0498a8e3026b7ca3694105b880a6143b6114a25fb8e9eda36af",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/guile-3.0.11-1-aarch64.pkg.tar.xz",
+    "filename": "guile-3.0.11-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "make",
+    "version": "4.4.1-3",
+    "size": 497124,
+    "sha256": "c5c8b56bfbacd875d72823f10c910747714730c4180994d94a176c89ecea1e06",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/make-4.4.1-3-aarch64.pkg.tar.xz",
+    "filename": "make-4.4.1-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "linux-aarch64-headers",
+    "version": "7.2.11-1",
+    "size": 28562648,
+    "sha256": "0603dd8f81874612249d0fc2743d2cb7ba48ddfe9c898a838d5ad436eca99214",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/linux-aarch64-headers-7.2.11-1-aarch64.pkg.tar.xz",
+    "filename": "linux-aarch64-headers-7.2.11-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libksba",
+    "version": "1.8.1-1",
+    "size": 134672,
+    "sha256": "e776fa6704fd22b2d5dcaaf402dfc705228bbca455027aaad97220699360611e",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libksba-1.8.1-1-aarch64.pkg.tar.xz",
+    "filename": "libksba-1.8.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "tpm2-tss",
+    "version": "4.2.0-2",
+    "size": 877720,
+    "sha256": "90f527d90d490e1436c696a81df7b0c6da5fa18dfdb87fb92813f35ac86c7c1b",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/tpm2-tss-4.2.0-2-aarch64.pkg.tar.xz",
+    "filename": "tpm2-tss-4.2.0-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "pcre2",
+    "version": "10.49-1",
+    "size": 1260636,
+    "sha256": "8334385fdb4ed51807d6345cbe23c961ada160b589855d362c28127f5065a5a6",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/pcre2-10.49-1-aarch64.pkg.tar.xz",
+    "filename": "pcre2-10.49-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libsysprof-capture",
+    "version": "51.0-1",
+    "size": 49352,
+    "sha256": "d5c360fd8aa347c781ce96ce53e33e0137ce1bc5ad0a6876dda56c6ef0e93e64",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/libsysprof-capture-51.0-1-aarch64.pkg.tar.xz",
+    "filename": "libsysprof-capture-51.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "glib2",
+    "version": "2.90.1-1",
+    "size": 4972100,
+    "sha256": "c0beb07e62117bf5adef1561580b7878742521a4caea1227bff76a2f894b9bd0",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/glib2-2.90.1-1-aarch64.pkg.tar.xz",
+    "filename": "glib2-2.90.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libsecret",
+    "version": "0.21.8.2-1",
+    "size": 176824,
+    "sha256": "90006857bbbaa837cf4482dc16cba37bc20df9d7a8d62768716474f9eb031135",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libsecret-0.21.8.2-1-aarch64.pkg.tar.xz",
+    "filename": "libsecret-0.21.8.2-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gnupg",
+    "version": "2.4.9-3",
+    "size": 2763600,
+    "sha256": "3f26513fb04d1670ca202551988f5766ef5713533b27846831e834243f52cbfa",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gnupg-2.4.9-3-aarch64.pkg.tar.xz",
+    "filename": "gnupg-2.4.9-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gpgme",
+    "version": "2.2.0-1",
+    "size": 313456,
+    "sha256": "7e7f7277f8ddc618499cfeb105f67d3f7be1caa32aec561c744b2a3b5063785f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gpgme-2.2.0-1-aarch64.pkg.tar.xz",
+    "filename": "gpgme-2.2.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libarchive",
+    "version": "3.8.10-1",
+    "size": 518036,
+    "sha256": "88f31b2fefa48a15c15b01140620f3939ab43f88d95237344e2db0ff4d41571b",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libarchive-3.8.10-1-aarch64.pkg.tar.xz",
+    "filename": "libarchive-3.8.10-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "device-mapper",
+    "version": "2.03.43-2",
+    "size": 283800,
+    "sha256": "8f61e0fbd02a36f73380e1429fe1f33ef5090645ab2c85d16dfa17f0c084226f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/device-mapper-2.03.43-2-aarch64.pkg.tar.xz",
+    "filename": "device-mapper-2.03.43-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "cryptsetup",
+    "version": "2.8.8-1",
+    "size": 806768,
+    "sha256": "e335839706dfc90e99bec38d104382f06ae82bc32b6a098b00b67e535ccf0e95",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/cryptsetup-2.8.8-1-aarch64.pkg.tar.xz",
+    "filename": "cryptsetup-2.8.8-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "dbus",
+    "version": "1.16.2-2",
+    "size": 298516,
+    "sha256": "a3ed0571e0ea905cb58e184d8291851afe0d35d7b5769b16b75098a1a4cf0165",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/dbus-1.16.2-2-aarch64.pkg.tar.xz",
+    "filename": "dbus-1.16.2-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "hwdata",
+    "version": "0.412-1",
+    "size": 1702508,
+    "sha256": "1642583ddbfaa08042f2afbf859494b42f0da8d28b3eb2ff21fe209086c0b2c7",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/hwdata-0.412-1-any.pkg.tar.xz",
+    "filename": "hwdata-0.412-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "util-linux",
+    "version": "2.42.4-1",
+    "size": 6848684,
+    "sha256": "a9ab17512f0f4d1cf7614574e8407561bebd632a50e568111199da0633955046",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/util-linux-2.42.4-1-aarch64.pkg.tar.xz",
+    "filename": "util-linux-2.42.4-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "sed",
+    "version": "4.10-2",
+    "size": 236260,
+    "sha256": "06d68115408b4ab7ca59b9e6f386dcc1015bdb0033686d115d6621711602ed8e",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/sed-4.10-2-aarch64.pkg.tar.xz",
+    "filename": "sed-4.10-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gzip",
+    "version": "1.15-1",
+    "size": 88052,
+    "sha256": "d92848bfc4994638a500ebb761a9a568017bd0e4104ce80c506a3ee95ad93d0f",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gzip-1.15-1-aarch64.pkg.tar.xz",
+    "filename": "gzip-1.15-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "systemd",
+    "version": "262.1-1",
+    "size": 9746336,
+    "sha256": "a43788abf4442a536ac41757360b00ac0f93c4db7fadec6aa8af7f8f5eb591b4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/systemd-262.1-1-aarch64.pkg.tar.xz",
+    "filename": "systemd-262.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libmakepkg-dropins",
+    "version": "20-2",
+    "size": 6232,
+    "sha256": "9dd39ae2962769cd1f97c731833c62f07389ec8fbd2ddb4891a5b25c7ab7d578",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libmakepkg-dropins-20-2-any.pkg.tar.xz",
+    "filename": "libmakepkg-dropins-20-2-any.pkg.tar.xz"
+  },
+  {
+    "name": "pacman",
+    "version": "7.1.0.r9.g54d9411-3",
+    "size": 905964,
+    "sha256": "29c9db5a05d8db3eb21de495f13ff69c9988a342066ca4acde74b34ee65dd2df",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/pacman-7.1.0.r9.g54d9411-3-aarch64.pkg.tar.xz",
+    "filename": "pacman-7.1.0.r9.g54d9411-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "archlinux-keyring",
+    "version": "20260909-1",
+    "size": 1280008,
+    "sha256": "8b4e6726172daa055000e4aead30a0a0e9f72352d5b3c54a61f4c3db25d12465",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/archlinux-keyring-20260909-1-any.pkg.tar.xz",
+    "filename": "archlinux-keyring-20260909-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "dhcpcd",
+    "version": "10.5.2-1",
+    "size": 194608,
+    "sha256": "8ebc266d7b3798d92fc4f0924384aa793baaa567178761d4229b4c42cdad34b2",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/dhcpcd-10.5.2-1-aarch64.pkg.tar.xz",
+    "filename": "dhcpcd-10.5.2-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "procps-ng",
+    "version": "4.0.7-1",
+    "size": 991768,
+    "sha256": "2041c460f7a25e9c33c52b420c4c0b50dc4652b01a6690397ef3b870b7d89cfc",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/procps-ng-4.0.7-1-aarch64.pkg.tar.xz",
+    "filename": "procps-ng-4.0.7-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "gpm",
+    "version": "1.20.7.r38.ge82d1a6-7",
+    "size": 133624,
+    "sha256": "bb43865ef5175a607337bbe4d90c3e05a3b7b216c8284c6b5a4625b0caadfaf4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/gpm-1.20.7.r38.ge82d1a6-7-aarch64.pkg.tar.xz",
+    "filename": "gpm-1.20.7.r38.ge82d1a6-7-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libnftnl",
+    "version": "1.3.2-1",
+    "size": 66748,
+    "sha256": "ff6d6be54c599807600ba9058b0121d8206691f9b4849774af7eced9924cb1d8",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libnftnl-1.3.2-1-aarch64.pkg.tar.xz",
+    "filename": "libnftnl-1.3.2-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "libpcap",
+    "version": "1.11.0-1",
+    "size": 297760,
+    "sha256": "66e78bc4093c9d0d4697c917210f24a307f93dcf24141a54e53517df9275a308",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/libpcap-1.11.0-1-aarch64.pkg.tar.xz",
+    "filename": "libpcap-1.11.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "nftables",
+    "version": "1:1.1.7-3",
+    "size": 396888,
+    "sha256": "5d4a783ce3d7eb2b58b882a5e5ae5463f35af02bb580eaa90255dfbb1ff56c10",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/nftables-1:1.1.7-3-aarch64.pkg.tar.xz",
+    "filename": "nftables-1:1.1.7-3-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "iproute2",
+    "version": "7.2.0-1",
+    "size": 1149324,
+    "sha256": "37a789f1b62f329e17868f7a2e8e232ed12700e93fbe1504d9f59de5aec80e8a",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/iproute2-7.2.0-1-aarch64.pkg.tar.xz",
+    "filename": "iproute2-7.2.0-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "mkinitcpio",
+    "version": "42.2-1",
+    "size": 69932,
+    "sha256": "78daf64ca633b3d9092dd2a23bfa8ecbfb83540079d0bdfe980fbb26a4625fa2",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/mkinitcpio-42.2-1-any.pkg.tar.xz",
+    "filename": "mkinitcpio-42.2-1-any.pkg.tar.xz"
+  },
+  {
+    "name": "linux-aarch64",
+    "version": "7.2.11-1",
+    "size": 68721936,
+    "sha256": "1781a29a3e86016f3edfc415a0a8bb15e7971231f5c5be4201e19d41598407d3",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/linux-aarch64-7.2.11-1-aarch64.pkg.tar.xz",
+    "filename": "linux-aarch64-7.2.11-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "nano",
+    "version": "9.2-1",
+    "size": 620456,
+    "sha256": "b7de7c6cf2e4859c141f978bd7f1e9467118266c1ea83fcae07c2921dae3f3d3",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/nano-9.2-1-aarch64.pkg.tar.xz",
+    "filename": "nano-9.2-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "openssh",
+    "version": "10.6p1-2",
+    "size": 1227516,
+    "sha256": "1e24b7d33675f3ef40517db4b968ee442c04bb48a731eccfc7d54d18c3b3fb8b",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/openssh-10.6p1-2-aarch64.pkg.tar.xz",
+    "filename": "openssh-10.6p1-2-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "systemd-resolvconf",
+    "version": "262.1-1",
+    "size": 3404,
+    "sha256": "89ff2712552f5a1ea729a922c0963728b0786eca09a8e1890849e08bf047db97",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/systemd-resolvconf-262.1-1-aarch64.pkg.tar.xz",
+    "filename": "systemd-resolvconf-262.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "systemd-sysvcompat",
+    "version": "262.1-1",
+    "size": 6684,
+    "sha256": "3b502612a556d5f874609c94eaf4d8c98918cd1231fd7df3784171feec23df17",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/systemd-sysvcompat-262.1-1-aarch64.pkg.tar.xz",
+    "filename": "systemd-sysvcompat-262.1-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "tar",
+    "version": "1.35-5",
+    "size": 736708,
+    "sha256": "8a9a195736b5cdac96c0511b6a6ea8417477552cf1ad24d904bf6476539b0ad3",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core/tar-1.35-5-aarch64.pkg.tar.xz",
+    "filename": "tar-1.35-5-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vim-runtime",
+    "version": "9.2.1178-1",
+    "size": 7703748,
+    "sha256": "340ee0b85995517e50832aea2e69224044ff77b384fc5c8e017959bcdcfc78f8",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vim-runtime-9.2.1178-1-aarch64.pkg.tar.xz",
+    "filename": "vim-runtime-9.2.1178-1-aarch64.pkg.tar.xz"
+  },
+  {
+    "name": "vim",
+    "version": "9.2.1178-1",
+    "size": 2084600,
+    "sha256": "e6dac872c70975d71550af934402f4e603bb0ebe444310440bc89f4e8c8e76c4",
+    "url": "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/extra/vim-9.2.1178-1-aarch64.pkg.tar.xz",
+    "filename": "vim-9.2.1178-1-aarch64.pkg.tar.xz"
+  }
+]

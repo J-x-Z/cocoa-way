@@ -45,6 +45,8 @@ pub(super) fn split(nav: usize) -> bool {
     !matches!(
         nav,
         NAV_DISPLAYS
+            | NAV_MACHINES
+            | NAV_WINDOWS_APPS
             | NAV_APPLE_CONTAINER
             | NAV_DOCKER
             | NAV_ORBSTACK
@@ -359,30 +361,11 @@ fn sidebar(
     compact: bool,
     mtm: MainThreadMarker,
 ) -> ScrollStack {
-    use objc2_app_kit::{
-        NSApplication, NSBezierPath, NSCellImagePosition, NSImage, NSImageScaling,
-    };
+    use objc2_app_kit::{NSCellImagePosition, NSImageScaling};
     let logo = ui::button("Cocoa-Way", handler, sel!(replayPanelOpening:), 0, mtm);
     unsafe {
         logo.setBordered(false);
-        // The artwork already includes the margins used for its Dock icon.
-        let icon = NSApplication::sharedApplication(mtm)
-            .applicationIconImage()
-            .map(|source| {
-                NSImage::imageWithSize_flipped_drawingHandler(
-                    NSSize {
-                        width: 36.0,
-                        height: 36.0,
-                    },
-                    false,
-                    &block2::RcBlock::new(move |bounds: NSRect| {
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 9.0, 9.0)
-                            .addClip();
-                        source.drawInRect(rect(-4.0, -4.0, 44.0, 44.0));
-                        objc2::runtime::Bool::YES
-                    }),
-                )
-            });
+        let icon = crate::menu_bar::app_icon(mtm);
         logo.setImage(icon.as_deref());
         logo.setImagePosition(NSCellImagePosition::NSImageOnly);
         logo.setImageScaling(NSImageScaling::NSImageScaleProportionallyUpOrDown);
@@ -517,6 +500,7 @@ fn sidebar(
             &[
                 (NAV_SESSIONS, "square.grid.2x2"),
                 (NAV_RUNNING, "play.circle"),
+                (NAV_WINDOWS_APPS, "gamecontroller"),
             ][..],
         ),
         (
@@ -531,6 +515,7 @@ fn sidebar(
             "Runtimes",
             &[
                 (NAV_APPLE_CONTAINER, "shippingbox"),
+                (NAV_MACHINES, "desktopcomputer"),
                 (NAV_DOCKER, "square.stack.3d.down.right"),
             ][..],
         ),
@@ -576,23 +561,35 @@ fn sidebar(
 }
 
 pub(super) fn summary(mtm: MainThreadMarker) -> Retained<NSStackView> {
+    summary_grid(
+        runtime_diagnostics(&[]).into_iter().map(|diagnostic| {
+            let state = if diagnostic.name == "Tasks" {
+                tr_format(
+                    "{count} active",
+                    &[("count", &active_task_count().to_string())],
+                )
+            } else {
+                tr(&diagnostic.state).into_owned()
+            };
+            (diagnostic.name, state)
+        }),
+        mtm,
+    )
+}
+
+fn summary_grid(
+    items: impl IntoIterator<Item = (&'static str, String)>,
+    mtm: MainThreadMarker,
+) -> Retained<NSStackView> {
     let footer = ui::stack(false, 16.0, mtm);
     unsafe {
         footer.setDistribution(NSStackViewDistribution::FillEqually);
     }
-    for diagnostic in runtime_diagnostics(&[]) {
+    for (caption, state) in items {
         let item = ui::stack(true, 4.0, mtm);
-        let name = ui::single_line(&tr(diagnostic.name), TextStyle::Caption, mtm);
-        let state = if diagnostic.name == "Tasks" {
-            tr_format(
-                "{count} active",
-                &[("count", &active_task_count().to_string())],
-            )
-        } else {
-            tr(&diagnostic.state).into_owned()
-        };
+        let name = ui::single_line(&tr(caption), TextStyle::Caption, mtm);
         let value = ui::single_line(&state, TextStyle::Heading, mtm);
-        if diagnostic.name == "Display FPS" {
+        if caption == "Display FPS" {
             *SUMMARY_FPS_LABEL.lock().unwrap() = Some(Retained::as_ptr(&value) as usize);
         }
         ui::arranged(&item, &name, true);
@@ -656,7 +653,51 @@ impl WidePage {
             ui::constrain(&footer, edge, Some((&main, edge)), 0.0);
         }
         ui::constrain(&footer, Attribute::Height, None, FOOTER_HEIGHT);
-        populate_footer(&footer, mtm);
+        if nav == NAV_WINDOWS_APPS {
+            let view = crate::machines::snapshot();
+            let availability = |mode: crate::machines::LocalModes| {
+                tr(if view.working {
+                    "Checking"
+                } else if (mode.session || mode.preview) && view.app_storage_error.is_none() {
+                    "Ready"
+                } else {
+                    "Unavailable"
+                }).into_owned()
+            };
+            let grid = summary_grid(
+                [
+                    ("Host architecture", crate::machines::architecture().to_owned()),
+                    ("DX11 · x64", availability(view.local_modes[0])),
+                    ("DX12 · x64", availability(view.local_modes[1])),
+                ],
+                mtm,
+            );
+            attach_footer(&footer, &grid);
+        } else if nav == NAV_MACHINES {
+            let view = crate::machines::snapshot();
+            let count = |state| {
+                view.rows
+                    .iter()
+                    .filter(|row| row.state == state && !row.busy)
+                    .count()
+                    .to_string()
+            };
+            let grid = summary_grid(
+                [
+                    (
+                        "Host architecture",
+                        crate::machines::architecture().to_owned(),
+                    ),
+                    ("Virtual Machines", view.rows.len().to_string()),
+                    ("Running", count(crate::machines::State::Running)),
+                    ("Paused", count(crate::machines::State::Paused)),
+                ],
+                mtm,
+            );
+            attach_footer(&footer, &grid);
+        } else {
+            populate_footer(&footer, mtm);
+        }
 
         let content = ScrollStack::new(24.0, mtm);
         ui::attach(&main, &content.scroll);
@@ -733,6 +774,11 @@ pub(super) fn populate_header(
             "plus.circle.fill",
             sel!(createManagedDisplay:),
         )),
+        NAV_MACHINES => Some((
+            "New Virtual Machine",
+            "plus.circle.fill",
+            sel!(newVirtualMachine:),
+        )),
         NAV_ACTIVITY => Some(("Clear", "trash", sel!(clearContainerActivity:))),
         _ => None,
     };
@@ -790,26 +836,24 @@ pub(super) fn footer(parent: &NSView, frame: NSRect, mtm: MainThreadMarker) {
 }
 
 pub(super) fn populate_footer(parent: &NSView, mtm: MainThreadMarker) {
-    let footer = summary(mtm);
-    ui::attach(parent, &footer);
+    attach_footer(parent, &summary(mtm));
+}
+
+fn attach_footer(parent: &NSView, footer: &NSStackView) {
+    ui::attach(parent, footer);
     ui::constrain(
-        &footer,
+        footer,
         Attribute::Leading,
         Some((parent, Attribute::Leading)),
         20.0,
     );
     ui::constrain(
-        &footer,
+        footer,
         Attribute::Trailing,
         Some((parent, Attribute::Trailing)),
         -20.0,
     );
-    ui::constrain(
-        &footer,
-        Attribute::Top,
-        Some((parent, Attribute::Top)),
-        12.0,
-    );
+    ui::constrain(footer, Attribute::Top, Some((parent, Attribute::Top)), 12.0);
 }
 
 pub(super) fn framed_host(

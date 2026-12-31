@@ -1,0 +1,449 @@
+#include "Shim.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <virglrenderer.h>
+#include <venus_hw.h>
+#ifdef G2_TIMELINE
+#include "Timeline.h"
+#else
+#define g2_ticket_init() ((void)0)
+#define g2_ticket_arm(context, ring, token) ((void)0)
+#define g2_ticket_wait(ring) 0
+#define g2_ticket_done(ring) ((void)0)
+#define g2_ticket_report() ((void)0)
+#endif
+
+enum { MAX_CONTEXTS = 4, MAX_RESOURCES = 16, VENUS_CAPSET = 4 };
+static const uint64_t budget = 1024 * 1024;
+static const uint64_t graphics_budget = 16 * 1024 * 1024;
+static const uint64_t hd_budget = 18 * 1024 * 1024;
+static const uint64_t zink_budget = 22 * 1024 * 1024;
+static const uint64_t pe_scene_budget = 32 * 1024 * 1024;
+static const uint64_t wayland_720_budget = 24 * 1024 * 1024;
+static const uint64_t wayland_1080_budget = 42 * 1024 * 1024;
+static const uint64_t bridge_720_budget = 28 * 1024 * 1024;
+static const uint64_t bridge_1080_budget = 58 * 1024 * 1024;
+static const uint64_t app_1080_budget = 90 * 1024 * 1024;
+static const uint64_t game_budget = 192 * 1024 * 1024;
+
+static bool graphics_profile(uint64_t bytes)
+{
+    return bytes == graphics_budget || bytes == hd_budget || bytes == zink_budget ||
+           bytes == wayland_720_budget || bytes == wayland_1080_budget ||
+           bytes == bridge_720_budget || bytes == bridge_1080_budget || bytes == app_1080_budget ||
+           bytes == pe_scene_budget || bytes == game_budget;
+}
+struct resource {
+    uint32_t id, context;
+    uint64_t size, blob;
+    bool mapped;
+    unsigned pins;
+};
+struct G2Renderer {
+    uint64_t budget;
+    struct virgl_renderer_callbacks callbacks;
+    uint32_t contexts[MAX_CONTEXTS];
+    struct resource resources[MAX_RESOURCES];
+    pthread_mutex_t mutex;
+    uint64_t next_fence, completed, fences;
+    uint32_t waiting_context;
+    uint32_t gpu_context;
+    uint64_t gpu_next, gpu_completed;
+    bool poisoned, gpu_pending;
+    G2RendererCounts counts;
+};
+/* virglrenderer's public API is process-global. Never take over another owner. */
+static G2Renderer *owner;
+
+static bool owns(G2Renderer *r) { return r && r == owner; }
+static bool has_context(G2Renderer *r, uint32_t id)
+{
+    if (!owns(r) || !id) return false;
+    for (unsigned i = 0; i < MAX_CONTEXTS; ++i)
+        if (r->contexts[i] == id) return true;
+    return false;
+}
+static struct resource *lookup(G2Renderer *r, uint32_t id)
+{
+    if (!owns(r) || !id) return NULL;
+    for (unsigned i = 0; i < MAX_RESOURCES; ++i)
+        if (r->resources[i].id == id) return &r->resources[i];
+    return NULL;
+}
+static void consumed(void *cookie, uint32_t context, uint32_t ring, uint64_t fence)
+{
+    G2Renderer *r = cookie;
+    pthread_mutex_lock(&r->mutex);
+    if (!ring && context == r->waiting_context && fence == r->next_fence &&
+        fence > r->completed) {
+        r->completed = fence;
+        r->fences++;
+    }
+    if (ring == 1 && context == r->gpu_context && fence == r->gpu_next)
+        r->gpu_completed = fence;
+    pthread_mutex_unlock(&r->mutex);
+}
+
+int g2_renderer_open(G2Renderer **out, uint32_t wire, G2RendererCaps *caps)
+{
+    if (!out || !caps) return EINVAL;
+    *out = NULL;
+    memset(caps, 0, sizeof(*caps));
+    if (owner) return EBUSY;
+    G2Renderer *r = calloc(1, sizeof(*r));
+    if (!r) return ENOMEM;
+    r->budget = budget;
+    int ret = pthread_mutex_init(&r->mutex, NULL);
+    if (ret) { free(r); return ret; }
+    r->callbacks.version = 3;
+    r->callbacks.write_context_fence = consumed;
+    /* Darwin lacks eventfd. ASYNC_FENCE_CB without THREAD_SYNC would silently
+     * leave callbacks undelivered; use the public shared-timeline poll API. */
+    const int flags = VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_VENUS |
+        VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_USE_EXTERNAL_BLOB;
+    g2_ticket_init();
+    ret = virgl_renderer_init(r, flags, &r->callbacks);
+    if (!ret) {
+        uint32_t version = 0, size = 0;
+        virgl_renderer_get_cap_set(VENUS_CAPSET, &version, &size);
+        struct virgl_renderer_capset_venus actual = {0};
+        if (size != sizeof(actual) || version != 0) ret = ENOTSUP;
+        else {
+            virgl_renderer_fill_caps(VENUS_CAPSET, version, &actual);
+            *caps = (G2RendererCaps){
+                .id = VENUS_CAPSET, .version = version, .size = size,
+                .wire = actual.wire_format_version, .xml = actual.vk_xml_version,
+                .serialization = actual.vk_ext_command_serialization_spec_version,
+                .venus = actual.vk_mesa_venus_protocol_spec_version,
+                .blob_zero = actual.supports_blob_id_0,
+                .wait_syncs = actual.allow_vk_wait_syncs,
+                .timelines = actual.supports_multiple_timelines,
+                .guest_vram = actual.use_guest_vram,
+            };
+            memcpy(caps->protocol_extensions, actual.vk_extension_mask1,
+                   sizeof(caps->protocol_extensions));
+            if (wire != 1 || actual.wire_format_version != wire ||
+                actual.vk_ext_command_serialization_spec_version != 1 ||
+                actual.vk_mesa_venus_protocol_spec_version != 4 ||
+                !actual.supports_blob_id_0 || !(actual.vk_extension_mask1[0] & 1))
+                ret = ENOTSUP;
+        }
+        if (ret) virgl_renderer_cleanup(r);
+    }
+    if (ret) {
+        pthread_mutex_destroy(&r->mutex);
+        free(r);
+        return ret;
+    }
+    owner = r;
+    *out = r;
+    return 0;
+}
+
+int g2_renderer_set_budget(G2Renderer *r, uint64_t bytes)
+{
+    if (!owns(r) || (bytes != budget && bytes != 2 * budget && !graphics_profile(bytes))) return EINVAL;
+    if (r->counts.contexts || r->counts.resources || r->counts.maps || r->counts.pins) return EBUSY;
+    r->budget = bytes;
+    return 0;
+}
+
+int g2_renderer_close(G2Renderer *r)
+{
+    if (!owns(r)) return EINVAL;
+    if (r->counts.maps || r->counts.resources || r->counts.contexts || r->counts.pins || r->gpu_pending) return EBUSY;
+    /* cleanup joins server/worker/sync threads before releasing the cookie. */
+    virgl_renderer_cleanup(r);
+    g2_ticket_report();
+    pthread_mutex_destroy(&r->mutex);
+    owner = NULL;
+    free(r);
+    return 0;
+}
+
+G2RendererCounts g2_renderer_counts(G2Renderer *r)
+{
+    if (!owns(r)) return (G2RendererCounts){0};
+    pthread_mutex_lock(&r->mutex);
+    G2RendererCounts counts = r->counts;
+    counts.consumed_fences = r->fences;
+    pthread_mutex_unlock(&r->mutex);
+    return counts;
+}
+
+int g2_renderer_context_create(G2Renderer *r, uint32_t id, uint32_t capset)
+{
+    if (!owns(r) || !id) return EINVAL;
+    if (r->poisoned) return EIO;
+    if (capset != VENUS_CAPSET) return ENOTSUP;
+    if (has_context(r, id)) return EEXIST;
+    for (unsigned i = 0; i < MAX_CONTEXTS; ++i) {
+        if (r->contexts[i]) continue;
+        const char name[] = "g2-real-renderer-lab";
+        int ret = virgl_renderer_context_create_with_flags(id, capset, sizeof(name) - 1, name);
+        if (ret) return ret;
+        r->contexts[i] = id;
+        r->counts.contexts++;
+        return 0;
+    }
+    return ENOSPC;
+}
+int g2_renderer_context_destroy(G2Renderer *r, uint32_t id)
+{
+    if (!has_context(r, id)) return ENOENT;
+    if (r->gpu_pending && r->gpu_context == id) return EBUSY;
+    for (unsigned i = 0; i < MAX_RESOURCES; ++i)
+        if (r->resources[i].id && r->resources[i].context == id) return EBUSY;
+    virgl_renderer_context_destroy(id);
+    for (unsigned i = 0; i < MAX_CONTEXTS; ++i)
+        if (r->contexts[i] == id) r->contexts[i] = 0;
+    r->counts.contexts--;
+    return 0;
+}
+
+/* Darwin has no fence eventfd here. Only back off while a fence is live:
+ * short control commands should not each cost a full millisecond. */
+static void wait_for_fence(const G2Renderer *r, unsigned *step)
+{
+    static const long delays_ns[] = {50000, 150000, 400000, 1000000};
+    const unsigned last = sizeof(delays_ns) / sizeof(delays_ns[0]) - 1;
+    const struct timespec pause = {.tv_nsec = delays_ns[graphics_profile(r->budget) ? *step : last]};
+    if (*step < last) ++*step;
+    nanosleep(&pause, NULL);
+}
+
+int g2_renderer_submit(G2Renderer *r, uint32_t context, void *stream, size_t bytes)
+{
+    if (!has_context(r, context)) return ENOENT;
+    if (!stream || !bytes || bytes > 65536 || bytes % 4) return EINVAL;
+    if (r->poisoned || r->next_fence == UINT64_MAX) return EIO;
+    pthread_mutex_lock(&r->mutex);
+    const uint64_t fence = ++r->next_fence;
+    r->waiting_context = context;
+    pthread_mutex_unlock(&r->mutex);
+    g2_ticket_arm(context, 0, fence);
+    int ret = virgl_renderer_submit_cmd(stream, (int)context, (int)(bytes / 4));
+    if (!ret) ret = virgl_renderer_context_create_fence(context, 0, 0, fence);
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 3;
+    unsigned step = 0;
+    while (!ret) {
+        virgl_renderer_context_poll(context);
+        pthread_mutex_lock(&r->mutex);
+        const bool completed = r->completed >= fence;
+        pthread_mutex_unlock(&r->mutex);
+        if (completed) {
+            g2_ticket_done(0);
+            break;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            ret = ETIMEDOUT;
+            break;
+        }
+        if (!g2_ticket_wait(0)) wait_for_fence(r, &step);
+    }
+    if (ret) r->poisoned = true;
+    else r->counts.submissions++;
+    return ret;
+}
+
+int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
+                            uint64_t blob, uint64_t bytes, uint32_t flags)
+{
+    if (!has_context(r, context)) return ENOENT;
+    if (r->poisoned) return EIO;
+    if (!id || !bytes || bytes % (uint64_t)getpagesize()) return EINVAL;
+    if (flags != VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) return ENOTSUP;
+    if (lookup(r, id)) return EEXIST;
+    const uint64_t per_blob = r->budget == game_budget && blob ? 64 * budget :
+                              graphics_profile(r->budget) ? 8 * budget : budget;
+    if (bytes > per_blob || r->counts.bytes > r->budget - bytes) return ENOSPC;
+    /* Mesa replaces the command pool before dropping the previous mapping.
+     * Reserve only that one full-size zero-id allocation, not extra images. */
+    if ((r->budget == bridge_1080_budget || r->budget == app_1080_budget || r->budget == zink_budget)
+        && r->counts.bytes + bytes > r->budget - per_blob
+        && (blob != 0 || bytes != per_blob)) return ENOSPC;
+    for (unsigned i = 0; i < MAX_RESOURCES; ++i) {
+        if (r->resources[i].id) continue;
+        const struct virgl_renderer_resource_create_blob_args args = {
+            .res_handle = id, .ctx_id = context,
+            .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D, .blob_flags = flags,
+            .blob_id = blob, .size = bytes,
+        };
+        int ret = virgl_renderer_resource_create_blob(&args);
+        if (ret) return ret;
+        r->resources[i] = (struct resource){.id = id, .context = context, .size = bytes, .blob = blob};
+        r->counts.resources++;
+        r->counts.bytes += bytes;
+        return 0;
+    }
+    return ENOSPC;
+}
+int g2_renderer_blob_map(G2Renderer *r, uint32_t id, void **pointer,
+                         uint64_t *bytes, uint32_t *cache)
+{
+    if (!pointer || !bytes || !cache) return EINVAL;
+    *pointer = NULL; *bytes = 0; *cache = 0;
+    struct resource *res = lookup(r, id);
+    if (!res) return ENOENT;
+    if (res->mapped) return EBUSY;
+    int ret = virgl_renderer_resource_get_map_info(id, cache);
+    if (ret) return ret;
+    if (*cache != VIRGL_RENDERER_MAP_CACHE_CACHED) return ENOTSUP;
+    void *map = NULL;
+    uint64_t size = 0;
+    ret = virgl_renderer_resource_map(id, &map, &size);
+    if (ret) return ret;
+    res->mapped = true;
+    r->counts.maps++;
+    if (!map || size != res->size || (uintptr_t)map % (uintptr_t)getpagesize()) {
+        int undo = g2_renderer_blob_unmap(r, id);
+        return undo ? undo : EIO;
+    }
+    *pointer = map; *bytes = size;
+    return 0;
+}
+int g2_renderer_blob_unmap(G2Renderer *r, uint32_t id)
+{
+    struct resource *res = lookup(r, id);
+    if (!res) return ENOENT;
+    if (!res->mapped) return EINVAL;
+    if (res->pins) return EBUSY;
+    int ret = virgl_renderer_resource_unmap(id);
+    if (!ret) { res->mapped = false; r->counts.maps--; }
+    return ret;
+}
+int g2_renderer_blob_destroy(G2Renderer *r, uint32_t id)
+{
+    struct resource *res = lookup(r, id);
+    if (!res) return ENOENT;
+    if (res->mapped || res->pins) return EBUSY;
+    virgl_renderer_resource_unref(id);
+    r->counts.resources--;
+    r->counts.bytes -= res->size;
+    memset(res, 0, sizeof(*res));
+    return 0;
+}
+int g2_renderer_blob_references(G2Renderer *r, uint32_t context, uint64_t blob)
+{
+    if (!owns(r)) return 0;
+    for (unsigned i = 0; i < MAX_RESOURCES; ++i)
+        if (r->resources[i].id && r->resources[i].context == context && r->resources[i].blob == blob) return 1;
+    return 0;
+}
+int g2_renderer_blob_export_fd(G2Renderer *r, uint32_t id, uint32_t *type, int *fd)
+{
+    if (!type || !fd) return EINVAL;
+    *type = 0; *fd = -1;
+    if (!lookup(r, id)) return ENOENT;
+    return virgl_renderer_resource_export_blob(id, type, fd);
+}
+int g2_renderer_blob_pin(G2Renderer *r, uint32_t id, uint32_t context, uint64_t blob)
+{
+    struct resource *res = lookup(r, id);
+    if (!res || res->context != context || res->blob != blob) return ENOENT;
+    if (!res->mapped || res->pins) return EBUSY;
+    res->pins++; r->counts.pins++;
+    return 0;
+}
+int g2_renderer_blob_unpin(G2Renderer *r, uint32_t id)
+{
+    struct resource *res = lookup(r, id);
+    if (!res) return ENOENT;
+    if (!res->pins) return EINVAL;
+    res->pins--; r->counts.pins--;
+    return 0;
+}
+uint32_t g2_renderer_blob_wire_id(G2Renderer *r, uint32_t id)
+{ return lookup(r, id) ? id : 0; }
+int g2_renderer_capset_bytes(G2Renderer *r, uint32_t id, uint32_t version,
+                             void *bytes, size_t capacity, uint32_t *size)
+{
+    if (!owns(r) || !bytes || !size || id != VENUS_CAPSET || version) return EINVAL;
+    uint32_t max_version;
+    virgl_renderer_get_cap_set(id, &max_version, size);
+    if (max_version || !*size || *size > capacity) return ENOTSUP;
+    virgl_renderer_fill_caps(id, version, bytes);
+    return 0;
+}
+int g2_renderer_attach(G2Renderer *r, uint32_t context, uint32_t id, int attach)
+{
+    struct resource *res = lookup(r, id);
+    if (!has_context(r, context) || !res || res->context != context) return ENOENT;
+    if (attach) virgl_renderer_ctx_attach_resource((int)context, (int)id);
+    else virgl_renderer_ctx_detach_resource((int)context, (int)id);
+    return 0;
+}
+int g2_renderer_submit_ring(G2Renderer *r, uint32_t context, void *stream, size_t bytes, uint32_t ring)
+{
+    if (ring > 1) return ENOTSUP;
+    if (!ring) return g2_renderer_submit(r, context, stream, bytes);
+    uint64_t fence = 0;
+    int ret = g2_renderer_gpu_begin(r, context, stream, bytes, &fence);
+    if (ret) return ret;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline); deadline.tv_sec += 3;
+    unsigned step = 0;
+    while ((ret = g2_renderer_gpu_poll(r, context, fence)) == EAGAIN) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            ret = ETIMEDOUT; break;
+        }
+        if (!g2_ticket_wait(1)) wait_for_fence(r, &step);
+    }
+    if (ret) r->poisoned = true;
+    return ret;
+}
+
+int g2_renderer_gpu_begin(G2Renderer *r, uint32_t context, void *stream, size_t bytes, uint64_t *token)
+{
+    if (!has_context(r, context) || !token) return EINVAL;
+    *token = 0;
+    if (r->gpu_pending || r->gpu_next == UINT64_MAX) return EBUSY;
+    if (r->poisoned) return EIO;
+    /* A fence-only exec has no CPU stream to decode, not an empty GPU
+     * timeline. Still retire via the normal virgl context-fence callback. */
+    int ret = bytes ? g2_renderer_submit(r, context, stream, bytes) : 0;
+    if (ret) return ret;
+    pthread_mutex_lock(&r->mutex);
+    r->gpu_context = context;
+    const uint64_t fence = ++r->gpu_next;
+    r->gpu_pending = true;
+    pthread_mutex_unlock(&r->mutex);
+    g2_ticket_arm(context, 1, fence);
+    ret = virgl_renderer_context_create_fence(context, 0, 1, fence);
+    /* On failure, submission may still own memory: fail closed, never clear it. */
+    if (ret) { r->poisoned = true; return ret; }
+    *token = fence;
+    return 0;
+}
+
+int g2_renderer_gpu_status(G2Renderer *r, uint32_t context, uint64_t token)
+{
+    if (!has_context(r, context) || !r->gpu_pending || context != r->gpu_context || token != r->gpu_next) return ENOENT;
+    virgl_renderer_context_poll(context);
+    pthread_mutex_lock(&r->mutex);
+    const bool completed = r->gpu_completed >= token;
+    pthread_mutex_unlock(&r->mutex);
+    return completed ? 0 : EAGAIN;
+}
+int g2_renderer_gpu_poll(G2Renderer *r, uint32_t context, uint64_t token)
+{
+    int result = g2_renderer_gpu_status(r, context, token);
+    if (!result) {
+        g2_ticket_done(1);
+        r->gpu_pending = false;
+    }
+    return result;
+}

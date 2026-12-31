@@ -1,0 +1,30 @@
+// One complete, aligned host-owned CWA4 snapshot. No shared reads or I/O.
+#![no_std]
+
+struct Header {
+    magic:u32, sequence:u32, dropped:u32, frames:u32,
+    stream:u64, ready_ns:u64, write_ns:u64, sum:u32, rate:u32
+}
+
+#[no_mangle]
+pub fn cw_pcm_validate_v4(p:*Header, bytes:u32)->u32 {
+    let addr:u64=p as u64;
+    if bytes!=1968 || addr==0 || (addr&7)!=0 {return 0;}
+    if p.magic!=0x34415743 || p.rate!=48000 || p.frames==0 || p.frames>480 ||
+       p.stream==0 || p.ready_ns==0 || p.ready_ns>p.write_ns {return 0;}
+
+    let samples:*u16=(addr+48) as *u16;
+    let end:u32=2*p.frames;
+    let mut i:u32=0;
+    let mut sum:u32=2166136261;
+    while i<end {
+        sum=(sum^(samples[i] as u32))*16777619;
+        i+=1;
+    }
+    if sum!=p.sum {return 0;}
+    while i<960 {
+        if samples[i]!=0 {return 0;}
+        i+=1;
+    }
+    return p.frames;
+}

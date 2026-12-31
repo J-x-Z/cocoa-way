@@ -1,0 +1,76 @@
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_actions.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_actions.rs
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_actions.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_actions.rs
+@@ -22,6 +22,19 @@ pub(super) fn parse_command(value: &str) -> Result<KeyCommand, &'static str> {
+     if key.contains([':', ',']) {
+         return Err("hold");
+     }
++    // Cocoa-Way: only the printable positions otherwise sent as US text taps.
++    // Modifiers and named keys keep their existing independent hold tokens.
++    if let Some(hex) = key.strip_prefix("hid-") {
++        if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err("hold");
++        }
++        let usage = u8::from_str_radix(hex, 16).map_err(|_| "hold")?;
++        if !matches!(usage, 0x04..=0x27 | 0x2d..=0x31 | 0x33..=0x38) {
++            return Err("hold");
++        }
++        let action = SetupInputAction::Key { name: "chord", modifier: 0, usage };
++        return Ok(KeyCommand::Hold { action, down });
++    }
+     // Linux viewer only: the ISO grave position, right Alt (often AltGr) and keypad Enter.
+     // No raw usages, text conversions or changes to the Windows chord grammar.
+     let physical = match key {
+diff --git a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_hold_tests.rs b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_hold_tests.rs
+--- a/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_hold_tests.rs
++++ b/crates/bridgevm-hvf/examples/hvf_gic_boot_probe/live_input/key_hold_tests.rs
+@@ -186,3 +186,49 @@ fn at_most_six_keys_are_held_and_a_seventh_is_rejected() {
+     apply(&mut input, &mut platform, &mut mem, "KEY up:ctrl+left");
+     assert_eq!(read_bytes(&mem, buffer(6), 8), [0, 0, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0]);
+ }
++
++#[test]
++fn hid_holds_only_accept_printable_positions() {
++    for usage in 0..=u8::MAX {
++        let valid = matches!(usage, 0x04..=0x27 | 0x2d..=0x31 | 0x33..=0x38);
++        for prefix in ["down:", "up:"] {
++            let key = format!("{prefix}hid-{usage:02x}");
++            assert_eq!(key_actions::parse_command(&key).is_ok(), valid, "{key}");
++        }
++    }
++    for key in [
++        "hid-04", "down:hid-4", "up:hid-004", "down:hid-+4", "down:hid-gg",
++        "down:hid-04,enter", "down:hid-04\nRESET", "up:hid-04:foo", "down:ctrl+hid-04",
++    ] {
++        assert!(key_actions::parse_command(key).is_err(), "{key}");
++    }
++}
++
++#[test]
++fn hid_wasd_and_shift_from_control_file_reach_the_boot_keyboard() {
++    use std::io::Write;
++    let path = std::env::temp_dir().join(format!("wasd-{}.ctl", std::process::id()));
++    let mut file = std::fs::File::create_new(&path).unwrap();
++    let mut input = LiveInputController::without_file();
++    input.source = Some(InputControlFile::from_path(path.clone()));
++    let (mut platform, mut mem) = keyboard(10);
++    for (i, (line, report)) in [
++        ("KEY down:hid-1a", [0, 0, 0x1a, 0, 0, 0, 0, 0]),
++        ("KEY down:shift",  [2, 0, 0x1a, 0, 0, 0, 0, 0]),
++        ("KEY down:hid-04", [2, 0, 0x1a, 0x04, 0, 0, 0, 0]),
++        ("KEY down:hid-16", [2, 0, 0x1a, 0x04, 0x16, 0, 0, 0]),
++        ("KEY down:hid-07", [2, 0, 0x1a, 0x04, 0x16, 0x07, 0, 0]),
++        ("KEY up:hid-04",   [2, 0, 0x1a, 0x16, 0x07, 0, 0, 0]),
++        ("KEY up:shift",    [0, 0, 0x1a, 0x16, 0x07, 0, 0, 0]),
++        ("KEY up:hid-07",   [0, 0, 0x1a, 0x16, 0, 0, 0, 0]),
++        ("KEY up:hid-16",   [0, 0, 0x1a, 0, 0, 0, 0, 0]),
++        ("KEY up:hid-1a",   [0; 8]),
++    ].into_iter().enumerate() {
++        writeln!(file, "{line}").unwrap();
++        input.read_new_commands();
++        input.apply_pending(&mut platform, &mut mem, Instant::now());
++        assert_eq!(read_bytes(&mem, buffer(i as u64), 8), report, "{line}");
++        assert_eq!(input.followup(&platform), None);
++    }
++    std::fs::remove_file(path).unwrap();
++}

@@ -1,0 +1,67 @@
+#![no_std]
+
+// Local, aligned inputs only. The C facade checks lengths and disjoint output.
+
+struct Indexed {
+    index_count:u32, instances:u32, first_index:u32, base_vertex:i32, first_instance:u32
+}
+
+struct Run {
+    first:u32, count:u32, material:u32, indices:u32
+}
+
+// Keep argument ordering and holes in the index buffer. The legacy policy
+// accepts only zero bases; the R32 policy checks the actual immutable indices.
+fn group(args:*Indexed, materials:*u32, draws:u32, textures:u32,
+         ib_indices:u32, limit:u32, runs:*Run, ib:*u32, vertices:u32)->u32 {
+    let mut i:u32=0;
+    let mut used:u32=0;
+    let mut end:u32=0;
+    let mut first:u32=0;
+    let mut material:u32=0;
+    let mut indices:u32=0;
+    while i<draws {
+        let d:*Indexed=args+i;
+        let mat:u32=materials[i];
+        if mat>=textures || d.instances!=1 || d.first_instance!=0 ||
+           d.index_count==0 || d.index_count%3!=0 || d.first_index%3!=0 ||
+           d.first_index<end || d.first_index>ib_indices ||
+           d.index_count>ib_indices-d.first_index {return 0;}
+        if vertices==0 {
+            if d.base_vertex!=0 {return 0;}
+        } else {
+            let base:u32=d.base_vertex as u32;
+            if d.base_vertex<0 || base>=vertices {return 0;}
+            let stop:u32=d.first_index+d.index_count;
+            let mut j:u32=d.first_index;
+            while j<stop {
+                if ib[j]>=vertices-base {return 0;}
+                j+=1;
+            }
+        }
+        if i!=0 && (material!=mat || i-first==limit) {
+            runs[used]=Run {first:first, count:i-first, material:material, indices:indices};
+            used+=1;
+            first=i;
+            indices=0;
+        }
+        material=mat;
+        end=d.first_index+d.index_count;
+        indices+=d.index_count;
+        i+=1;
+    }
+    runs[used]=Run {first:first, count:i-first, material:material, indices:indices};
+    used+1
+}
+
+#[no_mangle]
+pub fn cw_mdi_groups_v1(args:*Indexed, materials:*u32, draws:u32, textures:u32,
+                        ib_indices:u32, limit:u32, runs:*Run)->u32 {
+    group(args,materials,draws,textures,ib_indices,limit,runs,materials,0)
+}
+
+#[no_mangle]
+pub fn cw_mdi_groups_r32_v1(args:*Indexed, materials:*u32, draws:u32, textures:u32,
+                            ib_indices:u32, limit:u32, runs:*Run, ib:*u32, vertices:u32)->u32 {
+    group(args,materials,draws,textures,ib_indices,limit,runs,ib,vertices)
+}

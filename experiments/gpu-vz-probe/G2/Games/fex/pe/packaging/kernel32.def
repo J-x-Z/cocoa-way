@@ -1,0 +1,14 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+GetModuleHandleA
+GetProcAddress
+GetStdHandle
+GetSystemInfo
+GetNativeSystemInfo
+IsWow64Process
+GetCurrentProcess
+GetCurrentProcessId
+GetEnvironmentVariableA
+GetWindowsDirectoryA
+WriteFile
+ExitProcess

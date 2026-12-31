@@ -1,0 +1,11 @@
+select disk 1
+convert gpt
+create partition efi size=260
+format quick fs=fat32 label=CWBOOT
+assign letter=S
+create partition msr size=16
+create partition primary
+format quick fs=ntfs label=Windows
+assign letter=W
+list volume
+exit

@@ -1,0 +1,123 @@
+// VirtIO GPU: decode host-private snapshots, never guest RAM.
+// Each packet begins at a 16-byte aligned offset. The host owns capacities,
+// descriptor ordering, resource authorization and actual fence retirement.
+#![no_std]
+
+// The provider retains its native mappings; these records never come from
+// the guest. A pin on a previous page in the batch also detects duplicates.
+struct Page {
+    id:u32, context:u32, size:u64, blob:u64,
+    generation:u32, mapped:u16, pins:u16
+}
+struct Hold {
+    id:u32, context:u32, blob:u64, slot:u32, generation:u32
+}
+
+#[no_mangle]
+pub fn cw_gpu_acquire_v1(pages:*Page, capacity:u32, holds:*Hold, count:u32, context:u32)->u32 {
+    if context==0 || capacity==0 || capacity>64 || count>capacity {return 1;}
+    let mut i:u32=0;
+    let mut error:u32=1;
+    while i<count {
+        let slot:u32=holds[i].slot;
+        if slot>=capacity || holds[i].context!=context || holds[i].id==0 || holds[i].generation==0 {break;}
+        if pages[slot].context!=context || pages[slot].id!=holds[i].id ||
+           pages[slot].blob!=holds[i].blob || pages[slot].generation!=holds[i].generation {break;}
+        if pages[slot].mapped==0 || pages[slot].pins!=0 {error=2; break;}
+        pages[slot].pins=1;
+        i+=1;
+    }
+    if i==count {return 0;}
+    while i!=0 {
+        i-=1;
+        let slot:u32=holds[i].slot;
+        pages[slot].pins=0;
+    }
+    error
+}
+
+struct Packet {
+    offset:u32, length:u32, capacity:u32, kind:u32,
+    command:u32, flags:u32, context:u32, ring:u32,
+    size:u32, fence_lo:u32, fence_hi:u32, reserved:u32
+}
+
+// kind: 0 control handled by the standard backend, 1 bad header,
+// 2 invalid submit payload (after context lookup), 3 executable submit.
+// On a broken arena contract nothing is dispatched, even a valid prefix.
+#[no_mangle]
+pub fn cw_gpu_decode_v1(arena:*u32, bytes:u32, entries:*Packet, count:u32, queue:u32)->u32 {
+    if count==0 || count>8 || queue>1 {return 0;}
+    let mut i:u32=0;
+    let mut end:u32=0;
+    while i<count {
+        let start:u32=entries[i].offset;
+        let n:u32=entries[i].length;
+        let cap:u32=entries[i].capacity;
+        if (start&15)!=0 || start<end || start>bytes || n<24 || n>131104 {return 0;}
+        if n>bytes-start {return 0;}
+        end=start+n;
+        let h:u32=start>>2;
+        let cmd:u32=arena[h];
+        let flags:u32=arena[h+1];
+        let tail:u32=arena[h+5];
+        let ring:u32=tail&255;
+        let mut size:u32=0;
+        if n>=28 {size=arena[h+6];}
+        let mut kind:u32=0;
+        if cmd==519 {
+            kind=1;
+            if cap>=24 && queue==0 && tail<=1 && flags<=3 && flags!=2 && (ring==0 || flags==3) {
+                kind=2;
+                if n>=32 && size==n-32 && size<=65536 && (size&3)==0 && (size!=0 || ring==1) {
+                    if arena[h+7]==0 {kind=3;}
+                }
+            }
+        }
+        entries[i]=Packet { offset:start, length:n, capacity:cap, kind:kind,
+            command:cmd, flags:flags, context:arena[h+4], ring:ring, size:size,
+            fence_lo:arena[h+2], fence_hi:arena[h+3], reserved:0 };
+        i+=1;
+    }
+    count
+}
+
+// Encode after submission or fence completion, never while decoding the batch.
+// Preserve the original flags/context/ring even on a rejected request.
+#[no_mangle]
+pub fn cw_gpu_reply_v1(p:*Packet, code:u32, out:*u32)->u32 {
+    if p.command!=519 || p.kind==0 || p.kind>3 || p.capacity<24 {return 0;}
+    let mut lo:u32=0;
+    let mut hi:u32=0;
+    if (p.flags&1)!=0 {
+        lo=p.fence_lo;
+        hi=p.fence_hi;
+    }
+    out[0]=code;
+    out[1]=p.flags;
+    out[2]=lo;
+    out[3]=hi;
+    out[4]=p.context;
+    out[5]=p.ring;
+    24
+}
+
+// Fold only the receipt of an already executed submit. The VZ host has
+// returned the queue element; no packet, pin or fence is retained here.
+// Storage: 2 u32 (context, count), followed by 128 bytes of ring bits.
+#[no_mangle]
+pub fn cw_gpu_span_v1(span:*u32, p:*Packet, generation:u64, code:u32, fenced:u32)->u32 {
+    if generation!=0 || code!=4352 || p.kind!=3 || p.command!=519 ||
+       p.context==0 || p.length!=56 || p.size!=24 || p.ring>1 || fenced!=p.ring {return 0;}
+    let n:u32=span[1];
+    if n>=1024 || (n!=0 && span[0]!=p.context) {return 2;}
+    let lanes:*u8=(span+2) as *u8;
+    let byte:u32=n>>3;
+    let bit:u32=n&7;
+    let mut mask:u32=0;
+    if bit!=0 {mask=lanes[byte] as u32;}
+    lanes[byte]=(mask|(p.ring<<bit)) as u8;
+    span[0]=p.context;
+    span[1]=n+1;
+    1
+}

@@ -1,0 +1,4 @@
+{
+    global: __wine_unix_call_funcs; __wine_unix_call_wow64_funcs;
+    local: *;
+};

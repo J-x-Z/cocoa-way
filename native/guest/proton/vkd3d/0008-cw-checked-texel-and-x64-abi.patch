@@ -1,0 +1,180 @@
+From: Cocoa-Way G2 local lab
+Subject: [LOCAL] Gate Veneer 0002, bound typed and raw views, match release ordinals
+Date: 2026-12-27
+
+Applies to VKD3D-Proton v3.2 after Veneer 0002, 0003 and 0004.
+Retain the original device, resource and memory rules. Require the actual
+typed offset path on coarse devices and reject unrepresentable views.
+Keep the x64 ordinal ABI and identify this non-upstream build separately.
+SPDX-License-Identifier: GPL-3.0-or-later
+---
+diff --git a/libs/vkd3d/cw_texel.h b/libs/vkd3d/cw_texel.h
+new file mode 100644
+--- /dev/null
++++ b/libs/vkd3d/cw_texel.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * Cocoa-Way G2, 2026-12-27: narrow Veneer 0002 to checked offset views.
++ * Property records are read only; no Vulkan limits are rewritten.
++ */
++#ifndef CW_TEXEL_H
++#define CW_TEXEL_H
++
++static inline bool cw_coarse(const VkPhysicalDeviceVulkan13Properties *p)
++{
++    return (!p->storageTexelBufferOffsetSingleTexelAlignment && p->storageTexelBufferOffsetAlignmentBytes != 1)
++            || (!p->uniformTexelBufferOffsetSingleTexelAlignment && p->uniformTexelBufferOffsetAlignmentBytes != 1);
++}
++
++static inline bool cw_coarse_supported(const VkPhysicalDeviceVulkan13Properties *p, bool buffer, bool heap)
++{
++    const uint64_t a = p->storageTexelBufferOffsetAlignmentBytes;
++    const uint64_t b = p->uniformTexelBufferOffsetAlignmentBytes;
++    return !buffer && !heap && a && !(a & (a - 1)) && b && !(b & (b - 1));
++}
++
++static inline bool cw_texel_view_ok(const VkPhysicalDeviceVulkan13Properties *p,
++        uint64_t offset, uint64_t range, uint32_t bytes, uint32_t max_elements)
++{
++    /* Either usage may exist on the backing buffer. Require both alignments,
++     * even for a view requesting only one. Never rebase or extend a view. */
++    if (!cw_coarse(p))
++        return true;
++    return cw_coarse_supported(p, false, false) && bytes && range && range <= UINT64_MAX - offset
++            && range % bytes == 0 && range / bytes <= max_elements
++            && offset % p->storageTexelBufferOffsetAlignmentBytes == 0
++            && offset % p->uniformTexelBufferOffsetAlignmentBytes == 0;
++}
++
++#endif
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -24,6 +24,7 @@
+ #include "vkd3d_timestamp_profiler.h"
+ #include "vkd3d_platform.h"
+ #include "vkd3d_d3dkmt.h"
++#include "cw_texel.h"
+ 
+ #ifdef VKD3D_ENABLE_RENDERDOC
+ #include "vkd3d_renderdoc.h"
+@@ -647,7 +648,7 @@
+     HRESULT hr;
+     uint32_t loader_version = VK_API_VERSION_1_0;
+ 
+-    TRACE("Build: %s.\n", vkd3d_version);
++    INFO("CW-G2 vkd3d-proton build: %s.\n", vkd3d_version);
+ 
+     memset(instance, 0, sizeof(*instance));
+ 
+@@ -2609,12 +2610,15 @@
+ 
+     if (!single_storage_texel || !single_uniform_texel)
+     {
+-        if (vulkan_info->EXT_descriptor_buffer)
+-        {
+-            ERR("Lacking support for single texel alignment.\n");
+-            return E_INVALIDARG;
+-        }
+-        WARN("Lacking support for single texel alignment, relying on the typed offset buffer.\n");
++        if (!cw_coarse_supported(&physical_device_info->vulkan_1_3_properties,
++                vulkan_info->EXT_descriptor_buffer, vulkan_info->EXT_descriptor_heap))
++        {
++            ERR("Lacking support for single texel alignment.\n");
++            return E_INVALIDARG;
++        }
++        WARN("CW-G2 v3.2 veneer-0002: coarse texel storage=%"PRIu64" uniform=%"PRIu64", requiring typed offset buffer.\n",
++                (uint64_t)physical_device_info->vulkan_1_3_properties.storageTexelBufferOffsetAlignmentBytes,
++                (uint64_t)physical_device_info->vulkan_1_3_properties.uniformTexelBufferOffsetAlignmentBytes);
+     }
+ 
+     /* Disable unused Vulkan features. The following features need to remain enabled
+@@ -10764,6 +10768,17 @@
+     if (FAILED(hr = vkd3d_bindless_state_init(&device->bindless_state, device)))
+         goto out_cleanup_global_descriptor_buffer;
+ 
++    if (cw_coarse(&device->device_info.vulkan_1_3_properties))
++    {
++        if (!(device->bindless_state.flags & VKD3D_TYPED_OFFSET_BUFFER) || d3d12_device_uses_descriptor_buffers(device))
++        {
++            ERR("CW-G2: no typed offset path for coarse texels.\n");
++            hr = E_INVALIDARG;
++            goto out_cleanup_bindless_state;
++        }
++        WARN("CW-G2: typed offset path confirmed; texel guard enabled.\n");
++    }
++
+     if (FAILED(hr = vkd3d_view_map_init(&device->sampler_map.map)))
+         goto out_cleanup_bindless_state;
+ 
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -24,6 +24,7 @@
+ 
+ #include "vkd3d_private.h"
+ #include "vkd3d_d3dkmt.h"
++#include "cw_texel.h"
+ #include "vkd3d_rw_spinlock.h"
+ #include "vkd3d_descriptor_debug.h"
+ #include "hashmap.h"
+@@ -5150,6 +5151,12 @@
+     VkBufferViewCreateInfo view_desc;
+     VkResult vr;
+ 
++    if (!cw_texel_view_ok(&device->device_info.vulkan_1_3_properties, offset, range, 4,
++            device->device_info.properties2.properties.limits.maxTexelBufferElements))
++    {
++        ERR("CW-G2: rejecting raw texel view offset=%"PRIu64" range=%"PRIu64".\n", (uint64_t)offset, (uint64_t)range);
++        return false;
++    }
+     if (offset % 4)
+         FIXME("Offset %#"PRIx64" violates the required alignment 4.\n", offset);
+ 
+@@ -5179,6 +5186,12 @@
+     if (vkd3d_format_is_compressed(format))
+     {
+         WARN("Invalid format for buffer view %#x.\n", format->dxgi_format);
++        return false;
++    }
++    if (!cw_texel_view_ok(&device->device_info.vulkan_1_3_properties, offset, range, format->byte_count,
++            device->device_info.properties2.properties.limits.maxTexelBufferElements))
++    {
++        ERR("CW-G2: rejecting typed texel view offset=%"PRIu64" range=%"PRIu64".\n", (uint64_t)offset, (uint64_t)range);
+         return false;
+     }
+ 
+diff --git a/libs/d3d12/d3d12.def b/libs/d3d12/d3d12.def
+--- a/libs/d3d12/d3d12.def
++++ b/libs/d3d12/d3d12.def
+@@ -3,10 +3,10 @@
+ EXPORTS
+     D3D12CreateDevice @101
+     D3D12GetDebugInterface @102
+-    D3D12CreateRootSignatureDeserializer
+-    D3D12CreateVersionedRootSignatureDeserializer
++    D3D12CreateRootSignatureDeserializer @95
++    D3D12CreateVersionedRootSignatureDeserializer @96
+ 
+-    D3D12EnableExperimentalFeatures
+-    D3D12SerializeRootSignature
+-    D3D12SerializeVersionedRootSignature
+-    D3D12GetInterface
++    D3D12EnableExperimentalFeatures @97
++    D3D12SerializeRootSignature @99
++    D3D12SerializeVersionedRootSignature @100
++    D3D12GetInterface @98
+diff --git a/vkd3d_build.h.in b/vkd3d_build.h.in
+--- a/vkd3d_build.h.in
++++ b/vkd3d_build.h.in
+@@ -1,3 +1,3 @@
+ #include <stdint.h>
+ 
+-static const uint64_t vkd3d_build = 0x@VCS_TAG@;
++static const uint64_t vkd3d_build = 0x16ff748c00203401ull;
+diff --git a/vkd3d_version.h.in b/vkd3d_version.h.in
+--- a/vkd3d_version.h.in
++++ b/vkd3d_version.h.in
+@@ -1 +1 @@
+-static const char vkd3d_version[] = "@VCS_TAG@";
++static const char vkd3d_version[] = "v3.2-16ff748-cw-g2-veneer-0002-0003-0004-r1";

@@ -17,17 +17,20 @@ mod apple_update_notice;
 mod application_model;
 mod audio;
 mod clipboard_transfer;
+mod config_file;
 mod connections;
 mod container_mode;
 mod container_sessions;
 mod control_api;
 mod control_protocol;
+mod game_preview;
+mod game_session;
 mod desktop_background;
 mod diagnostics;
 mod display_link;
 mod event_loop_signal;
 mod event_turn;
-mod frame_clock;
+use cocoa_way_core::frame_clock;
 mod i18n;
 mod image_resources;
 mod input_policy;
@@ -36,6 +39,7 @@ mod latency_trace;
 mod layout;
 mod lifecycle;
 mod lifecycle_producers;
+mod machines;
 mod macos_gestures;
 #[cfg(target_os = "macos")]
 mod macos_preferences;
@@ -214,11 +218,16 @@ fn command_line_request(arguments: &[String]) -> Option<CommandLineRequest> {
 
 fn print_command_line_request(request: CommandLineRequest) {
     match request {
-        CommandLineRequest::Help => println!(
-            "cocoa-way {}\n\nUsage: cocoa-way\n       cocoa-way --help\n       cocoa-way --version\n       cocoa-way --check-environment\n\nStartup installs a menu bar control without opening windows. Open Applications or New Display Window from the menu when needed. The Wayland socket is ready for command-line clients. Environment checks do not start containers.",
-            env!("CARGO_PKG_VERSION")
-        ),
-        CommandLineRequest::Version => println!("cocoa-way {}", env!("CARGO_PKG_VERSION")),
+        CommandLineRequest::Help => {
+            println!(
+                "{}\n\nUsage: cocoa-way\n       cocoa-way --help\n       cocoa-way --version\n       cocoa-way --check-environment\n\nStartup installs a menu bar control without opening windows. Open Applications or New Display Window from the menu when needed. The Wayland socket is ready for command-line clients. Environment checks do not start containers.",
+                startup::version_label("cocoa-way")
+            );
+            if startup::is_developer_preview() {
+                println!("For first steps, open the Developer Preview Guide from the menu bar.");
+            }
+        }
+        CommandLineRequest::Version => println!("{}", startup::version_label("cocoa-way")),
         CommandLineRequest::Environment => {
             let keyboard = runtime_paths::configure_xkb_config_root();
             let home = startup::validate_home(std::env::var_os("HOME").as_deref());
@@ -3999,10 +4008,12 @@ fn create_event_handler(
     )
     .map_err(|error| format!("Cocoa-Way input initialization failed: {error}"))?;
     state.latency_trace = latency_trace;
-    let clipboard_proxy = event_proxy.clone();
-    state.set_host_clipboard_waker(std::sync::Arc::new(move || {
-        let _ = clipboard_proxy.send_event(());
-    }));
+    if state.host_clipboard_enabled() {
+        let clipboard_proxy = event_proxy.clone();
+        state.set_host_clipboard_waker(std::sync::Arc::new(move || {
+            let _ = clipboard_proxy.send_event(());
+        }));
+    }
     let initial_size = renderer.window.inner_size();
     let (initial_width, initial_height) = layout::sanitize_logical_size(
         f64::from(initial_size.width),
@@ -4394,6 +4405,12 @@ fn create_event_handler(
                     }
                 }
                 CompositorMessage::OpenPanel(page) => menu_bar::open_panel(page),
+                CompositorMessage::MachinesChanged => {
+                    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                        menu_bar::refresh_machines(mtm);
+                        container_mode::machines_changed();
+                    }
+                }
                 CompositorMessage::ShowDefaultDisplay => {
                     if display_worker_slot.is_none() {
                         reveal_first_desktop_client = false;
@@ -6937,7 +6954,9 @@ fn create_event_handler(
                     }
                 }
                 if now >= next_maintenance {
-                    state.poll_host_clipboard();
+                    if state.host_clipboard_enabled() {
+                        state.poll_host_clipboard();
+                    }
                     reap_classic_connections(&mut active_classic_connections);
                     let previous_active_count = active_container_sessions.len();
                     reap_exited_managed_displays(
@@ -6992,6 +7011,7 @@ fn create_event_handler(
                     let redraw_delta = perf_redraws.saturating_sub(perf_last_redraws);
                     let commit_delta = state.commit_counter.saturating_sub(perf_last_commits);
                     render_progress.surface_commits = state.commit_counter;
+                    render_progress.surface_upload = Some(metal_renderer::upload::transfers());
                     container_mode::record_performance_snapshot(
                         redraw_delta as f64 / elapsed,
                         commit_delta as f64 / elapsed,
@@ -7132,8 +7152,13 @@ fn create_event_handler(
                         sender.clone(),
                         mtm,
                     );
-                    apple_update_notice::probe(sender.clone());
-                    app_update::probe(sender.clone());
+                    if display_worker_slot.is_none() {
+                        machines::initialize(sender.clone());
+                    }
+                    if !startup::is_developer_preview() {
+                        apple_update_notice::probe(sender.clone());
+                        app_update::probe(sender.clone());
+                    }
                     container_mode::set_event_sender(sender);
                     // Disable macOS tab bar via NSView -> NSWindow
                     {
@@ -7173,6 +7198,7 @@ fn create_event_handler(
             Event::LoopExiting => {
                 lifecycle_producers::GLOBAL.close();
                 if display_worker_slot.is_none() {
+                    machines::shutdown();
                     if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
                         menu_bar::remove_status_item(mtm);
                     }

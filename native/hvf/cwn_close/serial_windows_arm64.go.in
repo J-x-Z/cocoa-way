@@ -1,0 +1,299 @@
+//go:build windows && arm64
+
+// Part of the trusted cold-boot controller, not a stand-alone installer.
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const (
+	cwncRoot   = `D:\`
+	cwncSystem = `C:\Windows\System32`
+	cwncPort   = `Global\org.cocoaway.gpu.lab.v1`
+	cwncPCI    = `PCI\VEN_1AF4&DEV_1043`
+)
+
+var (
+	cwncKernel = syscall.NewLazyDLL("kernel32.dll")
+	cwncADV    = syscall.NewLazyDLL(cwncSystem + "\\advapi32.dll")
+)
+
+func cwncMedia() bool {
+	var label, fs [32]uint16
+	root := syscall.StringToUTF16Ptr(cwncRoot)
+	kind, _, _ := cwncKernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(root)))
+	ok, _, _ := cwncKernel.NewProc("GetVolumeInformationW").Call(uintptr(unsafe.Pointer(root)),
+		uintptr(unsafe.Pointer(&label[0])), uintptr(len(label)), 0, 0, 0,
+		uintptr(unsafe.Pointer(&fs[0])), uintptr(len(fs)))
+	return kind == 3 && ok != 0 && syscall.UTF16ToString(label[:]) == "CWNC1" &&
+		syscall.UTF16ToString(fs[:]) == "FAT"
+}
+
+func cwncAdmin() bool {
+	current, err := syscall.GetCurrentProcess()
+	var token syscall.Token
+	if err != nil || syscall.OpenProcessToken(current, syscall.TOKEN_QUERY, &token) != nil {
+		return false
+	}
+	defer token.Close()
+	var elevated, returned, member uint32
+	if syscall.GetTokenInformation(token, syscall.TokenElevation, (*byte)(unsafe.Pointer(&elevated)),
+		4, &returned) != nil || returned != 4 || elevated == 0 {
+		return false
+	}
+	var sid [17]uint32
+	size := uint32(unsafe.Sizeof(sid))
+	ok, _, _ := cwncADV.NewProc("CreateWellKnownSid").Call(26, 0, // WinBuiltinAdministratorsSid
+		uintptr(unsafe.Pointer(&sid[0])), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 {
+		return false
+	}
+	ok, _, _ = cwncADV.NewProc("CheckTokenMembership").Call(0, uintptr(unsafe.Pointer(&sid[0])),
+		uintptr(unsafe.Pointer(&member)))
+	return ok != 0 && member != 0
+}
+
+// Refuse to stage a driver on a system without the expected controller.
+// CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT, no phantom devices.
+func cwncController() bool {
+	cm := syscall.NewLazyDLL(cwncSystem + "\\cfgmgr32.dll")
+	pci := syscall.StringToUTF16Ptr("PCI")
+	var ids [16384]uint16
+	rc, _, _ := cm.NewProc("CM_Get_Device_ID_ListW").Call(uintptr(unsafe.Pointer(pci)),
+		uintptr(unsafe.Pointer(&ids[0])), uintptr(len(ids)), 0x101)
+	if rc != 0 {
+		return false
+	}
+	matches, start := 0, 0
+	for i, c := range ids {
+		if c != 0 {
+			continue
+		}
+		if i == start {
+			return matches == 1
+		}
+		if strings.HasPrefix(strings.ToUpper(syscall.UTF16ToString(ids[start:i])), cwncPCI+"&") {
+			matches++
+		}
+		start = i + 1
+	}
+	return false
+}
+
+// Only local regular FAT files. Deny writes and deletes until installation
+// returns, including during the verifier's own WinTrust checks.
+func cwncLock(name, expected string, size int64) (*os.File, error) {
+	path := cwncRoot + filepath.FromSlash(name)
+	h, err := syscall.CreateFile(syscall.StringToUTF16Ptr(path), syscall.GENERIC_READ, syscall.FILE_SHARE_READ,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), path)
+	st, err := f.Stat()
+	if err == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 64<<20 &&
+		(size == 0 || st.Size() == size) {
+		digest := sha256.New()
+		n, err := io.Copy(digest, io.LimitReader(f, st.Size()+1))
+		if err == nil && n == st.Size() && fmt.Sprintf("%x", digest.Sum(nil)) == expected {
+			return f, nil
+		}
+	}
+	f.Close()
+	return nil, fmt.Errorf("CWNC1 pin: %s", name)
+}
+
+func cwncInputs(pins map[string]string, held *[]*os.File) error {
+	if len(pins) < 3 || len(pins) > 32 {
+		return fmt.Errorf("CWNC1 controller input count")
+	}
+	var demo, client, tag bool
+	seen := make(map[string]bool)
+	for name, digest := range pins {
+		key := strings.ToUpper(name)
+		base := strings.TrimPrefix(key, "APPS/")
+		if !filepath.IsLocal(name) || seen[key] || len(name) > 80 || base == "" ||
+			strings.ContainsAny(base, "/\\:\x00") || strings.HasSuffix(base, ".") || strings.HasSuffix(base, " ") {
+			return fmt.Errorf("CWNC1 controller input path")
+		}
+		seen[key] = true
+		size := int64(0)
+		switch {
+		case name == "CWNC.ID":
+			tag, size = true, 32
+		case strings.HasSuffix(base, ".EXE") && base != "VERIFY.EXE":
+			demo = true
+		case base == "CW12X.DLL":
+			client = true
+		}
+		f, err := cwncLock(name, digest, size)
+		if err != nil {
+			return err
+		}
+		*held = append(*held, f)
+	}
+	if !tag || !demo || !client {
+		return fmt.Errorf("CWNC1 missing media, application or CW12X pin")
+	}
+	return nil
+}
+
+// QueryDosDeviceW resolves the DOS link only. The first and only opener
+// of the actual port must remain the authorized swap chain's CWNC listener.
+func cwncReady() error {
+	scm, _, err := cwncADV.NewProc("OpenSCManagerW").Call(0, 0, 1) // SC_MANAGER_CONNECT
+	if scm == 0 {
+		return fmt.Errorf("CWNC1 SCM: %w", err)
+	}
+	closeService := cwncADV.NewProc("CloseServiceHandle")
+	defer closeService.Call(scm)
+	name := syscall.StringToUTF16Ptr("VirtioSerial")
+	open := cwncADV.NewProc("OpenServiceW")
+	var svc uintptr
+	status := cwncADV.NewProc("QueryServiceStatus")
+	query := cwncKernel.NewProc("QueryDosDeviceW")
+	link := syscall.StringToUTF16Ptr(cwncPort)
+	var state [7]uint32 // SERVICE_STATUS
+	var target [1024]uint16
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc == 0 {
+			svc, _, err = open.Call(scm, uintptr(unsafe.Pointer(name)), 4) // SERVICE_QUERY_STATUS
+			if svc == 0 {
+				if err != syscall.Errno(1060) { // ERROR_SERVICE_DOES_NOT_EXIST
+					return fmt.Errorf("CWNC1 VirtioSerial: %w", err)
+				}
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			defer closeService.Call(svc)
+		}
+		ok, _, err := status.Call(svc, uintptr(unsafe.Pointer(&state[0])))
+		if ok == 0 {
+			return fmt.Errorf("CWNC1 service query: %w", err)
+		}
+		if state[0] == 1 && state[1] == 4 { // SERVICE_KERNEL_DRIVER, SERVICE_RUNNING
+			n, _, err := query.Call(uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(&target[0])), uintptr(len(target)))
+			if n != 0 {
+				if !strings.HasPrefix(syscall.UTF16ToString(target[:n]), "\\Device\\") {
+					return fmt.Errorf("CWNC1 unexpected link target")
+				}
+				return nil
+			}
+			if err != syscall.ERROR_FILE_NOT_FOUND && err != syscall.ERROR_PATH_NOT_FOUND {
+				return fmt.Errorf("CWNC1 port lookup: %w", err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("CWNC1 link timeout (service state %d)", state[1])
+}
+
+func cwncRun(argv []string, out, stderr *os.File, want int) error {
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	p, err := os.StartProcess(argv[0], argv, &os.ProcAttr{
+		Dir: cwncSystem, Files: []*os.File{in, out, stderr},
+		Env: []string{"SystemRoot=C:\\Windows", "WINDIR=C:\\Windows", "SystemDrive=C:",
+			"PATH=" + cwncSystem, "TMP=C:\\Windows\\Temp", "TEMP=C:\\Windows\\Temp"},
+	})
+	if err != nil {
+		return err
+	}
+	// Do not return while PnP could still be mutating the disposable system.
+	result, err := p.Wait()
+	if err != nil {
+		return err
+	}
+	if result.ExitCode() != want {
+		return fmt.Errorf("CWNC1 %s exit=%d", filepath.Base(argv[0]), result.ExitCode())
+	}
+	return nil
+}
+
+// CWNCPrepareSerial is for an already elevated, authorized one-shot guard.
+// Pass the guard's embedded lower-case SHA256 pins for CWNC.ID, demo EXE,
+// CW12X.DLL and other trial inputs (root or APPS/, not the four V7 files).
+// A nil error permits launching the demo, not claiming a CWNC handshake.
+func CWNCPrepareSerial(pins map[string]string) error {
+	if !cwncMedia() || !cwncAdmin() {
+		return fmt.Errorf("CWNC1 requires the dedicated D: FAT volume and an elevated admin")
+	}
+	var held []*os.File
+	defer func() {
+		for _, f := range held {
+			f.Close()
+		}
+	}()
+	if err := cwncInputs(pins, &held); err != nil {
+		return err
+	}
+	if !cwncController() {
+		return fmt.Errorf("CWNC1 expected one present VirtIO serial controller")
+	}
+	for _, pin := range []struct {
+		name string
+		hash string
+		size int64
+	}{
+		{"VERIFY.EXE", "58a6cc2178fb40e9224bec07346ac65516d1358ec316192b733fc20a4d290bd7", 4071424},
+		{"SERIAL/vioser.cat", "0bcb9f09fad4fe5a37cd2dd9178b12f767efdac0c2d29475ebe187eca9fd3b6f", 12114},
+		{"SERIAL/vioser.inf", "2c10f90d6103bac965505f7523d8733a111f7299fc4b61bd65cbcdb8edb00d19", 2623},
+		{"SERIAL/vioser.sys", "a97ba64cd5e098fa615d61312d338ed6ebd25dd6d4371aaf161348d35806ea71", 97984},
+	} {
+		f, err := cwncLock(pin.name, pin.hash, pin.size)
+		if err != nil {
+			return err
+		}
+		held = append(held, f)
+	}
+	// Reserve every result before the first child. Inspect the same handles
+	// it inherited, never reopening a name supplied by the writable volume.
+	var logs [3]*os.File
+	for i, name := range []string{"VERIFY.JSN", "VERIFY.ERR", "PNP.LOG"} {
+		path := cwncRoot + name
+		h, err := syscall.CreateFile(syscall.StringToUTF16Ptr(path),
+			syscall.GENERIC_READ|syscall.GENERIC_WRITE, syscall.FILE_SHARE_READ,
+			nil, syscall.CREATE_NEW, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			return err
+		}
+		logs[i] = os.NewFile(uintptr(h), path)
+		defer logs[i].Close()
+	}
+	if err := cwncRun([]string{cwncRoot + "VERIFY.EXE", cwncRoot + "SERIAL"}, logs[0], logs[1], 3); err != nil {
+		return err
+	}
+	// Exact V7 verdict, including both WinTrust checks for all three files.
+	proof, err := io.ReadAll(io.NewSectionReader(logs[0], 0, 536))
+	if err != nil || len(proof) != 535 ||
+		fmt.Sprintf("%x", sha256.Sum256(proof)) != "5fb6c10e9a184a456fc94080e5349435f71c80d4cc4036f3779caf9b21fecfa3" {
+		return fmt.Errorf("CWNC1 verifier report")
+	}
+	if st, err := logs[1].Stat(); err != nil || st.Size() != 0 || !cwncMedia() {
+		return fmt.Errorf("CWNC1 verifier stderr or volume")
+	}
+	if err := cwncRun([]string{cwncSystem + "\\pnputil.exe", "/add-driver",
+		cwncRoot + "SERIAL\\vioser.inf", "/install"}, logs[2], logs[2], 0); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.NewSectionReader(logs[2], 0, 65537))
+	report := strings.ToUpper(strings.ReplaceAll(string(data), "\x00", ""))
+	if err != nil || len(data) > 65536 || !strings.Contains(report, "VIOSER.INF") ||
+		!strings.Contains(report, cwncPCI) {
+		return fmt.Errorf("CWNC1 missing vioser PCI installation evidence")
+	}
+	return cwncReady()
+}

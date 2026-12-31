@@ -28,6 +28,8 @@ use crate::event_loop_signal::Sender;
 use crate::i18n::{tr, tr_format};
 use crate::messages::CompositorMessage;
 
+mod brand;
+
 // ── Global channel sender ─────────────────────────────────────────────────────
 static SENDER: Mutex<Option<Sender<CompositorMessage>>> = Mutex::new(None);
 
@@ -41,6 +43,9 @@ struct DesktopBackgroundMenuState {
 struct NativeMenuState {
     handler: Option<Retained<MenuHandler>>,
     status_item: Option<Retained<NSStatusItem>>,
+    machines: Option<Retained<NSMenu>>,
+    machine_actions: Vec<(isize, crate::machines::Request)>,
+    machine_tag: isize,
     update_item: Option<Retained<NSMenuItem>>,
     update: Option<Version>,
 }
@@ -134,6 +139,52 @@ declare_class!(
         #[method(openDisplays:)]
         fn open_displays(&self, _sender: &AnyObject) {
             open_panel(crate::container_mode::PanelPage::Displays);
+        }
+
+        #[method(openMachines:)]
+        fn open_machines(&self,_sender:&AnyObject){
+            open_panel(crate::container_mode::PanelPage::Machines);
+        }
+
+        #[method(openWindowsApps:)]
+        fn open_windows_apps(&self, _sender: &AnyObject) {
+            open_panel(crate::container_mode::PanelPage::WindowsApps);
+        }
+
+        #[method(openPreviewGuide:)]
+        fn open_preview_guide(&self, _sender: &AnyObject) {
+            if crate::startup::is_developer_preview() {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    show_preview_guide(mtm);
+                }
+            }
+        }
+
+        #[method(machineShortcut:)]
+        fn machine_shortcut(&self,sender:&AnyObject){
+            let tag:isize=unsafe{msg_send![sender,tag]};
+            let request=NATIVE_MENU.with(|state|state.borrow().machine_actions.iter()
+                .find(|(key,_)|*key==tag).map(|(_,request)|request.clone()));
+            if !request.is_some_and(|req|crate::machines::request(req).is_ok()) {
+                open_panel(crate::container_mode::PanelPage::Machines);
+            }
+        }
+
+        #[method(quitCocoaWay:)]
+        fn quit_cocoa_way(&self, _sender: &AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let view = crate::machines::snapshot();
+            if view.needs_quit_confirmation() {
+                let confirmed = if view.preview_busy() {
+                    confirm_quit_preview(mtm)
+                } else {
+                    crate::container_mode::confirm_quit_machines()
+                };
+                if !confirmed {
+                    return;
+                }
+            }
+            unsafe { NSApplication::sharedApplication(mtm).terminate(None); }
         }
 
         #[method(openDiagnostics:)]
@@ -241,6 +292,37 @@ declare_class!(
     }
 );
 
+fn preview_guide_path(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    let bin = executable.parent()?;
+    let contents = bin.parent()?;
+    if !bin.ends_with("Contents/MacOS") || contents.parent()?.extension()? != "app" {
+        return None;
+    }
+    Some(contents.join("Resources/Developer Preview.html"))
+}
+
+fn show_preview_guide(mtm: MainThreadMarker) {
+    let guide = std::env::current_exe()
+        .ok()
+        .and_then(|exe| preview_guide_path(&exe))
+        .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()));
+    unsafe {
+        if let Some(path) = guide.as_deref().and_then(std::path::Path::to_str) {
+            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), false);
+            if NSWorkspace::sharedWorkspace().openURL(&url) {
+                return;
+            }
+        }
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&tr("Could not open the Developer Preview Guide")));
+        alert.setInformativeText(&NSString::from_str(&tr(
+            "Check that Developer Preview.html is in the app's Contents/Resources folder.",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("OK")));
+        alert.runModal();
+    }
+}
+
 fn activate_application() {
     if let Some(mtm) = MainThreadMarker::new() {
         unsafe {
@@ -277,6 +359,7 @@ fn open_diagnostic_logs() {
 }
 
 pub fn remove_status_item(mtm: MainThreadMarker) {
+    brand::detach(mtm);
     NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();
         if let Some(item) = state.status_item.take() {
@@ -285,10 +368,11 @@ pub fn remove_status_item(mtm: MainThreadMarker) {
             }
         }
         state.handler = None;
+        state.machines = None;
+        state.machine_actions.clear();
         state.update_item = None;
         state.update = None;
     });
-    let _ = mtm;
 }
 
 // ── Quick-connect dialog ──────────────────────────────────────────────────────
@@ -494,6 +578,19 @@ unsafe fn show_quick_connect_dialog() {
     }
 }
 
+fn confirm_quit_preview(mtm: MainThreadMarker) -> bool {
+    unsafe {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&tr("Quit Cocoa-Way?")));
+        alert.setInformativeText(&NSString::from_str(&tr(
+            "Quitting stops the preview and all virtual machines, including paused ones. To keep local saves, exit the game first. Unsaved changes may be lost.",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        alert.addButtonWithTitle(&NSString::from_str(&tr("Quit Cocoa-Way")));
+        alert.runModal() == 1001
+    }
+}
+
 pub fn show_connection_error(message: &str, mtm: MainThreadMarker) {
     unsafe {
         let alert = NSAlert::new(mtm);
@@ -536,10 +633,21 @@ fn show_connection_save_error(message: &str, mtm: MainThreadMarker) {
     }
 }
 
+pub(crate) fn app_icon(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
+    thread_local! {
+        static ICON: std::cell::OnceCell<Option<Retained<NSImage>>> = const { std::cell::OnceCell::new() };
+    }
+    ICON.with(|icon| {
+        icon.get_or_init(|| {
+            let data = NSData::with_bytes(include_bytes!("../assets/AppIcon.icns"));
+            NSImage::initWithData(mtm.alloc::<NSImage>(), &data)
+        })
+        .clone()
+    })
+}
+
 fn install_application_icon(app: &NSApplication, mtm: MainThreadMarker) {
-    static ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
-    let data = NSData::with_bytes(ICON);
-    match NSImage::initWithData(mtm.alloc::<NSImage>(), &data) {
+    match app_icon(mtm) {
         Some(icon) => unsafe { app.setApplicationIconImage(Some(&icon)) },
         None => log::warn!("Failed to decode the embedded Cocoa-Way app icon"),
     }
@@ -617,7 +725,9 @@ pub fn setup_menu(
             .mainMenu()
             .and_then(|menu| menu_action_state(&menu, sel!(toggleHiDpi:)))
             .unwrap_or(0);
-        install_application_icon(&app, mtm);
+        if NATIVE_MENU.with(|state| state.borrow().status_item.is_none()) {
+            install_application_icon(&app, mtm);
+        }
         let root = NSMenu::new(mtm);
 
         // ── 1. App menu ("Cocoa-Way") ─────────────────────────────────────────
@@ -631,9 +741,10 @@ pub fn setup_menu(
         let quit = NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc::<NSMenuItem>(),
             &NSString::from_str(&tr("Quit Cocoa-Way")),
-            Some(sel!(terminate:)),
+            Some(sel!(quitCocoaWay:)),
             &NSString::from_str("q"),
         );
+        quit.setTarget(Some(&handler));
         app_menu.addItem(&quit);
         app_item.setSubmenu(Some(&app_menu));
         root.addItem(&app_item);
@@ -699,6 +810,18 @@ pub fn setup_menu(
         );
         let _: () = msg_send![&*open_container, setTarget: &*handler];
         container_menu.addItem(&open_container);
+        container_menu.addItem(&action_item(
+            &tr("Virtual Machines..."),
+            sel!(openMachines:),
+            &handler,
+            mtm,
+        ));
+        container_menu.addItem(&action_item(
+            &tr("Windows Apps..."),
+            sel!(openWindowsApps:),
+            &handler,
+            mtm,
+        ));
         container_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         if container_sessions.is_empty() {
@@ -785,7 +908,7 @@ pub fn setup_menu(
         root.addItem(&view_item);
 
         app.setMainMenu(Some(&root));
-        install_status_menu(connections, container_sessions, &handler, &app, mtm);
+        install_status_menu(connections, container_sessions, &handler, mtm);
     }
 }
 
@@ -832,38 +955,120 @@ pub(crate) fn set_update(version: Option<Version>, mtm: MainThreadMarker) {
     }
 }
 
+pub(crate) fn refresh_machines(mtm: MainThreadMarker) {
+    let view = crate::machines::snapshot();
+    brand::refresh(&view, mtm);
+    NATIVE_MENU.with(|state| {
+        let mut state = state.borrow_mut();
+        let (Some(menu), Some(handler)) = (state.machines.clone(), state.handler.clone()) else {
+            return;
+        };
+        state.machine_actions.clear();
+        unsafe {
+            menu.removeAllItems();
+            menu.addItem(&action_item(
+                &tr("Manage Virtual Machines..."),
+                sel!(openMachines:),
+                &handler,
+                mtm,
+            ));
+            if view.error.is_some()
+                || view
+                    .rows
+                    .iter()
+                    .any(|r| r.state == crate::machines::State::Failed)
+            {
+                menu.addItem(&action_item(
+                    &tr("View machine error..."),
+                    sel!(openMachines:),
+                    &handler,
+                    mtm,
+                ));
+            }
+            for row in &view.rows {
+                let Some(request) = row.shortcut(view.supports(&row.entry) && !view.working) else {
+                    continue;
+                };
+                if state.machine_actions.is_empty() {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                }
+                state.machine_tag = state.machine_tag.wrapping_add(1);
+                let tag = state.machine_tag;
+                let verb = if row.active() {
+                    "Open Console"
+                } else {
+                    "Start"
+                };
+                let label = format!("{}: {}", tr(verb), row.entry.spec.name);
+                let item = action_item(&label, sel!(machineShortcut:), &handler, mtm);
+                item.setTag(tag);
+                item.setEnabled(!view.working);
+                menu.addItem(&item);
+                state.machine_actions.push((tag, request));
+            }
+        }
+    });
+}
+
 unsafe fn install_status_menu(
     connections: &[Connection],
     sessions: &[ContainerSession],
     handler: &MenuHandler,
-    app: &NSApplication,
     mtm: MainThreadMarker,
 ) {
     let menu = NSMenu::new(mtm);
     unsafe {
         menu.setAutoenablesItems(false);
     }
-    let title = unsafe { label_item(&format!("Cocoa-Way {}", env!("CARGO_PKG_VERSION")), mtm) };
+    let preview = crate::startup::is_developer_preview();
+    let heading = if preview {
+        crate::startup::PREVIEW_TITLE
+    } else {
+        concat!("Cocoa-Way ", env!("CARGO_PKG_VERSION"))
+    };
+    let title = unsafe { label_item(heading, mtm) };
     unsafe {
         title.setEnabled(false);
     }
     menu.addItem(&title);
-    let update = unsafe { label_item("", mtm) };
-    let choices = NSMenu::new(mtm);
-    for (title, action) in [
-        ("View Release on GitHub...", sel!(viewAppRelease:)),
-        ("Hide Until Restart", sel!(hideAppRelease:)),
-        ("Skip This Version", sel!(skipAppRelease:)),
-        ("Turn Off Update Checks", sel!(disableAppUpdates:)),
-    ] {
-        let item = unsafe { action_item(&tr(title), action, handler, mtm) };
-        choices.addItem(&item);
+    let machines = NSMenu::new(mtm);
+    unsafe {
+        machines.setAutoenablesItems(false);
     }
-    update.setSubmenu(Some(&choices));
-    menu.addItem(&update);
+    let machines_item = unsafe { label_item(&tr("Virtual Machines"), mtm) };
+    machines_item.setSubmenu(Some(&machines));
+    let add_action = |title: &str, action| {
+        let item = unsafe { action_item(&tr(title), action, handler, mtm) };
+        menu.addItem(&item);
+    };
+    let update = if preview {
+        add_action("Developer Preview Guide...", sel!(openPreviewGuide:));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&machines_item);
+        add_action("Windows Apps & Games...", sel!(openWindowsApps:));
+        None
+    } else {
+        let update = unsafe { label_item("", mtm) };
+        let choices = NSMenu::new(mtm);
+        for (title, action) in [
+            ("View Release on GitHub...", sel!(viewAppRelease:)),
+            ("Hide Until Restart", sel!(hideAppRelease:)),
+            ("Skip This Version", sel!(skipAppRelease:)),
+            ("Turn Off Update Checks", sel!(disableAppUpdates:)),
+        ] {
+            let item = unsafe { action_item(&tr(title), action, handler, mtm) };
+            choices.addItem(&item);
+        }
+        update.setSubmenu(Some(&choices));
+        menu.addItem(&update);
+        Some(update)
+    };
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_action("Applications...", sel!(openApplications:));
+    if !preview {
+        add_action("Windows Apps...", sel!(openWindowsApps:));
+    }
     for (title, action) in [
-        ("Applications...", sel!(openApplications:)),
         ("Connect to Machine...", sel!(quickConnect:)),
         ("New Display Window", sel!(newDisplayWindow:)),
         ("Displays...", sel!(openDisplays:)),
@@ -872,9 +1077,13 @@ unsafe fn install_status_menu(
         ("Open Diagnostic Logs", sel!(openDiagnosticLogs:)),
         ("Settings...", sel!(openSettings:)),
     ] {
-        let item = unsafe { action_item(&tr(title), action, handler, mtm) };
-        menu.addItem(&item);
+        add_action(title, action);
     }
+    if !preview {
+        menu.addItem(&machines_item);
+    }
+    NATIVE_MENU.with(|state| state.borrow_mut().machines = Some(machines));
+    refresh_machines(mtm);
     if !connections.is_empty() {
         let submenu = NSMenu::new(mtm);
         for (index, connection) in connections.iter().enumerate() {
@@ -928,30 +1137,23 @@ unsafe fn install_status_menu(
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let quit = unsafe { action_item(&tr("Quit Cocoa-Way"), sel!(terminate:), handler, mtm) };
-    unsafe {
-        quit.setTarget(Some(app));
-    }
+    let quit = unsafe { action_item(&tr("Quit Cocoa-Way"), sel!(quitCocoaWay:), handler, mtm) };
     menu.addItem(&quit);
     let version = NATIVE_MENU.with(|state| {
         let mut state = state.borrow_mut();
-        state.update_item = Some(update);
+        state.update_item = update;
         let item = state.status_item.get_or_insert_with(|| unsafe {
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength)
         });
         unsafe {
             if let Some(button) = item.button(mtm) {
-                if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str("display"),
-                    Some(&NSString::from_str("Cocoa-Way")),
-                ) {
-                    image.setTemplate(true);
-                    image.setSize(objc2_foundation::NSSize {
-                        width: 18.0,
-                        height: 18.0,
-                    });
-                    button.setImage(Some(&image));
-                    button.setImagePosition(objc2_app_kit::NSCellImagePosition::NSImageLeft);
+                brand::attach(&button, mtm);
+                button.setImagePosition(objc2_app_kit::NSCellImagePosition::NSImageLeft);
+                if preview {
+                    button.setToolTip(Some(&NSString::from_str(heading)));
+                    if button.image().is_none() {
+                        button.setTitle(&NSString::from_str("CW"));
+                    }
                 }
             }
             item.setMenu(Some(&menu));
@@ -971,5 +1173,22 @@ pub fn disable_window_tabbing(ns_window_ptr: *mut std::ffi::c_void) {
         let win = ns_window_ptr as *mut AnyObject;
         // NSWindowTabbingModeDisallowed = 2
         let _: () = msg_send![win, setTabbingMode: 2isize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_guide_path;
+    use std::path::Path;
+
+    #[test]
+    fn guide_is_relative_to_the_running_app_not_a_runtime_or_checkout() {
+        let app = Path::new("/Volumes/Test Kit/Cocoa-Way.app/Contents");
+        assert_eq!(
+            preview_guide_path(&app.join("MacOS/cocoa-way")),
+            Some(app.join("Resources/Developer Preview.html"))
+        );
+        assert_eq!(preview_guide_path(Path::new("/tmp/target/debug/cocoa-way")), None);
+        assert_eq!(preview_guide_path(Path::new("/tmp/Contents/MacOS/cocoa-way")), None);
     }
 }

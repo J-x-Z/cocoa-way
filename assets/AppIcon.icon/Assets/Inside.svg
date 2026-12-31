@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="527" y1="246" x2="773" y2="412">
+      <stop offset="0%" stop-color="#13396d"/>
+      <stop offset="23%" stop-color="#174f90"/>
+      <stop offset="53%" stop-color="#1764b3"/>
+      <stop offset="84%" stop-color="#409cec"/>
+      <stop offset="100%" stop-color="#b7e8ff"/>
+    </linearGradient>
+    <linearGradient id="shine" gradientUnits="userSpaceOnUse" x1="504" y1="325" x2="578" y2="180">
+      <stop offset="0%" stop-color="#7ddaff" stop-opacity="0.78"/>
+      <stop offset="9%" stop-color="#519ee4" stop-opacity="0.68"/>
+      <stop offset="28%" stop-color="#104584" stop-opacity="0.6"/>
+      <stop offset="40%" stop-color="#0b4179" stop-opacity="0.33"/>
+      <stop offset="63%" stop-color="#9bdaff" stop-opacity="0.57"/>
+      <stop offset="100%" stop-color="#a3e6ff" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="violet" gradientUnits="userSpaceOnUse" x1="542" y1="761" x2="723" y2="577">
+      <stop offset="0%" stop-color="#3045b8"/>
+      <stop offset="33%" stop-color="#435dc7"/>
+      <stop offset="80%" stop-color="#6d8ff2"/>
+      <stop offset="100%" stop-color="#c7e2ff"/>
+    </linearGradient>
+    <linearGradient id="band" gradientUnits="userSpaceOnUse" x1="602" y1="683" x2="661" y2="794">
+      <stop offset="0%" stop-color="#304990" stop-opacity="0"/>
+      <stop offset="16%" stop-color="#203471" stop-opacity="0.38"/>
+      <stop offset="48%" stop-color="#0d2061" stop-opacity="0.75"/>
+      <stop offset="65%" stop-color="#4449cb" stop-opacity="0.65"/>
+      <stop offset="98%" stop-color="#a5cfff" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="chisel" gradientUnits="userSpaceOnUse" x1="746" y1="367" x2="811" y2="400">
+      <stop offset="0%" stop-color="#e9faff" stop-opacity="0.6"/>
+      <stop offset="6%" stop-color="#d3efff" stop-opacity="0.76"/>
+      <stop offset="42%" stop-color="#94c8fd" stop-opacity="0.54"/>
+      <stop offset="78%" stop-color="#81b1ee" stop-opacity="0.7"/>
+      <stop offset="97%" stop-color="#e9f5ff" stop-opacity="0.81"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(-103,-103) scale(1.2)">
+    <path d="M446 282 L550 184 Q558 182 571 190 L789 305 Q813 318 813 342 L813 395 Q813 413 799 420 L758 441 Q747 446 734 439 Z" fill="url(#blue)" stroke="#216ebc" stroke-width="4"/>
+    <path d="M446 282 L550 184 Q558 182 571 190 L789 305 Q813 318 813 342 L813 395 Q813 413 799 420 L758 441 Q747 446 734 439 Z" fill="url(#shine)"/>
+    <path d="M444 742 L734 585 Q747 578 758 583 L799 604 Q813 611 813 629 L813 682 Q813 706 789 719 L571 834 Q558 842 550 840 Z" fill="url(#violet)" stroke="#4657cd" stroke-width="4"/>
+    <path d="M444 742 L734 585 Q747 578 758 583 L799 604 Q813 611 813 629 L813 682 Q813 706 789 719 L571 834 Q558 842 550 840 Z" fill="url(#band)"/>
+    <path d="M742 352 Q742 343 753 338 L793 318 Q805 312 810 338 L810 393 Q810 410 799 416 L757 438 Q743 445 742 427 Z" fill="url(#chisel)" stroke="#e1faff" stroke-width="3"/>
+    <path d="M742 352 Q742 343 753 338 L793 318 Q805 312 810 338 L810 393 Q810 410 799 416 L757 438 Q743 445 742 427 Z" fill="url(#chisel)" transform="translate(0 1024) scale(1 -1)" opacity=".63" stroke="#a3bcff" stroke-width="3"/>
+    <path d="M672 246 L792 312 Q800 315 804 321 L748 348 Q741 350 741 359 L713 343 Q728 346 737 338 L783 312 Z" fill="#f1feff" opacity=".41"/>
+  </g>
+</svg>

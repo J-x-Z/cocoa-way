@@ -1,0 +1,126 @@
+{
+  "baseline": "Local MinGW port. The upstream trees below reproduce this file set after mingw.patch and ABI header generation.",
+  "owner": "microsoft",
+  "upstream": {
+    "DirectX-Graphics-Samples": {
+      "commit": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+      "directory": "Samples/Desktop/D3D12Multithreading/src",
+      "license": "LICENSE",
+      "files": [
+        "Camera.cpp",
+        "Camera.h",
+        "D3D12Multithreading.cpp",
+        "D3D12Multithreading.h",
+        "DXSample.cpp",
+        "DXSample.h",
+        "DXSampleHelper.h",
+        "FrameResource.cpp",
+        "FrameResource.h",
+        "Main.cpp",
+        "SquidRoom.bin",
+        "SquidRoom.h",
+        "StepTimer.h",
+        "Win32Application.cpp",
+        "Win32Application.h",
+        "shaders.hlsl",
+        "stdafx.h"
+      ]
+    },
+    "DirectX-Headers": {
+      "commit": "3be824df7a4e8231c0a85cbbb7213670e826109b",
+      "directory": "include/directx",
+      "license": "DirectX-Headers.LICENSE",
+      "files": [
+        "d3d12.h",
+        "d3d12sdklayers.h",
+        "d3dcommon.h",
+        "d3dx12.h",
+        "d3dx12_barriers.h",
+        "d3dx12_check_feature_support.h",
+        "d3dx12_core.h",
+        "d3dx12_default.h",
+        "d3dx12_pipeline_state_stream.h",
+        "d3dx12_property_format_table.h",
+        "d3dx12_render_pass.h",
+        "d3dx12_resource_helpers.h",
+        "d3dx12_root_signature.h",
+        "d3dx12_state_object.h"
+      ]
+    },
+    "DirectXMath": {
+      "commit": "d9639569f69b0c3557ccfeeccca0c84f251555ab",
+      "directory": "Inc",
+      "license": "DirectXMath.LICENSE",
+      "files": [
+        "DirectXMath.h",
+        "DirectXMathConvert.inl",
+        "DirectXMathMatrix.inl",
+        "DirectXMathMisc.inl",
+        "DirectXMathVector.inl"
+      ]
+    }
+  },
+  "squid_room_git_blob": "91a246367147dae065eed418b834e809097c72dc",
+  "before_port": {
+    "D3D12Multithreading.cpp": "4c505c7f4ba99edfb0cde7b6c1196105f589216f5f1481bb06c541bc1ce80b5b",
+    "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+    "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+    "FrameResource.cpp": "53329d62a2b2272f91578fa3ea20c0d5dd9cd8b86c7ed9e5e17ae541621fe497",
+    "shaders.hlsl": "60b21c2113d053e3d25a29c8d5984aaab03be815f4bffa84dd90accbf0a523ba",
+    "stdafx.h": "43a89e9bbaed49bbeb439d3ead69c8fa268c5cebf8a162414c6948cd78facfc5"
+  },
+  "source": {
+    "Camera.cpp": "c9c676f7f478a72b6eea5819cc9601c834fbf1357de83171e7417f51010afa9a",
+    "Camera.h": "105e7b206a4581f327a4a8a9071be87f8ec3c0fe76dd5da67d82cbd197da7bf7",
+    "D3D12Multithreading.cpp": "93e11d0608ad57829c72c80e22231a46413c847638ee6f72457411ac66309492",
+    "D3D12Multithreading.h": "7170063bb625c4980adbce8510bd84da8d2dcf00fcefe2429d5c7cff8027b5a2",
+    "DXSample.cpp": "d6874cbbc84aa9a585b101a415ef35ec3abe0885ea259b761866a6174dd25b65",
+    "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+    "DXSampleHelper.h": "7d9f9997b9f213e3ffd1d4bbbe88ca8986347b4d1a78e6cb020f35a422da333e",
+    "DirectXMath.h": "7208d7f017818c30fb5b59b50386eeae0674ca47f393e46f80e445fe29b4830b",
+    "DirectXMathConvert.inl": "17b270830faf2e701ca07784d8c670af5ca8acbc6593e74c9732161b1c93cc0d",
+    "DirectXMathMatrix.inl": "50f6d0a000a8fcf3ff94258fe386e4584b754c1056a43570fbf04f7e1597b803",
+    "DirectXMathMisc.inl": "81e50e98deaadf2cfbde5b1e1f7fc8d2f141e9ebc9246bababa2d1079954770e",
+    "DirectXMathVector.inl": "8372db4578951fe898fa9fb15b6ba40e740d85e064da0ea1b83ca97b95b6921d",
+    "FrameResource.cpp": "2f5cd4818e5a305a1cb82d4b33683f00cfed5318e4088db83016fdb2ae5bb16b",
+    "FrameResource.h": "99941c283cb067f60fb2dbadb584d720eea6441e81890914ba81f223a3450d9f",
+    "MS_abi.h": "bfa620a22b947ef21f461eb15010110eb3a9c76dae177bbe74645f6b98569697",
+    "Main.cpp": "b48b99ccc1f337092235b1cc36f3831125cb4db7fad728a51b8c8bd0619d7489",
+    "SquidRoom.h": "079fe3d30efd4c522ecb1c427424ed5e51a8be5183fa7baf1b77c10cec6a8741",
+    "StepTimer.h": "e87996ea1321fb3fbcfb6499b99f822e7053a03ed5d5267ffd3eab1e1ca3fc9b",
+    "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+    "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+    "d3d12.h": "92b16e41e31cc1a142f75b96e50cafe28862cfe2dc6522ced05587649d094ed4",
+    "d3d12sdklayers.h": "fcdb7c2b5e69f4ca787b64998cde6ecea39c59466b08c5b5c1f63f05621f94a1",
+    "d3dcommon.h": "f47b7ca1b2adbfa1018765b1d952f0c109a04ebd0adbac5e3c242a24053f8faf",
+    "d3dx12.h": "22ba33de657577a9528c20eb729ae9b94a6d45864346ccfc43ba4a9e4053c9c4",
+    "d3dx12_barriers.h": "604930806a525ce595c1497ab73a594ff591df785a0bf96602d6e7efaeae8255",
+    "d3dx12_check_feature_support.h": "ec37860add4ff5c0069a6a28cd75bea9cc4b5d7981ab83c2123bebb24d26c32f",
+    "d3dx12_core.h": "d487ec9a75cd167f3c5c71904c3ad43782b5617fd5b35b3c16cc4616d2209f95",
+    "d3dx12_default.h": "a41a985b72913cfc53946f1a99f7dd1964e75e44109db95d18978080b01c65c8",
+    "d3dx12_pipeline_state_stream.h": "b9c436b83665e4e8e0895cbc5292d8bbc4c0c4b805394b3b2500e815136d0a6b",
+    "d3dx12_property_format_table.h": "a6a4a0f02911253bf00faad564da9ef74a4a0044fde020d56b7f6af71256cf37",
+    "d3dx12_render_pass.h": "3c3149e5a41a309e4cf73062783c811fc5ade845c7166d0c1af7a9519a2d9649",
+    "d3dx12_resource_helpers.h": "8b350c7e550a589c3fe3cfe9f1f63acb8310ae5b1e7b580cca533ef0ccd1b268",
+    "d3dx12_root_signature.h": "f4b42f3d5a8b419a8f86537dde2dcdbbbe552ab204c7eb84beca1ca254a1f686",
+    "d3dx12_state_object.h": "1c8872289cca01892a66a707b552cb57c8413ac3e1168412bb5eb9eb9ecd2fda",
+    "pix3.h": "b23996d28cb433051410cd308bae951687acc0777d19d6ba5c79d94f97751fb3",
+    "shaders.hlsl": "47101347cba1e731c5d622e11fd457bbc97eebc72e5f9afd9a63e98c38a4c66a",
+    "stdafx.h": "8b36b81dabaf38c977c125e0109911abd9cf8be13252fae932ed2e659f364354"
+  },
+  "runtime": {
+    "SquidRoom.bin": "02c3d5421b4d4714971bd34e5416e9de619f993510da4c66192b15653858e0aa",
+    "shaders_PSMain.cso": "d5a7359424dc94431e941e6b73b0df19803e6827e30f9e52a325eedd2ed055df",
+    "shaders_VSMain.cso": "2a934b1375a3ad26080ac09e2c1d503720532259ff75f15d1879605ce24f30a3"
+  },
+  "licenses": {
+    "DirectX-Headers.LICENSE": "903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c",
+    "DirectXMath.LICENSE": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+    "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409"
+  },
+  "patched": {
+    "Main1080.cpp": "f6374c8485ce22be6f534feb0330b8ec407aee768e6537c01d31c6a260ea9176",
+    "Batch1080.cpp": "2456e1afd46c1aa36b0eb7e78408312d19be5f9cba49760db79c1267640e90a2",
+    "Win32Application.cpp": "65d244554536b04856924a0f432f1f748b9ee36a2c0126ed89e63a31b020a63c"
+  }
+}

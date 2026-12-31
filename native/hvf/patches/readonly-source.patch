@@ -1,0 +1,197 @@
+diff --git a/crates/bridgevm-hvf/src/nvme/unlocked_io.rs b/crates/bridgevm-hvf/src/nvme/unlocked_io.rs
+index 0fb951dc..fd7b94d9 100644
+--- a/crates/bridgevm-hvf/src/nvme/unlocked_io.rs
++++ b/crates/bridgevm-hvf/src/nvme/unlocked_io.rs
+@@ -237,7 +237,7 @@ impl NvmeController {
+ 
+     /// Queue an I/O-queue READ, WRITE or Deallocate to run without the
+     /// platform lock. `false` leaves it to the inline path, which reports any
+-    /// error: unlocked I/O off, not a write-back raw file or a disc's contents, no host pointers,
++    /// error: unlocked I/O off, no eligible file range, no host pointers,
+     /// an invalid range, PRP list or range list, or nothing to deallocate.
+     pub(crate) fn defer_io(
+         &mut self,
+@@ -320,7 +320,7 @@ impl NvmeController {
+     }
+ 
+     /// The file, offset and length a READ or WRITE without the lock transfers:
+-    /// also a READ of an inserted disc's contents.
++    /// also a READ of an inserted disc or an untouched installer range.
+     fn unlocked_range(
+         &self,
+         sqid: u16,
+@@ -331,12 +331,36 @@ impl NvmeController {
+             let (offset, len) = transfer_range(cmd, byte_len)?;
+             return Some((file, offset, len));
+         }
+-        let Some(DiskBackend::Iso(disc)) = self.backend_for_nsid(cmd.nsid) else {
+-            return None;
+-        };
+         if write || !self.unlocked_queue(sqid) {
+             return None;
+         }
++        let backend = self.backend_for_nsid(cmd.nsid)?;
++        if let DiskBackend::RawFile(source) = backend {
++            // Keep unlocked_file (also used by WRITE and DSM) write-back only.
++            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            if cmd.nsid != NSID
++                || source.write_back
++                || !matches!(&self.disk2, Some(DiskBackend::RawFile(target)) if target.write_back)
++                || !*ENABLED.get_or_init(|| {
++                    std::env::var_os("CW_NVME_READONLY_SOURCE").as_deref()
++                        == Some(std::ffi::OsStr::new("1"))
++                })
++            {
++                return None;
++            }
++            let (offset, len) = transfer_range(cmd, source.len)?;
++            // Decide at fetch under the lock. A later COW write cannot change
++            // the backing file. Any existing overlap needs the inline merge.
++            let first = offset.saturating_sub(FILE_OVERLAY_CHUNK_SIZE - 1);
++            let end = offset + len as u64;
++            if source.overlay.range(first..end).next().is_some() {
++                return None;
++            }
++            return Some((Arc::clone(&source.file), offset, len));
++        }
++        let DiskBackend::Iso(disc) = backend else {
++            return None;
++        };
+         let (offset, len) = transfer_range(cmd, disc.byte_len())?;
+         let (file, at) = disc.file_range(offset, len)?;
+         Some((file, at, len))
+diff --git a/crates/bridgevm-hvf/src/nvme/tests/unlocked_io.rs b/crates/bridgevm-hvf/src/nvme/tests/unlocked_io.rs
+index 5dc2af25..4f1e5882 100644
+--- a/crates/bridgevm-hvf/src/nvme/tests/unlocked_io.rs
++++ b/crates/bridgevm-hvf/src/nvme/tests/unlocked_io.rs
+@@ -524,6 +524,130 @@ fn worker_for(mem: &FakeMem) -> NvmeIoWorker {
+     NvmeIoWorker::new("nvme-io-test", move || view)
+ }
+ 
++fn readonly_source() -> (NvmeController, FakeMem, PathBuf) {
++    let path = temp_path("readonly-source");
++    fs::write(&path, [0x51; 2 * PAGE_SIZE]).unwrap();
++    let (mut ctrl, mut mem) = enabled_controller_with_raw_file(&path, false, 0x10000);
++    let target = temp_path("readonly-target");
++    fs::write(&target, [0x62; PAGE_SIZE]).unwrap();
++    ctrl.attach_second_namespace_raw_file(&target, true)
++        .unwrap();
++    fs::remove_file(target).unwrap();
++    mem.enable_host_ptr();
++    ctrl.set_async_flush(true);
++    ctrl.set_unlocked_io(true);
++    create_io_queue_pair(
++        &mut ctrl,
++        &mut mem,
++        0,
++        CREATE_IO_CQ_PC_BIT | CREATE_IO_CQ_IEN_BIT,
++    );
++    (ctrl, mem, path)
++}
++
++// Exercise in separate processes with CW_NVME_READONLY_SOURCE=0 and =1.
++fn source_read(ctrl: &mut NvmeController, mem: &mut FakeMem, slot: u16, lba: u32, status: u16) {
++    let events = ring(ctrl, mem, slot, &read(20 + slot, lba, DATA_BASE));
++    let enabled = std::env::var("CW_NVME_READONLY_SOURCE").as_deref() == Ok("1");
++    assert_eq!(events.is_empty(), enabled);
++    if enabled {
++        let io = ctrl.queued_io().expect("source read was not queued");
++        let mut worker = worker_for(mem);
++        worker.run(io, mem, NVME_IO_WAIT);
++        wait_until(|| ctrl.flushes_ready());
++        assert_eq!(ctrl.io_gate.threads().last().unwrap(), "nvme-io-test");
++        assert_eq!(drain(ctrl, mem).len(), 1);
++    }
++    assert_eq!(cqe(mem, IO_CQ_BASE, slot), (20 + slot, status));
++    assert!(drain(ctrl, mem).is_empty());
++}
++
++#[test]
++fn readonly_source_preserves_cow_and_never_defers_writes_or_trim() {
++    let (mut ctrl, mut mem, path) = readonly_source();
++    let page = (PAGE_SIZE / LBA_SIZE) as u32;
++    assert!(mem.write_bytes(DATA_BASE, &[0xaa; LBA_SIZE]));
++    assert_eq!(
++        ring(&mut ctrl, &mut mem, 0, &write(1, page, DATA_BASE, 0)).len(),
++        1
++    );
++    assert_eq!(cqe(&mem, IO_CQ_BASE, 0), (1, SC_SUCCESS));
++    // The preceding block ends exactly at the overlay. Crossing it must merge.
++    source_read(&mut ctrl, &mut mem, 1, page - 1, SC_SUCCESS);
++    assert_eq!(byte_at(&mem, DATA_BASE), 0x51);
++    let cross = encode_sqe(NVM_OP_READ, 2, NSID, DATA_BASE, page - 1, 0, 1);
++    assert_eq!(ring(&mut ctrl, &mut mem, 2, &cross).len(), 1);
++    assert_eq!(cqe(&mem, IO_CQ_BASE, 2), (2, SC_SUCCESS));
++    assert_eq!(byte_at(&mem, DATA_BASE + LBA_SIZE as u64), 0xaa);
++    let mut range = [0u8; 16];
++    range[4..8].copy_from_slice(&page.to_le_bytes());
++    assert!(mem.write_bytes(DATA_BASE, &range));
++    let trim = encode_sqe(NVM_OP_DATASET_MANAGEMENT, 3, NSID, DATA_BASE, 0, 4, 0);
++    assert_eq!(ring(&mut ctrl, &mut mem, 3, &trim).len(), 1);
++    assert_eq!(cqe(&mem, IO_CQ_BASE, 3), (3, SC_SUCCESS));
++    assert!(ctrl.queued_io().is_none());
++    assert_eq!(fs::read(&path).unwrap(), vec![0x51; 2 * PAGE_SIZE]);
++    fs::remove_file(path).unwrap();
++}
++
++#[test]
++fn readonly_source_reads_the_overlay_as_of_fetch() {
++    let (mut ctrl, mut mem, path) = readonly_source();
++    ring(&mut ctrl, &mut mem, 0, &read(1, 2, DATA_BASE));
++    let pending = ctrl.queued_io();
++    assert_eq!(
++        pending.is_some(),
++        std::env::var("CW_NVME_READONLY_SOURCE").as_deref() == Ok("1")
++    );
++    assert!(mem.write_bytes(DATA2_BASE, &[0xbb; LBA_SIZE]));
++    ring(&mut ctrl, &mut mem, 1, &write(2, 2, DATA2_BASE, 0));
++    if let Some(io) = pending {
++        io.run(&mem);
++        assert_eq!(drain(&mut ctrl, &mut mem).len(), 1);
++        assert_eq!(cqe(&mem, IO_CQ_BASE, 1), (1, SC_SUCCESS));
++    }
++    assert_eq!(byte_at(&mem, DATA_BASE), 0x51);
++    assert_eq!(
++        ring(&mut ctrl, &mut mem, 2, &read(3, 2, DATA_BASE)).len(),
++        1
++    );
++    assert_eq!(byte_at(&mem, DATA_BASE), 0xbb);
++    assert_eq!(file_block(&path, 2), vec![0x51; LBA_SIZE]);
++    fs::remove_file(path).unwrap();
++}
++
++#[test]
++fn readonly_source_keeps_dma_gates_and_reports_eof() {
++    let (mut ctrl, mut mem, path) = readonly_source();
++    mem.expose_host_ptr = false;
++    assert_eq!(
++        ring(&mut ctrl, &mut mem, 0, &read(1, 0, DATA_BASE)).len(),
++        1
++    );
++    mem.enable_host_ptr();
++    ctrl.set_direct_dma_enabled(false);
++    assert_eq!(
++        ring(&mut ctrl, &mut mem, 1, &read(2, 0, DATA_BASE)).len(),
++        1
++    );
++    ctrl.set_direct_dma_enabled(true);
++    ctrl.set_unlocked_io(false);
++    assert_eq!(
++        ring(&mut ctrl, &mut mem, 2, &read(3, 0, DATA_BASE)).len(),
++        1
++    );
++    ctrl.set_unlocked_io(true);
++    ring(&mut ctrl, &mut mem, 3, &read(4, u32::MAX, DATA_BASE));
++    assert_eq!(cqe(&mem, IO_CQ_BASE, 3), (4, SC_LBA_OUT_OF_RANGE | SC_DNR));
++    ring(&mut ctrl, &mut mem, 4, &read(5, 0, MEM_BASE + 0x10000));
++    assert_eq!(cqe(&mem, IO_CQ_BASE, 4), (5, SC_INVALID_FIELD));
++    assert!(ctrl.queued_io().is_none());
++    // Truncate this fixture through a separate handle after capacity was cached.
++    fs::write(&path, [0x12; LBA_SIZE / 2]).unwrap();
++    source_read(&mut ctrl, &mut mem, 5, 0, SC_UNRECOVERED_READ);
++    fs::remove_file(path).unwrap();
++}
++
+ pub(super) fn wait_until(mut ready: impl FnMut() -> bool) {
+     let give_up = Instant::now() + Duration::from_secs(5);
+     while !ready() {

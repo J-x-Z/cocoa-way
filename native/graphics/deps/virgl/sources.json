@@ -1,0 +1,41 @@
+{
+  "virgl": {
+    "url": "https://codeload.github.com/utmapp/virglrenderer/tar.gz/dd0652b13e589c4c124ea79123a3adcd85173f4f",
+    "root": "virglrenderer-dd0652b13e589c4c124ea79123a3adcd85173f4f",
+    "sha256": "9019a8461f12c0e2c6d33d83e16cc47da759ea66175bb1e01232e84044b42231",
+    "license": "COPYING"
+  },
+  "dxn": {
+    "url": "https://codeload.github.com/osy/directx-native/tar.gz/942bd55dc51c06ec6b905bbf64ebab8e913aed43",
+    "root": "directx-native-942bd55dc51c06ec6b905bbf64ebab8e913aed43",
+    "sha256": "628bc8bf1a3d6ccf50c629788ecc9c64ff1e77271f54e285f5fd3c47f81369e4",
+    "license": "LICENSE"
+  },
+  "gl": {
+    "registry": "khronos_api-3.1.0/api/xml/gl.xml",
+    "sha256": "7dae830ddacefd2af92aef2b438ff89f90fb5496f596dec8282b212eb4fc51e3",
+    "generator": "native/graphics/deps/virgl/apple_gl.py",
+    "generator_sha256": "20371662f36e3b9bbb7fb56062ce45b0b36d2b058f610ab72217cdb5397252ff",
+    "gl3.h": "47ff922c73e14c55abcec0a4469ab19c2d91714c8067d17e080f1d690976e34a"
+  },
+  "pyyaml_6.0.3_python_only": "2008311890b5df4690faeb978431ced7f85b13c81808cc9bf02cab257bf253d5",
+  "headers_1.4.363.0": {
+    "vulkan": "5a5dc83d8c0f4759f2a5ad27d983cde62cdf28cdede479c92d21f67397216725",
+    "vk_video": "aaa7e7bfa4f0fe19b59ea1829a71dc32bfc1f394d876fb18c12ff028a2572fc3"
+  },
+  "prepared": {
+    "virgl/src/epoxy/gl.h": "1f355832d4af5b28eeed600d25d46085e30292d5936b8c8613b7757dc94f5f48",
+    "virgl/src/venus/vkr_library.c": "6cf4ef8d5305ec4682991e0a0a573807f0b32c634188ca97f4d9e6a55894a9d4",
+    "virgl/server/render_common.c": "205e1a4381e81f2fed048b55dc8cc6110f08efbece474cc2db75a37d4151ff96",
+    "virgl/server/render_server.c": "e19d9a9f7deddc761868cdddc30a70ed553e1b5b46a8b3dbbb696873a3d97964",
+    "virgl/server/render_state.c": "480ffd95544bd799a18f8f8c259c2ccd9fb3e1dbb3f8b519fb69e8659695463e",
+    "virgl/src/neptune/npt_renderer.c": "e390ddb6ae0ddd7caf2e3e85e2a5ead8815db9f366bbd3ef71d6616483edbd0a"
+  },
+  "generated": {
+    "config.h": "642123ddae7cd866e6267f52c943b049178d9625fb0e1e22099d18e85f485cfc",
+    "src/virgl-version.h": "bea8c6c3b5f6509840d7365bfd0a6bb1d9671118e38da04464a419372faa97fb",
+    "src/gallium/u_format_gen.h": "ac83c3095bf8d81e84eeb448e7743135ce14cf7b35efdc0b75fef8d9c941f068",
+    "src/gallium/u_format_table.c": "9b654addadc5a17ae283381ba93c8f745a9416171284821e3da381571a49b4f4"
+  },
+  "vkr_generated_headers": "bf3d2ab41ec60b970384ed38631c461aa7b3623f2c8cf84bba37c6b3efb41d8b"
+}

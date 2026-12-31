@@ -1,0 +1,58 @@
+{
+  "archives": {
+    "dxmt.tar.gz": [
+      "7b33595e04c918d6a3713ffaa8eb05ddad3b56fa94332e567de721300ef33db0",
+      "https://codeload.github.com/utmapp/dxmt/tar.gz/1fe2e752c98207518a99c9322482f63ebb9f0232"
+    ],
+    "directx.tar.gz": [
+      "9c1b8bbfd2d6c758fac4d93c2808a46bc1eee429fe656b4f21b29e02615aa8aa",
+      "https://codeload.github.com/misyltoad/mingw-directx-headers/tar.gz/9df86f2341616ef1888ae59919feaa6d4fad693d"
+    ],
+    "dxn-dxmt.tar.gz": [
+      "da4517d5c31465a5ec03d4c679371da178ef010cb38655dac5e1d7e71d201630",
+      "https://codeload.github.com/osy/directx-native/tar.gz/7258be1c56cdbf1e55c56b1bc4a866169c8ca0da"
+    ],
+    "vkd3d-1.18.tar.xz": [
+      "576284b5e66c1f10ef90e9d0408e8c920c4a84729e463071ed070662dc876b32",
+      "https://dl.winehq.org/vkd3d/source/vkd3d-1.18.tar.xz"
+    ],
+    "bison-3.8.2.tar.xz": [
+      "9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2",
+      "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
+    ],
+    "llvm-15.0.7.src.tar.xz": [
+      "4ad8b2cc8003c86d0078d15d987d84e3a739f24aae9033865c027abae93ee7a4",
+      "https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-15.0.7.src.tar.xz"
+    ],
+    "cmake-15.0.7.src.tar.xz": [
+      "8986f29b634fdaa9862eedda78513969fe9788301c9f2d938f4c10a3e7a3e7ea",
+      "https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/cmake-15.0.7.src.tar.xz"
+    ]
+  },
+  "adapter": {
+    "bridge.h": "b6b59f4cb5d04d1e0856a46b864ec10a2b8585d395123a5ba8e6af46a665f8cb",
+    "device.c": "db80a6431085d4431538cf92bf5f09c698c25a193cee2d6c80c0181ff19c6139",
+    "event.c": "4f3ed49b9986bba4ee3602bb444632d1615e6d938e1cadd559d97248acfe09b2",
+    "native.c": "abc1618105564e2d41123ff0db606c9c526bb1bf78dbfeeb9f6d625c2f4f8d4a",
+    "registry.m": "bc41c74ed3b12dc2134ffa19524fb400a9b96b7549b2f233c2ddcd09694abc7a"
+  },
+  "adapter_origin": {
+    "project": "Cocoa-Way",
+    "license": "GPL-3.0-only",
+    "directory": "experiments/windows-graphics/d3d12-host",
+    "sha256": {
+      "backend.c": "ec6a3383a004e87b92bd54d027f10e980ceace106c17e15a8786fa2939b2d13e",
+      "main.m": "a4056ec0d1d3a510b6494ec0468d6400fed4ccf4d0a72edb10eb4b65d87e2c5b",
+      "bridge.h": "0c164b71f58ed4db7624cba536e769a65f12515f0f5a75a19f06cc4809cccd93",
+      "guest-r3/plugin.c": "04aa0b67193c684f32325c4b8c7b7b8ba45f71184fba0fd3dfc6e7ba6c842c73",
+      "guest-r3/qa.h": "7af95e41665d8195cf21f948772df1f12051bb4b66ee0e3f75b3871bff6fe3c4",
+      "guest-r3/event.c": "42e3960a4f88182f1154abc31d574d5a8f6cd3b2db92c02742c2f0fe32dddb16",
+      "guest-r3/native.c": "bf529d21a61c3051c46b09bf5f139f98e83cf6643be640340c1b494a120e6172"
+    }
+  },
+  "headers_1.4.363.0": {
+    "vulkan": "5a5dc83d8c0f4759f2a5ad27d983cde62cdf28cdede479c92d21f67397216725",
+    "vk_video": "aaa7e7bfa4f0fe19b59ea1829a71dc32bfc1f394d876fb18c12ff028a2572fc3",
+    "spirv/unified1": "712b04a3e63d21c92e19c861715a72e3df89ce3821e573174c44349dc84e0d4d"
+  }
+}

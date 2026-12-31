@@ -38,6 +38,7 @@ mod components;
 mod dashboard;
 mod displays;
 mod glass;
+mod machine_page;
 mod native_layout;
 mod panel_shell;
 mod runtime_quick_controls;
@@ -113,6 +114,8 @@ const NAV_ORBSTACK: usize = 6;
 const NAV_ACTIVITY: usize = 7;
 const NAV_COMMANDS: usize = 8;
 const NAV_RUNNING: usize = 9;
+const NAV_MACHINES: usize = 10;
+const NAV_WINDOWS_APPS: usize = 11;
 
 const PANEL_MIN_WIDTH: f64 = 1000.0;
 const PANEL_MIN_HEIGHT: f64 = 568.0;
@@ -123,6 +126,8 @@ const DETAIL_MIN_WIDTH: f64 = 444.0;
 pub enum PanelPage {
     Applications,
     Displays,
+    Machines,
+    WindowsApps,
     Diagnostics,
 }
 
@@ -4409,11 +4414,26 @@ fn show_container_settings_dialog() {
             mtm,
             TextStyle::Caption,
         );
-        let automatic = crate::app_update::enabled();
-        let updates =
-            crate::app_update::controls::checkbox(crate::i18n::current_language(), automatic, mtm);
-        updates.setFrame(rect(0.0, 141.0, 440.0, 26.0));
-        view.addSubview(&updates);
+        let updates = if crate::startup::is_developer_preview() {
+            add_label(
+                &view,
+                &tr("Developer Preview does not check for stable releases."),
+                rect(0.0, 141.0, 440.0, 26.0),
+                mtm,
+                TextStyle::Caption,
+            );
+            None
+        } else {
+            let automatic = crate::app_update::enabled();
+            let checkbox = crate::app_update::controls::checkbox(
+                crate::i18n::current_language(),
+                automatic,
+                mtm,
+            );
+            checkbox.setFrame(rect(0.0, 141.0, 440.0, 26.0));
+            view.addSubview(&checkbox);
+            Some((checkbox, automatic))
+        };
         let config_path = container_sessions::config_path();
         add_label(
             &view,
@@ -4462,13 +4482,15 @@ fn show_container_settings_dialog() {
             if let Some(language) = Language::ALL.get(popup_index(&languages).max(0) as usize) {
                 match crate::i18n::set_preference(*language) {
                     Ok(()) => {
-                        let enabled = updates.state() == 1;
-                        if enabled != automatic {
-                            crate::app_update::set_enabled(enabled);
-                            if !enabled {
-                                crate::menu_bar::set_update(None, mtm);
-                            } else if let Some(sender) = SENDER.lock().unwrap().clone() {
-                                crate::app_update::probe(sender);
+                        if let Some((checkbox, automatic)) = updates {
+                            let enabled = checkbox.state() == 1;
+                            if enabled != automatic {
+                                crate::app_update::set_enabled(enabled);
+                                if !enabled {
+                                    crate::menu_bar::set_update(None, mtm);
+                                } else if let Some(sender) = SENDER.lock().unwrap().clone() {
+                                    crate::app_update::probe(sender);
+                                }
                             }
                         }
                         crate::menu_bar::refresh_localized_menu(mtm);
@@ -4715,7 +4737,7 @@ declare_class!(
 
         #[method(windowDidResize:)]
         fn window_did_resize(&self, _notification: &AnyObject) {
-            if displays::relayout() { return; }
+            if displays::relayout() || machine_page::relayout() { return; }
             unsafe {
                 refresh_window_for_resize(Duration::from_millis(16));
             }
@@ -4724,7 +4746,7 @@ declare_class!(
         #[method(windowDidEndLiveResize:)]
         fn window_did_end_live_resize(&self, _notification: &AnyObject) {
             *LAST_RESIZE_REBUILD.lock().unwrap() = None;
-            if displays::relayout() { return; }
+            if displays::relayout() || machine_page::relayout() { return; }
             unsafe {
                 refresh_window_without_focus();
             }
@@ -4742,7 +4764,7 @@ declare_class!(
                 let window = unsafe { &*(window_ptr as *mut NSWindow) };
                 fit_panel_to_visible_screen(window);
             }
-            if !displays::relayout() { unsafe { refresh_window_without_focus(); } }
+            if !displays::relayout() && !machine_page::relayout() { unsafe { refresh_window_without_focus(); } }
         }
 
         #[method(toggleDisplayConnectionDetails:)]
@@ -4883,9 +4905,25 @@ declare_class!(
 
         #[method(reloadContainerMode:)]
         fn reload_container_mode(&self, _sender: &AnyObject) {
+            let nav = *SELECTED_NAV.lock().unwrap();
+            match nav {
+                NAV_MACHINES => return machine_page::refresh(),
+                NAV_WINDOWS_APPS => return machine_page::reload_apps(),
+                _ => {}
+            }
             invalidate_ui_command_cache();
             request_selected_runtime_container_details();
             unsafe { rebuild_window(); }
+        }
+
+        #[method(newVirtualMachine:)]
+        fn new_virtual_machine(&self, _sender: &AnyObject) {
+            machine_page::create();
+        }
+
+        #[method(virtualMachineAction:)]
+        fn machine_action(&self, sender: &AnyObject) {
+            machine_page::dispatch(unsafe { msg_send![sender, tag] });
         }
 
         #[method(createManagedDisplay:)]
@@ -5627,6 +5665,7 @@ declare_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             let selected = tag.max(0) as usize;
             *SELECTED_NAV.lock().unwrap() = selected;
+            machine_page::inspect_page(selected);
             if !matches!(selected, NAV_SESSIONS | NAV_RUNNING) {
                 *SELECTED_SESSION.lock().unwrap() = None;
             }
@@ -5685,6 +5724,8 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
     let nav = match page {
         PanelPage::Applications => NAV_SESSIONS,
         PanelPage::Displays => NAV_DISPLAYS,
+        PanelPage::Machines => NAV_MACHINES,
+        PanelPage::WindowsApps => NAV_WINDOWS_APPS,
         PanelPage::Diagnostics => NAV_ACTIVITY,
     };
     if *SELECTED_NAV.lock().unwrap() != nav {
@@ -5696,7 +5737,27 @@ pub fn show_page(sender: Sender<CompositorMessage>, mtm: MainThreadMarker, page:
         *DETAIL_SCROLL_VIEW.lock().unwrap() = None;
         *SELECTED_NAV.lock().unwrap() = nav;
     }
+    machine_page::inspect_page(nav);
     show(sender, mtm);
+}
+
+pub(crate) fn machines_changed() {
+    let nav = *SELECTED_NAV.lock().unwrap();
+    if matches!(nav, NAV_MACHINES | NAV_WINDOWS_APPS) && panel_is_visible() {
+        unsafe {
+            refresh_window_without_focus();
+        }
+    }
+}
+
+pub(crate) fn confirm_quit_machines() -> bool {
+    machine_page::confirm(
+        "Quit Cocoa-Way?",
+        &tr(
+            "All virtual machines will stop, including paused machines. Unsaved changes may be lost.",
+        ),
+        "Quit Cocoa-Way",
+    )
 }
 
 pub fn show(sender: Sender<CompositorMessage>, mtm: MainThreadMarker) {
@@ -5830,6 +5891,7 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     *SUMMARY_FPS_LABEL.lock().unwrap() = None;
     LIVE_DISPLAY_FPS_LABELS.lock().unwrap().clear();
     displays::clear();
+    machine_page::clear();
     let load_report = container_sessions::load_sessions_report();
     let sessions = load_report.sessions;
     *PROFILE_VIEW.lock().unwrap() = sessions.iter().map(|session| session.id).collect();
@@ -5837,6 +5899,10 @@ unsafe fn install_content(window: &NSWindow, mtm: MainThreadMarker) {
     let handler = unsafe { ensure_handler() };
     let selected_nav = *SELECTED_NAV.lock().unwrap();
 
+    if matches!(selected_nav, NAV_MACHINES | NAV_WINDOWS_APPS) {
+        machine_page::install(window, sessions.len(), selected_nav, handler, mtm);
+        return;
+    }
     schedule_automatic_profile_validation(&sessions);
     if selected_nav == NAV_DISPLAYS {
         displays::install(window, &sessions, config_error.as_deref(), handler, mtm);
@@ -12025,6 +12091,8 @@ fn nav_title(index: usize) -> &'static str {
         NAV_IMAGES => "Images",
         NAV_VOLUMES => "Volumes",
         NAV_DISPLAYS => "Displays",
+        NAV_MACHINES => "Virtual Machines",
+        NAV_WINDOWS_APPS => "Windows Apps",
         NAV_APPLE_CONTAINER => "Apple Container",
         NAV_DOCKER => "Docker-compatible",
         NAV_ORBSTACK => "OrbStack",

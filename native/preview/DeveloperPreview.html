@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Cocoa-Way 3.0 · Developer Preview</title>
+<style>
+:root{--paper:#fafaf6;--ink:#142b36;--dim:#445e69;--sea:#006877;--line:#d1dcda;--well:#e8f2ef;--focus:#b95719}
+@media(prefers-color-scheme:dark){:root{--paper:#111c23;--ink:#ebf6f5;--dim:#afc6c9;--sea:#6ee2d0;--line:#304650;--well:#1c323a;--focus:#ffaf72}}
+*{box-sizing:border-box}html{background:var(--paper);color:var(--ink);font:16px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+body{margin:0 auto;width:min(94%,940px);padding:0 1.5rem 4rem}
+header,nav,footer{display:flex;align-items:center;gap:1.2rem;flex-wrap:wrap}
+header{padding:1.6rem 0;border-bottom:1px solid var(--line);font-size:.85rem;letter-spacing:.04em}
+header b{margin-right:auto;display:flex;align-items:center;gap:.6rem}
+svg{width:32px;color:var(--sea)}
+h1{font-size:clamp(2rem,6.2vw,3.65rem);line-height:1.12;letter-spacing:-.045em;margin:3rem 0 .75rem}
+h2{font-size:1.45rem;line-height:1.35;margin:0 0 1.25rem;letter-spacing:-.02em}
+h2 span{display:inline-block;font:500 .85rem ui-monospace,monospace;color:var(--sea);vertical-align:.18rem;margin-right:1.4rem}
+section{padding:2rem 0 1.3rem;border-top:1px solid var(--line);scroll-margin-top:1rem}
+nav{margin:1.7rem 0 2rem;gap:.75rem 1.5rem}a,button{color:var(--sea);font-weight:600;text-underline-offset:.23em}
+a:hover,button:hover{color:var(--focus)}button{background:transparent;border:1px solid var(--line);padding:.4rem .7rem;border-radius:.5rem;cursor:pointer}
+p,ul,ol{margin:.65rem 0 1rem}ul,ol{padding-left:1.45rem}li{padding:0 0 .58rem .25rem}
+li::marker{color:var(--sea);font-weight:650}
+aside{padding:.95rem 1.2rem;background:var(--well);border-radius:10px;font-size:.95rem}
+.hero{font-size:1.15rem;color:var(--dim)}.tag{color:var(--sea);font-weight:650}
+code,kbd{font:500 .91em ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+kbd{padding:.14rem .34rem;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;white-space:nowrap}
+pre{padding:1rem;color:var(--sea);background:var(--well);border-radius:9px;white-space:pre-wrap;line-height:1.5}
+details{padding:.75rem 0;border-top:1px dashed var(--line)}
+summary{cursor:pointer;font-weight:600}footer{font-size:.87rem;margin-top:2rem;color:var(--dim)}footer a{margin-left:auto}
+html[lang=en] .zh,html:not([lang=en]) .en{display:none}
+@media(max-width:580px){body{padding:0 .75rem 3rem}header .tag{display:none}html{font-size:15px}}
+@media print{details>*{display:block}button{display:none}}
+</style>
+<header id="top">
+<b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.9 7.2 13.45 3.55Q12 2.73 10.55 3.55L5.5 6.37Q4 7.2 4 9.05V15Q4 16.8 5.5 17.63L10.55 20.45Q12 21.27 13.45 20.45L19.9 16.8"/></svg>Cocoa-Way</b>
+<span class="tag">3.0 &nbsp; / &nbsp; Developer Preview</span>
+<button type="button" onclick="document.documentElement.lang = document.documentElement.lang==='en'?'zh-Hans':'en'"><span class="zh">English</span><span class="en">简体中文</span></button>
+</header>
+<main class="zh">
+<h1>从菜单栏开始</h1>
+<p class="hero">试玩 Windows 应用，或安装一台能保留数据的虚拟机。两者互相独立。</p>
+<nav><a href="#setup">安装</a><a href="#games">应用与游戏</a><a href="#vm">虚拟机</a><a href="#windows">独立窗口</a><a href="#recovery">恢复与限制</a></nav>
+<section id="setup">
+<h2><span>01</span>安装与首次打开</h2>
+<ol>
+<li><b>Apple Silicon · macOS 27 或更高版本。</b>解压 ZIP，打开 <b>Install Cocoa-Way</b>，点击<b>选择安装位置</b>。安装器会检查所选目录是否可用。虚拟机和大型应用需要额外的磁盘空间。</li>
+<li>安装完成后点<b>打开 Cocoa-Way</b>。没有空白窗口是正常的。在屏幕右上方点击菜单栏图标，确认标题为 <b>Cocoa-Way 3.0 Developer Preview</b>。已运行旧版时，请先保存工作并退出旧版。</li>
+<li>应用、<code>Cocoa-Way Runtime</code> 和工具盘请放在一起。不要只把应用拖入“应用程序”。安装包只供本地预览，使用临时签名，未公证。如被系统拦截，请先确认来源；无需关闭 Gatekeeper 或 SIP。</li>
+</ol>
+<aside>本地游戏和原生 Linux 虚拟机不要求安装 Apple Container、Docker 或 Waypipe。这些是另外的运行方式。游戏数据、Windows 安装介质和商业授权不随包提供。</aside>
+</section>
+<section id="games">
+<h2><span>02</span>直接运行 Windows 应用与游戏</h2>
+<p><b>不需要先安装 Windows。</b>菜单栏 → <b>Windows 应用与游戏</b>。选择可信的 <code>.exe</code>，按需添加同一应用的数据文件。逐项核对清单，选择图形接口，确认启动。不会共享整个原始目录。</p>
+<ul>
+<li><b>x64：</b>选择 DX11 或 DX12。检测结果仅供参考，游戏须支持所选接口。总计上限 8 GiB；可把最多 64 个大数据文件作为只读快照，其余内容合计不超过 512 MiB。</li>
+<li><b>x86 32 位：</b>选 DX11 长会话，限独立程序及普通数据共 512 MiB，不支持自带 DLL 或安装器。Heaven 4.0 Basic 有独立入口，选择包含 <code>bin</code> 和 <code>data</code> 的原版安装目录。</li>
+<li><b>Godot：</b>如有外置资源包，请添加同目录的 <code>.pck</code>，选“使用 Godot 资源包”。只有支持相应后端的导出才选 + DX12。并行加载部分关卡可能停住，见下方说明。</li>
+<li>标题栏提示后按 <kbd>F8</kbd> 锁定鼠标，<kbd>Esc</kbd> 或切走窗口释放。手柄在游戏窗口的“手柄”菜单中连接，失焦断开。长会话支持声音输出；在“显示”菜单切换全屏。</li>
+</ul>
+<p><b>需要存档？</b>每次启动时选择<b>长会话 · 本地存档</b>。正常退出后，受支持的存档保存在当前运行库的 <code>Local Saves</code> 中。下次请选择同一位置的 EXE 和相同的资源文件。移动或更新文件可能会切换到新存档。仅记住文件选择不会保存进度。</p>
+<aside><b>默认临时、离线。</b>这里在 ARM Linux 中通过 FEX 和 Proton 运行程序，不是完整 Windows。存档仅支持部分格式和目录，例如 Saved Games、Documents/My Games、LocalLow 和 Godot 用户数据（含目录信息共 8 MiB、最多 512 个文件）。不保存安装、账号或整个磁盘，不适用于 Steam 登录和联网游戏。</aside>
+</section>
+<section id="vm">
+<h2><span>03</span>创建和管理持久虚拟机</h2>
+<ol>
+<li>菜单栏 → <b>虚拟机</b> → <b>管理虚拟机…</b> → <b>新建虚拟机</b>。第一次建议选择支持 ARM64 UEFI 的 Linux 安装映像。macOS 需要匹配的 IPSW。请选择与客体架构一致的镜像，x64 ISO 不是 ARM64 安装盘。</li>
+<li>在预览版目录之外选择空间充足的存放位置，检查 CPU、内存和磁盘容量。需要联网时检查网络选项；共享 NAT 不是 VPN 绕行。点击“创建并启动”，按系统安装界面完成安装。只操作新建的虚拟磁盘。</li>
+<li>完成后从磁盘启动。可暂停、恢复、关机。本机新建的 Linux 或 Windows 虚拟机停止后，可用“更多 → 编辑 CPU 和内存”。若启动失败，请等待进程退出、磁盘检查通过后再调整资源并重试。导入、状态不明或 macOS 虚拟机不提供此操作。</li>
+</ol>
+<p><b>Windows 系统安装另有要求：</b>面板路径需要 Homebrew 的 QEMU 和匹配的 EDK2 固件。部分 Windows 11 介质需要当前配置不具备的 TPM 2.0 或安全启动。已装好的 Windows ARM64 可以在“更多”里选择诊断工具盘，执行 <code>Graphics.cmd</code> 查看适配器。本地游戏加速不等于 Windows 虚拟机安装了硬件驱动。</p>
+</section>
+<section id="windows">
+<h2><span>04</span>让 Linux 应用独立开窗</h2>
+<p>已安装的 ARM64 Linux 选择“启动并接收应用窗口”。打开只读 <b>COCOA_WAY</b> 盘，在该盘的终端中以普通用户运行。以下以客体中已安装的 foot 为例：</p>
+<pre><code>sh ./install.sh --menu foot
+cd "$HOME/.local/bin"
+./cocoa-way-bridge check /usr/bin/foot
+./cocoa-way-bridge app /usr/bin/foot</code></pre>
+<p>也可从 Linux 应用菜单打开 <b>Cocoa-Way App Windows</b>。仅确认自己发起的请求。换其他应用时请使用已安装的 ELF 程序。若端口权限不足，先在客体为该用户授予相应端口访问权，不要以 root 启动桥接程序。</p>
+<p>在“更多 → 应用窗口启动选项”按需选择虚拟机声音输出（需 VirtIO 声卡）和手动剪贴板。桥接命令改为 <code>app --clipboard /usr/bin/foot</code>。聚焦窗口时按 <kbd>⌘⇧V</kbd> 发送文本至 Linux，<kbd>⌘⇧C</kbd> 取回并替换 Mac 剪贴板，图片额外按住 Option。之后再粘贴。不会持续同步。</p>
+</section>
+<section id="recovery">
+<h2><span>05</span>恢复与已知问题</h2>
+<details open><summary>安装或启动失败</summary>
+<p>检查运行库位置、磁盘空间和文件权限。首次搬移后会完整校验系统盘，慢速 USB 连接可能需要数分钟。请等待进度或点击取消，不要拔盘。找不到运行库时，在“Windows 应用与游戏”中恢复默认，或重新选择同版本运行库。</p></details>
+<details><summary>虚拟机已创建，安装界面却没有启动</summary>
+<p>先在已有记录里重试安装或改用其他安装盘。还没有注册机器时，编辑上次设置。不要重复创建、抹掉或覆盖磁盘。“从列表移除”不删除文件，“移到废纸篓”会移动整台机器。</p></details>
+<details><summary>有菜单但关卡卡住，或声音/输入异常</summary>
+<p>请先通过面板停止应用。Godot 4.7.2 第三人称 DX12 测试场景仅在调整资源加载的副本中完成了关卡；默认并行加载仍有停顿。不要据此改写自己的游戏。帧率包含加载停顿，不代表纯游戏速度。检查输出设备和窗口焦点，手柄需重新连接。</p></details>
+<details><summary>反馈、回退或移除</summary>
+<p>记录系统版本、机型、应用与架构、所选接口、失败步骤和错误提示。不要附账号、镜像、私人路径或游戏文件。先关闭应用和客体并备份个人虚拟机。可并排安装到另一目录回退；移除时只移除不含个人虚拟机的预览目录。诊断日志位于 <code>~/Library/Logs/Cocoa-Way</code>。</p></details>
+</section>
+</main>
+<main class="en" lang="en">
+<h1>Start in the menu bar</h1>
+<p class="hero">Try a Windows app in a disposable session or create a VM that keeps your files. These are separate paths.</p>
+<nav><a href="#install">Install</a><a href="#play">Games</a><a href="#manage">Virtual machines</a><a href="#linux">App windows</a><a href="#repair">Recovery</a></nav>
+<section id="install">
+<h2><span>01</span>Install and open</h2>
+<ol>
+<li>Use <b>Apple Silicon and macOS 27 or later</b>. Extract the ZIP, open <b>Install Cocoa-Way</b> and click <b>Choose Folder</b>. The installer checks the location you select. Allow extra space for virtual machines and large apps.</li>
+<li>Choose <b>Open Cocoa-Way</b>. No empty window should appear. Click the icon on the right of the Mac menu bar and check for <b>Cocoa-Way 3.0 Developer Preview</b>. Save your work and quit any older instance first.</li>
+<li>Keep the app, <code>Cocoa-Way Runtime</code> and tools disc together. Do not move just the app to Applications. This private build is ad hoc signed, not notarized. If blocked, check its origin. Do not disable system security.</li>
+</ol>
+<aside>Local game sessions and native Linux VMs do not require Docker, Apple Container or Waypipe. Games, commercial licenses and Windows installation media are not included.</aside>
+</section>
+<section id="play">
+<h2><span>02</span>Windows apps and games</h2>
+<p><b>No Windows installation needed.</b> Open <b>Windows Apps &amp; Games</b>, choose a trusted EXE, add its data and review the selection. Choose a graphics API the game actually supports. Detection is a hint. The entire host directory is never shared.</p>
+<ul>
+<li><b>x64:</b> DX11 or DX12. The 8 GiB total includes up to 64 large read-only data snapshots. The EXE, allowed DLLs and smaller files must fit in 512 MiB.</li>
+<li><b>32-bit x86:</b> choose a long DX11 session. Standalone EXE and ordinary data only, 512 MiB total. No installers or DLLs. The separate Heaven 4.0 Basic picker expects an original Windows installation with <code>bin</code> and <code>data</code>.</li>
+<li><b>Godot:</b> add the sibling <code>.pck</code> explicitly and choose <b>Use Godot pack</b>. Only select + DX12 for builds supporting it. Some parallel level loads stall.</li>
+<li>Press <kbd>F8</kbd> when prompted to lock the pointer. <kbd>Esc</kbd> or switching windows releases it. Connect a controller from the Gamepad menu; losing focus disconnects it. Long sessions support audio output. Use View for full screen.</li>
+</ul>
+<p><b>Need to keep progress?</b> Choose <b>Long session with local saves</b> for each run. Supported files are stored in <code>Local Saves</code> in the current runtime library on clean exit. Reopen the same EXE at the same location with the same data. Moving or updating files can select a new slot. Remembering a selection does not save progress.</p>
+<aside><b>Offline and temporary by default.</b> FEX and Proton run in ARM Linux, not Windows. Only selected formats in Saved Games, Documents/My Games, LocalLow and Godot user data are supported (8 MiB including metadata, at most 512 files). Installs, accounts and the disk are not saved. This is not a Steam login or network gaming environment.</aside>
+</section>
+<section id="manage">
+<h2><span>03</span>Manage a persistent machine</h2>
+<ol>
+<li>Choose <b>Virtual Machines → Manage Virtual Machines… → New Virtual Machine</b>. Start with an ARM64 UEFI Linux installer. Match your image to the guest architecture. A macOS guest needs a compatible restore IPSW.</li>
+<li>Choose storage outside the preview folder and review CPU, memory, disk and network settings. Shared NAT does not guarantee bypassing a VPN. Choose <b>Create &amp; Start</b>. Install only to the new virtual disk.</li>
+<li>Boot from disk after setup. You can pause, resume and shut down. When a locally created Linux or Windows VM stops, use <b>More → Edit CPU &amp; Memory</b>. After a failed start, wait for the process to exit and disk checks to pass before editing and retrying. The editor excludes imported, uncertain and macOS machines.</li>
+</ol>
+<p>Windows VM profiles require Homebrew QEMU and matching EDK2 firmware. Some Windows 11 media need TPM 2.0 or Secure Boot not provided here. For an installed ARM64 Windows guest, attach the included diagnostics disc from More and run <code>Graphics.cmd</code>. This does not install an accelerated driver.</p>
+</section>
+<section id="linux">
+<h2><span>04</span>Open a Linux app in its own window</h2>
+<p>On installed ARM64 Linux choose <b>Start + App Windows</b>. Open a terminal on the read-only <b>COCOA_WAY</b> disc. As a regular guest user, for example with foot already installed:</p>
+<pre><code>sh ./install.sh --menu foot
+cd "$HOME/.local/bin"
+./cocoa-way-bridge check /usr/bin/foot
+./cocoa-way-bridge app /usr/bin/foot</code></pre>
+<p>Alternatively open <b>Cocoa-Way App Windows</b> from the Linux menu. Use installed ELF applications. Approve only the request you initiated. If access is denied, request access to the listed ports, not root privileges.</p>
+<p>Under <b>More → App Windows Startup Options</b> enable output for this boot (guest VirtIO sound required) or manual clipboard. For clipboard add <code>--clipboard</code> immediately after <code>app</code>. Focus the window. <kbd>⌘⇧V</kbd> sends text to Linux; <kbd>⌘⇧C</kbd> replaces the Mac clipboard from Linux. Add Option for PNG, then paste separately. No background sync.</p>
+</section>
+<section id="repair">
+<h2><span>05</span>Recovery and limitations</h2>
+<details open><summary>Startup or runtime is unavailable</summary>
+<p>Check free space, permissions and the runtime location. The first full disk check after moving a runtime can take minutes on slow USB. Let it finish or cancel it before disconnecting the drive. Restore Default or select the matching runtime under Windows Apps.</p></details>
+<details><summary>The installer did not boot</summary><p>Retry the existing entry or select another installer. Use Edit Last Setup if no machine was registered. Do not recreate or erase the disk. Remove from List keeps the bundle; Move to Trash moves it.</p></details>
+<details><summary>Level loading stalls, or input or sound is lost</summary><p>Use Stop App. A Godot 4.7.2 third-person D3D12 scene completed with a modified loading policy; the original parallel loader can still stall. Do not patch your games based on this test. Display rates include loading stalls. Check sound output and window focus; reconnect the gamepad.</p></details>
+<details><summary>Report or roll back</summary><p>Include macOS version, hardware, app architecture, selected API, failing step and message. Do not share account data, private paths, disks or game files. Logs are under <code>~/Library/Logs/Cocoa-Way</code>. Shut down and back up VMs first. Install alongside a previous build in another folder. Remove only the unwanted preview folder after ensuring it contains no personal machines.</p></details>
+</section>
+</main>
+<footer>3.0 Developer Preview &nbsp; / &nbsp; Local build <a href="#top"><span class="zh">回到顶部 ↑</span><span class="en">Back to top ↑</span></a></footer>
+<script>if (!navigator.language.toLowerCase().startsWith('zh')) document.documentElement.lang = 'en'</script>
+</html>

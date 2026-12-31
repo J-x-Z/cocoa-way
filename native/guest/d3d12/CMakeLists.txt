@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.21)
+project(cocoa_way_dxgi LANGUAGES C)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "The Neptune guest library requires a 64-bit Windows target")
+endif()
+
+add_library(cocoa_way_dxgi STATIC window.c factory.c ../../graphics/core/mdi_plan.c indexed_pass.c)
+target_include_directories(cocoa_way_dxgi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(cocoa_way_dxgi PRIVATE c_std_11)
+target_link_libraries(cocoa_way_dxgi PUBLIC user32)
+option(CW_NPT_CLOSE_PORT "Pair a cooperative application with an exclusive CWNC port" OFF)
+option(CW_NPT_START_GATE "Wait for the paired renderer before the first GPU allocation" OFF)
+if(CW_NPT_START_GATE AND NOT CW_NPT_CLOSE_PORT)
+    message(FATAL_ERROR "CW_NPT_START_GATE requires CW_NPT_CLOSE_PORT")
+endif()
+if(CW_NPT_CLOSE_PORT)
+    target_sources(cocoa_way_dxgi PRIVATE close_port.c)
+    target_compile_definitions(cocoa_way_dxgi PRIVATE CW_NPT_CLOSE_PORT)
+    if(CW_NPT_START_GATE)
+        target_compile_definitions(cocoa_way_dxgi PUBLIC CW_NPT_START_GATE=1 CW_NPT_CLOSE_PORT)
+    endif()
+    target_link_libraries(cocoa_way_dxgi PUBLIC bcrypt)
+endif()
+
+# Link the startup object into the application EXE, never a replacement DLL.
+# The pinned scene includes the same implementation in its original TU.
+if(CW_NPT_START_GATE AND MINGW AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    add_library(cocoa_way_neptune_client STATIC EXCLUDE_FROM_ALL neptune_client.c)
+    add_library(CocoaWay::NeptuneClient ALIAS cocoa_way_neptune_client)
+    target_compile_features(cocoa_way_neptune_client PRIVATE c_std_23)
+    target_link_libraries(cocoa_way_neptune_client PUBLIC cocoa_way_dxgi)
+endif()
+
+set(CW_AETHER_ROOT "" CACHE PATH "Pinned Aether 0.4.1 host compiler directory")
+# Only cache an explicit override. Re-evaluate the default when the SDK changes.
+if(NOT DEFINED CW_CWN_NATIVE)
+    string(COMPARE EQUAL "${CW_AETHER_ROOT}" "" CW_CWN_NATIVE)
+endif()
+option(CW_CWN_NATIVE "Build with C receipt and draw policies instead of Aether" OFF)
+
+if(CW_CWN_NATIVE)
+    if(NOT "${CW_AETHER_ROOT}" STREQUAL "")
+        message(FATAL_ERROR "Choose CW_CWN_NATIVE=ON or CW_AETHER_ROOT, not both")
+    endif()
+    target_compile_definitions(cocoa_way_dxgi PRIVATE CW_CWN_NATIVE CW_MDI_NATIVE)
+else()
+    if("${CW_AETHER_ROOT}" STREQUAL "")
+        message(FATAL_ERROR "CW_CWN_NATIVE=OFF requires the pinned CW_AETHER_ROOT")
+    endif()
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        message(FATAL_ERROR "The pinned Aether guest requires x64; unset CW_AETHER_ROOT and use CW_CWN_NATIVE=ON on other Windows targets")
+    endif()
+    set(compiler "${CW_AETHER_ROOT}/aethc-core")
+    if(NOT EXISTS "${compiler}" OR NOT EXISTS "${CW_AETHER_ROOT}/manifest.json")
+        message(FATAL_ERROR "CW_AETHER_ROOT must contain aethc-core and manifest.json")
+    endif()
+    file(SHA256 "${CW_AETHER_ROOT}/manifest.json" release_digest)
+    file(SHA256 "${compiler}" compiler_digest)
+    if(NOT release_digest STREQUAL "99e3a83c048915b1d0b03572503fe48b72782d82c2994f25929f5a551249b76b"
+       OR NOT compiler_digest STREQUAL "330d55e3637e857ea9b99d80729e8b93e3e13cd3533d1f96012cad7388d5cdea")
+        message(FATAL_ERROR "Unexpected Aether compiler or release; use the pinned kit")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${compiler}" "${CW_AETHER_ROOT}/manifest.json")
+    foreach(src IN ITEMS ../../graphics/core/cwn1.aeth ../../graphics/core/mdi_plan.aeth)
+        get_filename_component(kernel "${src}" NAME_WE)
+        set(policy "${CMAKE_CURRENT_BINARY_DIR}/${kernel}.aeth.obj")
+        add_custom_command(OUTPUT "${policy}"
+            COMMAND "${compiler}" --target x86_64-w64-windows-gnu --backend llvm
+                    --emit-obj -O3 "${CMAKE_CURRENT_SOURCE_DIR}/${src}" -o "${policy}"
+            DEPENDS "${src}" "${compiler}" VERBATIM)
+        set_source_files_properties("${policy}" PROPERTIES EXTERNAL_OBJECT TRUE)
+        target_sources(cocoa_way_dxgi PRIVATE "${policy}")
+    endforeach()
+endif()

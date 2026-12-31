@@ -1,0 +1,41 @@
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -774,6 +774,8 @@
+             && (image_info->samples & properties.sampleCounts);
+ }
+ 
++#include "vkd3d-intent.inc"
++
+ static HRESULT vkd3d_create_image(struct d3d12_device *device,
+         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+         const D3D12_RESOURCE_DESC1 *desc, struct d3d12_resource *resource, VkImage *vk_image)
+@@ -934,7 +936,7 @@
+         }
+     }
+ 
+-    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &image_info, NULL, vk_image))) < 0)
++    if ((vr = cwsi_create_candidate(device, resource, heap_properties, heap_flags, &image_info, vk_image)) < 0)
+         WARN("Failed to create Vulkan image, vr %d.\n", vr);
+ 
+     return hresult_from_vk_result(vr);
+@@ -1768,6 +1770,20 @@
+     d3d12_resource_GetDesc1,
+ };
+ 
++VkImage cwsi_committed_image(VkDevice vk, ID3D12Resource *src)
++{
++    struct d3d12_resource *r;
++    const unsigned int required = CWSI_EXPORT_CREATED | VKD3D_RESOURCE_DEDICATED_HEAP;
++    if (!src || src->lpVtbl != (const ID3D12ResourceVtbl *)&d3d12_resource_vtbl
++            || !cwsi_allows_export(vk))
++        return VK_NULL_HANDLE;
++    r = impl_from_ID3D12Resource(src);
++    if ((r->flags & required) != required || (r->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_LINEAR_TILING))
++            || !r->device || r->device->vk_device != vk || !r->heap || r->heap_offset)
++        return VK_NULL_HANDLE;
++    return r->u.vk_image;
++}
++
+ struct d3d12_resource *unsafe_impl_from_ID3D12Resource(ID3D12Resource *iface)
+ {
+     if (!iface)

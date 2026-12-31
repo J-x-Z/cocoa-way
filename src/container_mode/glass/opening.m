@@ -9,6 +9,8 @@ extern int cw_opening_frame(double seconds, void *pixels, uint32_t edge,
 @interface CWAetherArtwork : NSView
 @property(nonatomic) NSUInteger edge;
 @property(nonatomic) double caption;
+@property(nonatomic) double focus;
+@property(nonatomic,strong) NSImage *mark;
 @property(nonatomic,strong) NSMutableData *pixels;
 @end
 
@@ -37,11 +39,23 @@ extern int cw_opening_frame(double seconds, void *pixels, uint32_t edge,
     CGImageRef image = CGImageCreate(self.edge,self.edge,8,32,4*self.edge,space,
         kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little,provider,NULL,false,kCGRenderingIntentDefault);
     if (image) {
+        CGContextSaveGState(context);
+        CGContextSetAlpha(context, 1 - .88 * self.focus);
         CGContextDrawImage(context,self.bounds,image);
+        CGContextRestoreGState(context);
         CGImageRelease(image);
     }
     CGColorSpaceRelease(space);
     CGDataProviderRelease(provider);
+    if (self.focus > 0) {
+        // Match launch.aeth's contour, the icon's 1.2x transform and the
+        // top-down origin in pixels.aeth. No tile behind the open centre.
+        CGFloat side = self.bounds.size.height;
+        CGFloat width = side * .22 * 1024 / (414 * 1.2);
+        NSRect r = NSMakeRect(.5 * (side-width), .586*side-width*.5, width, width);
+        [self.mark drawInRect:r fromRect:NSZeroRect
+                    operation:NSCompositingOperationSourceOver fraction:self.focus];
+    }
     if (self.caption > 0) {
         [self text:@"Cocoa-Way" scale:24.5 baseline:.676];
         [self text:@"Powered by AetherLang" scale:11.5 baseline:.736];
@@ -115,6 +129,8 @@ static CWOpening *opening;
         return;
     }
     art.caption = fades[1];
+    double focus = MAX(0, MIN(1, MIN((t-.86)/.28, (1.51-t)/.16)));
+    art.focus = art.mark ? focus * focus * (3 - 2 * focus) : 0;
     self.panel.alphaValue = fades[0];
     [art setNeedsDisplay:YES];
     if (!self.panel.visible) {
@@ -131,11 +147,12 @@ void cw_stop_opening(void) {
     [opening finish];
 }
 
-void cw_play_opening(NSWindow *owner, bool reveal) {
+void cw_play_opening(NSWindow *owner, bool reveal, NSImage *mark) {
     if (!owner || opening || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
     opening = [CWOpening new];
     opening.owner = owner;
     opening.panel = CWNewPanel(owner);
+    ((CWAetherArtwork *)opening.panel.contentView).mark = mark;
     opening.began = NSProcessInfo.processInfo.systemUptime;
     opening.reveal = reveal;
     if (reveal) {

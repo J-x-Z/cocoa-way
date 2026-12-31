@@ -1,0 +1,455 @@
+Cocoa-Way: app-local, explicitly paired Neptune port of D3D12Multithreading.
+The MIT License (MIT)
+
+Copyright (c) 2015 Microsoft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- stdafx.h
++++ stdafx.h
+@@ -34,9 +34,13 @@
+ #include <process.h>
+ #include <shellapi.h>
+ 
+-#define SINGLETHREADED FALSE
+-
+-static const UINT FrameCount = 3;
++#include "neptune_client.h"
++
++// One owner records the same command lists and handles the host close event.
++#define SINGLETHREADED TRUE
++static constexpr UINT FrameCount = 2;
++inline const CWNeptuneClient *cwClient = nullptr;
++inline HANDLE cwHostClose = nullptr;
+ 
+ static const UINT NumContexts = 3;
+ static const UINT NumLights = 3;        // Keep this in sync with "shaders.hlsl".
+
+--- Main.cpp
++++ Main.cpp
+@@ -15,6 +15,19 @@
+ _Use_decl_annotations_
+ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
+ {
+-    D3D12Multithreading sample(1280, 720, L"D3D12 Multithreading Sample");
+-    return Win32Application::Run(&sample, hInstance, nCmdShow);
++    int result = 1;
++    try
++    {
++        // The application must drop its last resource and chain references
++        // before returning the borrowed startup objects to the SDK.
++        D3D12Multithreading sample(960, 540, L"SquidRoom - Neptune");
++        result = Win32Application::Run(&sample, hInstance, nCmdShow);
++    }
++    catch (...)
++    {
++        // An incomplete drain cannot be recovered on this grant.
++        ExitProcess(121);
++    }
++    if (!cwClient || CWReleaseNeptuneClient(cwClient) != S_OK) return 122;
++    return result;
+ }
+
+--- Win32Application.cpp
++++ Win32Application.cpp
+@@ -33,13 +33,14 @@
+     RegisterClassEx(&windowClass);
+ 
+     RECT windowRect = { 0, 0, static_cast<LONG>(pSample->GetWidth()), static_cast<LONG>(pSample->GetHeight()) };
+-    AdjustWindowRect(&windowRect, WS_OVERLAPPEDWINDOW, FALSE);
++    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
++    if (!AdjustWindowRect(&windowRect, style, FALSE)) ExitProcess(123);
+ 
+     // Create the window and store a handle to it.
+     m_hwnd = CreateWindow(
+         windowClass.lpszClassName,
+         pSample->GetTitle(),
+-        WS_OVERLAPPEDWINDOW,
++        style,
+         CW_USEDEFAULT,
+         CW_USEDEFAULT,
+         windowRect.right - windowRect.left,
+@@ -49,27 +50,36 @@
+         hInstance,
+         pSample);
+ 
+-    // Initialize the sample. OnInit is defined in each child-implementation of DXSample.
++    if (!m_hwnd) ExitProcess(124);
+     pSample->OnInit();
+ 
+     ShowWindow(m_hwnd, nCmdShow);
+ 
+-    // Main sample loop.
+-    MSG msg = {};
+-    while (msg.message != WM_QUIT)
+-    {
+-        // Process any messages in the queue.
+-        if (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+-        {
+-            TranslateMessage(&msg);
+-            DispatchMessage(&msg);
+-        }
+-    }
+-
+-    pSample->OnDestroy();
+-
+-    // Return this part of the WM_QUIT message to Windows.
+-    return static_cast<char>(msg.wParam);
++    // While hidden, neither spin nor wait for an unrelated WM_PAINT to
++    // discover a host disconnect. Active frames are gated by Present.
++    bool done = false;
++    while (!done)
++    {
++        const DWORD wake = MsgWaitForMultipleObjectsEx(1, &cwHostClose,
++            IsIconic(m_hwnd) ? INFINITE : 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++        if (wake == WAIT_OBJECT_0) break;
++        if (wake != WAIT_OBJECT_0 + 1 && wake != WAIT_TIMEOUT) ExitProcess(125);
++        MSG msg;
++        for (unsigned i = 0; i != 64 && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE); ++i)
++        {
++            if (msg.message == WM_QUIT) { done = true; break; }
++            TranslateMessage(&msg);
++            DispatchMessage(&msg);
++        }
++        if (!done && !IsIconic(m_hwnd))
++        {
++            pSample->OnUpdate();
++            pSample->OnRender();
++        }
++    }
++    pSample->OnDestroy();
++    DestroyWindow(m_hwnd);
++    return 0;
+ }
+ 
+ // Main message handler for the sample.
+@@ -102,11 +112,12 @@
+         return 0;
+ 
+     case WM_PAINT:
+-        if (pSample)
+-        {
+-            pSample->OnUpdate();
+-            pSample->OnRender();
+-        }
++        ValidateRect(hWnd, nullptr);
++        return 0;
++
++    case WM_CLOSE:
++        // The swapchain needs a valid HWND until it is closed.
++        PostQuitMessage(0);
+         return 0;
+ 
+     case WM_DESTROY:
+
+--- DXSample.cpp
++++ DXSample.cpp
+@@ -37,74 +37,6 @@
+     return m_assetsPath + assetName;
+ }
+ 
+-// Helper function for acquiring the first available hardware adapter that supports Direct3D 12.
+-// If no such adapter can be found, *ppAdapter will be set to nullptr.
+-_Use_decl_annotations_
+-void DXSample::GetHardwareAdapter(
+-    IDXGIFactory1* pFactory,
+-    IDXGIAdapter1** ppAdapter,
+-    bool requestHighPerformanceAdapter)
+-{
+-    *ppAdapter = nullptr;
+-
+-    ComPtr<IDXGIAdapter1> adapter;
+-
+-    ComPtr<IDXGIFactory6> factory6;
+-    if (SUCCEEDED(pFactory->QueryInterface(IID_PPV_ARGS(&factory6))))
+-    {
+-        for (
+-            UINT adapterIndex = 0;
+-            SUCCEEDED(factory6->EnumAdapterByGpuPreference(
+-                adapterIndex,
+-                requestHighPerformanceAdapter == true ? DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE : DXGI_GPU_PREFERENCE_UNSPECIFIED,
+-                IID_PPV_ARGS(&adapter)));
+-            ++adapterIndex)
+-        {
+-            DXGI_ADAPTER_DESC1 desc;
+-            adapter->GetDesc1(&desc);
+-
+-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+-            {
+-                // Don't select the Basic Render Driver adapter.
+-                // If you want a software adapter, pass in "/warp" on the command line.
+-                continue;
+-            }
+-
+-            // Check to see whether the adapter supports Direct3D 12, but don't create the
+-            // actual device yet.
+-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+-            {
+-                break;
+-            }
+-        }
+-    }
+-
+-    if(adapter.Get() == nullptr)
+-    {
+-        for (UINT adapterIndex = 0; SUCCEEDED(pFactory->EnumAdapters1(adapterIndex, &adapter)); ++adapterIndex)
+-        {
+-            DXGI_ADAPTER_DESC1 desc;
+-            adapter->GetDesc1(&desc);
+-
+-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+-            {
+-                // Don't select the Basic Render Driver adapter.
+-                // If you want a software adapter, pass in "/warp" on the command line.
+-                continue;
+-            }
+-
+-            // Check to see whether the adapter supports Direct3D 12, but don't create the
+-            // actual device yet.
+-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+-            {
+-                break;
+-            }
+-        }
+-    }
+-    
+-    *ppAdapter = adapter.Detach();
+-}
+-
+ // Helper function for setting the window's title text.
+ void DXSample::SetCustomWindowText(LPCWSTR text)
+ {
+
+--- D3D12Multithreading.cpp
++++ D3D12Multithreading.cpp
+@@ -16,7 +16,18 @@
+ D3D12Multithreading* D3D12Multithreading::s_app = nullptr;
+ bool D3D12Multithreading::s_bIsEnhancedBarriersEnabled = false;
+ 
+-// Use the existing system D3D12 provider, not an Agility SDK directory.
++// Never recycle a resource after an incomplete wait or device removal.
++static void awaitFence(ID3D12Fence *fence, UINT64 value, HANDLE event)
++{
++    UINT64 completed = fence->GetCompletedValue();
++    if (completed < value)
++    {
++        ThrowIfFailed(fence->SetEventOnCompletion(value, event));
++        if (WaitForSingleObject(event, 15000) != WAIT_OBJECT_0) ExitProcess(126);
++        completed = fence->GetCompletedValue();
++    }
++    if (completed == UINT64_MAX || completed < value) ExitProcess(127);
++}
+ 
+ D3D12Multithreading::D3D12Multithreading(UINT width, UINT height, std::wstring name) :
+     DXSample(width, height, name),
+@@ -35,9 +46,6 @@
+ 
+     m_keyboardInput.animate = true;
+ 
+-    auto declare = reinterpret_cast<HRESULT(WINAPI*)()>(GetProcAddress(
+-        GetModuleHandleW(L"dxgi.dll"), "DXGIDeclareAdapterRemovalSupport"));
+-    if (declare) ThrowIfFailed(declare());
+ }
+ 
+ D3D12Multithreading::~D3D12Multithreading()
+@@ -55,60 +63,13 @@
+ // Load the rendering pipeline dependencies.
+ void D3D12Multithreading::LoadPipeline()
+ {
+-    UINT dxgiFactoryFlags = 0;
+-
+-#if defined(_DEBUG)
+-    // Enable the debug layer (requires the Graphics Tools "optional feature").
+-    // NOTE: Enabling the debug layer after device creation will invalidate the active device.
+-    {
+-        ComPtr<ID3D12Debug> debugController;
+-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController))))
+-        {
+-            debugController->EnableDebugLayer();
+-
+-            // Enable additional debug layers.
+-            dxgiFactoryFlags |= DXGI_CREATE_FACTORY_DEBUG;
+-        }
+-    }
+-#endif
+-
+-    ComPtr<IDXGIFactory4> factory;
+-    ThrowIfFailed(CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&factory)));
+-
+-    if (m_useWarpDevice)
+-    {
+-        ComPtr<IDXGIAdapter> warpAdapter;
+-        ThrowIfFailed(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)));
+-
+-        ThrowIfFailed(D3D12CreateDevice(
+-            warpAdapter.Get(),
+-            D3D_FEATURE_LEVEL_11_0,
+-            IID_PPV_ARGS(&m_device)
+-            ));
+-    }
+-    else
+-    {
+-        ComPtr<IDXGIAdapter1> hardwareAdapter;
+-        GetHardwareAdapter(factory.Get(), &hardwareAdapter, true);
+-
+-        ThrowIfFailed(D3D12CreateDevice(
+-            hardwareAdapter.Get(),
+-            D3D_FEATURE_LEVEL_11_0,
+-            IID_PPV_ARGS(&m_device)
+-            ));
+-    }
+-
+-    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12 = {};
+-    ThrowIfFailed(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12)));
+-    s_bIsEnhancedBarriersEnabled = static_cast<bool>(options12.EnhancedBarriersSupported);
+-
+-    // Describe and create the command queue.
+-    D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+-    queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+-
+-    ThrowIfFailed(m_device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_commandQueue)));
+-    NAME_D3D12_OBJECT(m_commandQueue);
++    ThrowIfFailed(CWOpenNeptuneClient(&cwClient));
++    auto *factory = cwClient->factory;
++    ThrowIfFailed(cwClient->device->QueryInterface(IID_PPV_ARGS(&m_device)));
++    m_commandQueue = cwClient->queue;
++
++    // The portable barrier path does not need OPTIONS12 in this driver.
++    s_bIsEnhancedBarriersEnabled = false;
+ 
+     // Describe and create the swap chain.
+     DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
+@@ -133,7 +94,9 @@
+     // This sample does not support fullscreen transitions.
+     ThrowIfFailed(factory->MakeWindowAssociation(Win32Application::GetHwnd(), DXGI_MWA_NO_ALT_ENTER));
+ 
+-    ThrowIfFailed(swapChain.As(&m_swapChain));
++    ThrowIfFailed(swapChain.As(&m_swapChain));
++    cwHostClose = CWNeptuneCloseEvent(m_swapChain.Get());
++    if (!cwHostClose) ExitProcess(128);
+     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+ 
+     // Create descriptor heaps.
+@@ -771,8 +734,7 @@
+         m_fenceValue++;
+ 
+         // Wait until the fence is completed.
+-        ThrowIfFailed(m_fence->SetEventOnCompletion(fenceToWaitFor, m_fenceEvent));
+-        WaitForSingleObject(m_fenceEvent, INFINITE);
++        awaitFence(m_fence.Get(), fenceToWaitFor, m_fenceEvent);
+     }
+ }
+ 
+@@ -833,29 +795,11 @@
+ {
+     m_timer.Tick(NULL);
+ 
+-    PIXSetMarker(m_commandQueue.Get(), 0, L"Getting last completed fence.");
+-
+-    // Get current GPU progress against submitted workload. Resources still scheduled 
+-    // for GPU execution cannot be modified or else undefined behavior will result.
+-    const UINT64 lastCompletedFence = m_fence->GetCompletedValue();
+-
+     // Move to the next frame resource.
+     m_currentFrameResourceIndex = (m_currentFrameResourceIndex + 1) % FrameCount;
+     m_pCurrentFrameResource = m_frameResources[m_currentFrameResourceIndex];
+ 
+-    // Make sure that this frame resource isn't still in use by the GPU.
+-    // If it is, wait for it to complete.
+-    if (m_pCurrentFrameResource->m_fenceValue > lastCompletedFence)
+-    {
+-        HANDLE eventHandle = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+-        if (eventHandle == nullptr)
+-        {
+-            ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
+-        }
+-        ThrowIfFailed(m_fence->SetEventOnCompletion(m_pCurrentFrameResource->m_fenceValue, eventHandle));
+-        WaitForSingleObject(eventHandle, INFINITE);
+-        CloseHandle(eventHandle);
+-    }
++    awaitFence(m_fence.Get(), m_pCurrentFrameResource->m_fenceValue, m_fenceEvent);
+ 
+     m_cpuTimer.Tick(NULL);
+     float frameTime = static_cast<float>(m_timer.GetElapsedSeconds());
+@@ -957,17 +901,11 @@
+         static UINT presents = 0;
+         if (++presents == 480) PostQuitMessage(0);
+     }
+-    catch (HrException& e)
+-    {
+-        if (e.Error() == DXGI_ERROR_DEVICE_REMOVED || e.Error() == DXGI_ERROR_DEVICE_RESET)
+-        {
+-            RestoreD3DResources();
+-        }
+-        else
+-        {
+-            throw;
+-        }
+-    }
++    catch (const HrException&)
++    {
++        // Do not reopen on removal: the owner approved a single context.
++        ExitProcess(129);
++    }
+ }
+ 
+ // Release sample's D3D objects.
+@@ -1009,34 +947,13 @@
+ 
+ void D3D12Multithreading::OnDestroy()
+ {
+-    // Ensure that the GPU is no longer referencing resources that are about to be
+-    // cleaned up by the destructor.
+-    {
+-        const UINT64 fence = m_fenceValue;
+-        const UINT64 lastCompletedFence = m_fence->GetCompletedValue();
+-
+-        // Signal and increment the fence value.
+-        ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), m_fenceValue));
+-        m_fenceValue++;
+-
+-        // Wait until the previous frame is finished.
+-        if (lastCompletedFence < fence)
+-        {
+-            ThrowIfFailed(m_fence->SetEventOnCompletion(fence, m_fenceEvent));
+-            WaitForSingleObject(m_fenceEvent, INFINITE);
+-        }
+-        CloseHandle(m_fenceEvent);
+-    }
+-
+-    // Close thread events and thread handles.
+-    for (int i = 0; i < NumContexts; i++)
+-    {
+-        CloseHandle(m_workerBeginRenderFrame[i]);
+-        CloseHandle(m_workerFinishShadowPass[i]);
+-        CloseHandle(m_workerFinishedRenderFrame[i]);
+-        CloseHandle(m_threadHandles[i]);
+-    }
+-
++    const UINT64 last = m_fenceValue++;
++    ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), last));
++    awaitFence(m_fence.Get(), last, m_fenceEvent);
++    CloseHandle(m_fenceEvent);
++    cwHostClose = nullptr;
++    if (CWCloseNeptuneFactorySwapChain(m_swapChain.Get()) != S_OK) ExitProcess(130);
++
+     for (int i = 0; i < _countof(m_frameResources); i++)
+     {
+         delete m_frameResources[i];

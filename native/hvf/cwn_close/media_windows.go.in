@@ -1,0 +1,307 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var kernel = syscall.NewLazyDLL(system32 + "kernel32.dll")
+
+func regular(name string, directory bool) error {
+	p, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	attr, err := syscall.GetFileAttributes(p)
+	if err != nil {
+		return err
+	}
+	if attr&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (attr&syscall.FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
+		return fmt.Errorf("unsafe path: %s", name)
+	}
+	return nil
+}
+
+func verifyProgram(name string) error {
+	t, ok := programs[name]
+	if !ok {
+		return fmt.Errorf("unknown program")
+	}
+	if err := regular(apps+name, false); err != nil {
+		return err
+	}
+	f, err := os.Open(apps + name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, t.size+1))
+	if err != nil || n != t.size || fmt.Sprintf("%x", h.Sum(nil)) != t.pin {
+		return fmt.Errorf("wrong program: %s", name)
+	}
+	return nil
+}
+
+func pinned(i int) error {
+    if i != 0 { return fmt.Errorf("wrong R8 arm") }
+    return onlyFixtures()
+}
+
+func onlyFixtures() error {
+    if os.Getenv("NPT_PERF") != "no_fence_feedback" { return fmt.Errorf("expected NPT_PERF=no_fence_feedback") }
+	if err := regular(root+"APPS", true); err != nil {
+		return err
+	}
+	files, err := os.ReadDir(apps)
+	if err != nil || len(files) != len(programs) {
+		return fmt.Errorf("unexpected APPS contents")
+	}
+	for name := range programs {
+		if err := verifyProgram(name); err != nil {
+			return err
+		}
+	}
+	if err := regular(resultsDir, true); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(resultsDir)
+	if err != nil || len(entries) != 0 {
+		return fmt.Errorf("need fresh RESULTS directory")
+	}
+	return nil
+}
+
+func media() error {
+	exe, err := os.Executable()
+	if runtime.GOARCH != "arm64" || err != nil || !strings.EqualFold(exe, self) || !strings.EqualFold(os.Getenv("SystemRoot"), `C:\Windows`) {
+		return fmt.Errorf("only the native ARM64 lab03 fixture at %s", self)
+	}
+	d, _ := syscall.UTF16PtrFromString(root)
+	drive, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(d)))
+	if drive != 2 && drive != 3 {
+		return fmt.Errorf("not local test media")
+	}
+	name, _ := syscall.UTF16PtrFromString("D:")
+	var dev [256]uint16
+	n, _, _ := kernel.NewProc("QueryDosDeviceW").Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&dev[0])), uintptr(len(dev)))
+	if n == 0 || !strings.HasPrefix(syscall.UTF16ToString(dev[:]), `\Device\HarddiskVolume`) {
+		return fmt.Errorf("redirected test drive")
+	}
+	var fs [32]uint16
+	ok, _, _ := kernel.NewProc("GetVolumeInformationW").Call(uintptr(unsafe.Pointer(d)), 0, 0, 0, 0, 0, uintptr(unsafe.Pointer(&fs[0])), uintptr(len(fs)))
+	typ := syscall.UTF16ToString(fs[:])
+	if ok == 0 || (typ != "FAT" && typ != "FAT32") {
+		return fmt.Errorf("expected FAT QA volume, got %q", typ)
+	}
+	var free, total uint64
+	ok, _, _ = kernel.NewProc("GetDiskFreeSpaceExW").Call(uintptr(unsafe.Pointer(d)), uintptr(unsafe.Pointer(&free)), uintptr(unsafe.Pointer(&total)), 0)
+	if ok == 0 || total < 88<<20 || total > 96<<20 || free < 768<<10 {
+		return fmt.Errorf("unexpected QA volume total=%d free=%d", total, free)
+	}
+	if err := regular(self, false); err != nil {
+		return err
+	}
+	if err := regular(flag, false); err != nil {
+		return err
+	}
+	f, err := os.Open(flag)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(consent)+1)))
+	f.Close()
+	if err != nil || !optedIn(data) {
+		return fmt.Errorf("wrong lab03 opt-in marker; expected %q", consent)
+	}
+	if err := onlyFixtures(); err != nil {
+        return err
+    }
+    interfaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 {
+			return fmt.Errorf("offline lab only")
+		}
+	}
+	return nil
+}
+
+// The independent supervisor is not a member. The worker keeps this sole
+// non-inheritable handle until process exit, including unexpected termination.
+func containChildren() error {
+	job, _, err := kernel.NewProc("CreateJobObjectW").Call(0, 0)
+	if job == 0 {
+		return fmt.Errorf("CreateJobObject: %w", err)
+	}
+	// JOBOBJECT_EXTENDED_LIMIT_INFORMATION on ARM64, BasicLimitInformation.LimitFlags.
+	var limits [18]uint64
+	limits[2] = 0x2000
+	ok, _, err := kernel.NewProc("SetInformationJobObject").Call(job, 9, uintptr(unsafe.Pointer(&limits[0])), unsafe.Sizeof(limits))
+	if ok == 0 {
+		syscall.CloseHandle(syscall.Handle(job))
+		return fmt.Errorf("SetInformationJobObject: %w", err)
+	}
+	proc, _, _ := kernel.NewProc("GetCurrentProcess").Call()
+	ok, _, err = kernel.NewProc("AssignProcessToJobObject").Call(job, proc)
+	if ok == 0 {
+		syscall.CloseHandle(syscall.Handle(job))
+		return fmt.Errorf("AssignProcessToJobObject: %w", err)
+	}
+	return nil
+}
+
+func fresh(name string) (*os.File, error) {
+	return os.OpenFile(root+name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+}
+
+type capture struct {
+	f     *os.File
+	total int64
+	err   error
+}
+
+func (c *capture) Write(p []byte) (int, error) {
+	// Drain even beyond the bound; a blocked log must not keep a test alive.
+	if c.total < logLimit && c.err == nil {
+		_, c.err = c.f.Write(p[:min(int64(len(p)), logLimit-c.total)])
+	}
+	c.total += int64(len(p))
+	return len(p), nil
+}
+
+func benchmark(ctx context.Context, i int, log logger) bool {
+	t := tests[i]
+	if err := pinned(i); err != nil {
+		log("%v", err)
+		return false
+	}
+	out, err := fresh(t.tag + ".LOG")
+	if err != nil {
+		log("%v", err)
+		return false
+	}
+	defer out.Close()
+	diag, err := fresh(t.tag + ".ERR")
+	if err != nil {
+		log("%v", err)
+		return false
+	}
+	defer diag.Close()
+	stdout, stderr := &capture{f: out}, &capture{f: diag}
+	args := t.args
+	log("launch %s sha256=%s %s", t.name, programs[t.file].pin, strings.Join(args, " "))
+	start := time.Now()
+	deadline, cancel := context.WithTimeout(ctx, probeLimit)
+	defer cancel()
+	cmd := exec.CommandContext(deadline, t.name, args...)
+	cmd.Dir = resultsDir
+	cmd.Env = append(os.Environ(), "TMP="+resultsDir, "TEMP="+resultsDir)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = 300 * time.Millisecond
+	err, observed := pairRun(deadline, cmd, log)
+	rc := -1
+	if cmd.ProcessState != nil {
+		rc = cmd.ProcessState.ExitCode()
+	}
+	a, b := out.Sync(), diag.Sync()
+	log("%s exit=%d hex=0x%08x elapsed=%s context=%v err=%v stdout=%d stderr=%d truncated=%t write=%v/%v sync=%v/%v",
+		t.tag, rc, uint32(rc), time.Since(start), deadline.Err(), err, stdout.total, stderr.total,
+		stdout.total > logLimit || stderr.total > logLimit, stdout.err, stderr.err, a, b)
+	return observed && err == nil && deadline.Err() == nil && a == nil && b == nil && stdout.err == nil && stderr.err == nil &&
+		stdout.total <= logLimit && stderr.total <= logLimit
+}
+
+// ARM64 observer of this worker's single pinned AMD64 child. No debug attach,
+// memory reads, injected code, window enumeration or process-wide snapshots.
+type pairModule struct {
+    Size, ID, PID, Global, Local uint32
+    Base uintptr
+    Bytes uint32
+    Handle uintptr
+    Name [256]uint16
+    Path [260]uint16
+}
+
+func pairModules(pid uint32) bool {
+    // TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, for this PID only.
+    snap, _, _ := kernel.NewProc("CreateToolhelp32Snapshot").Call(0x18, uintptr(pid))
+    if snap == ^uintptr(0) || snap == 0 { return false }
+    defer syscall.CloseHandle(syscall.Handle(snap))
+    var ent pairModule
+    ent.Size = uint32(unsafe.Sizeof(ent))
+    if ent.Size != 1080 { return false }
+    op := kernel.NewProc("Module32FirstW")
+    next := kernel.NewProc("Module32NextW")
+    expected := [3]string{tests[0].name, apps+"CW12X.DLL", system32+"dxgi.dll"}
+    found := [3]bool{}
+    for i := 0; i < 512; i++ {
+        ok, _, last := op.Call(snap, uintptr(unsafe.Pointer(&ent)))
+        if ok == 0 {
+            return last == syscall.Errno(18) && found == [3]bool{true,true,true}
+        }
+        op = next
+        if ent.PID != pid || ent.Base == 0 || ent.Handle != ent.Base || ent.Bytes == 0 { return false }
+        name := syscall.UTF16ToString(ent.Name[:])
+        for k, key := range [3]string{"CWSCENE.EXE","CW12X.DLL","dxgi.dll"} {
+            if !strings.EqualFold(name, key) { continue }
+            if found[k] || !strings.EqualFold(syscall.UTF16ToString(ent.Path[:]),expected[k]) { return false }
+            found[k] = true
+        }
+    }
+    return false
+}
+
+func pairChild(ctx context.Context, pid uint32, log logger) bool {
+    // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION. cmd still holds its
+    // original process handle until Wait. Reject any post-exit observation.
+    h, err := syscall.OpenProcess(0x101000, false, pid)
+    if err != nil { return false }
+    defer syscall.CloseHandle(h)
+    var path [512]uint16
+    n := uint32(len(path))
+    ok, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0,
+        uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&n)))
+    if ok == 0 || !strings.EqualFold(syscall.UTF16ToString(path[:]), tests[0].name) { return false }
+    var process, native uint16
+    ok, _, _ = kernel.NewProc("IsWow64Process2").Call(uintptr(h),
+        uintptr(unsafe.Pointer(&process)), uintptr(unsafe.Pointer(&native)))
+    // Emulated x64 may be reported as UNKNOWN (not a 32-bit WOW process).
+    // The file machine itself is pinned independently on both sides.
+    if ok == 0 || native != 0xaa64 || (process != 0 && process != 0x8664) { return false }
+    for i := 1; i <= 256 && ctx.Err() == nil; i++ {
+        if pairModules(pid) {
+            status, e := syscall.WaitForSingleObject(h,0)
+            if e != nil || status != 258 { return false }
+            log("pair modules pid=%d native=%04x process=%04x image=%s client=%s dxgi=%s samples=%d",
+                pid, native, process, tests[0].name, apps+"CW12X.DLL", system32+"dxgi.dll", i)
+            return true
+        }
+        if status, e := syscall.WaitForSingleObject(h,20); e != nil || status != 258 { return false }
+    }
+    return false
+}
+
+func pairRun(ctx context.Context, cmd *exec.Cmd, log logger) (error, bool) {
+    if err := cmd.Start(); err != nil { return err, false }
+    pid := cmd.Process.Pid
+    log("pair start pid=%d parent=%d", pid, os.Getpid())
+    seen := pairChild(ctx, uint32(pid), log)
+    err := cmd.Wait()
+    if cmd.ProcessState == nil || cmd.ProcessState.Pid() != pid { return err, false }
+    checked := verifyProgram("CWSCENE.EXE") == nil && verifyProgram("CW12X.DLL") == nil
+    log("pair reaped pid=%d exit=%d modules=%t rechecked=%t", pid, cmd.ProcessState.ExitCode(), seen, checked)
+    return err, seen && checked
+}

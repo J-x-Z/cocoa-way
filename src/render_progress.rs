@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct RenderProgress {
     pub surface_commits: u64,
     pub submitted_content_frames: u64,
+    #[serde(default)]
+    pub surface_upload: Option<crate::metal_renderer::upload::Transfers>,
 }
 
 impl RenderProgress {

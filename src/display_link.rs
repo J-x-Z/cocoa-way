@@ -29,7 +29,15 @@ unsafe extern "C" {
 
 // CAMetalDisplayLink bindings are feature-disabled; all messages match its SDK header.
 extern_protocol!(
+    /// Receives drawable updates on the AppKit run loop.
+    ///
+    /// # Safety
+    /// Implement the system delegate signature exactly, on the layer's main
+    /// run loop. The update and link are borrowed for this callback only.
+    #[allow(clippy::missing_safety_doc, reason = "objc2 expands this trait at the macro span, not at the safety section above")]
     unsafe trait CAMetalDisplayLinkDelegate {
+        /// # Safety
+        /// Both arguments must be live objects supplied by Core Animation.
         #[method(metalDisplayLink:needsUpdate:)]
         unsafe fn needs_update(&self, link: &AnyObject, update: &AnyObject);
     }
@@ -138,6 +146,12 @@ impl NativeFrameSource {
         if !opted_in(std::env::var_os("COCOA_WAY_NATIVE_FRAME_SOURCE").as_deref()) {
             return Ok(None);
         }
+        Self::on_demand(layer, window)
+    }
+
+    /// An isolated viewer can select this backend directly. The main app still
+    /// goes through the environment gate in `new`.
+    pub fn on_demand(layer: &CAMetalLayer, window: Arc<Window>) -> Result<Option<Self>, String> {
         // The public class/protocol were introduced in macOS 14. Runtime lookup
         // avoids linking new class symbols into the macOS 11 deployment target.
         let Some(class) = AnyClass::get("CAMetalDisplayLink") else {

@@ -82,6 +82,7 @@ fn main() {
         ui::constrain(&page.scroll, edge, Some((&root, edge)), 0.0);
     }
     let mut labels = Vec::new();
+    let mut viewer_buttons = Vec::new();
     for index in 0..20 {
         let body = ui::stack(true, 12.0, mtm);
         let title_text = if index % 2 == 0 {
@@ -97,7 +98,18 @@ fn main() {
         } else {
             "已保存的显示策略仅在应用启动时生效，不会预先占用窗口。自动分配和独立原生窗口都必须在窄窗口与宽窗口中完整换行，不能超出卡片边界。"
         };
-        let detail = page.label(detail_text, TextStyle::Body, mtm);
+        let language = if index % 2 == 0 {
+            i18n::Language::English
+        } else {
+            i18n::Language::SimplifiedChinese
+        };
+        let detail_text = match index {
+            8 | 9 => "Open Console. In Linux, copy the bridge from the read-only COCOA_WAY disk, then run an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
+            10 | 11 => "Open Console. In Linux, use the kit bridge with an installed app, for example:\n./cocoa-way-bridge app /usr/bin/foot",
+            12 | 13 => "Allow this Linux app to open windows and receive input while focused? Only accept a request you started.",
+            _ => detail_text,
+        };
+        let detail = page.label(&i18n::tr_for(language, detail_text), TextStyle::Body, mtm);
         let socket = page.label(
             &format!(
                 "/a/very/long/socket/path/{}/wayland-1",
@@ -136,6 +148,24 @@ fn main() {
             let actions = ResponsiveActions::new(&buttons, mtm);
             ui::arranged(&body, &actions.stack, true);
             page.actions.push(actions);
+        } else if (10..14).contains(&index) {
+            let titles: &[&str] = if index < 12 {
+                &["Start", "Start + Guest Tools", "Start + App Windows"]
+            } else {
+                &["Allow Once", "Skip Request"]
+            };
+            let buttons: Vec<_> = titles.iter().map(|text| unsafe {
+                let button = NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(&i18n::tr_for(language, text)), None, None, mtm);
+                button.setContentCompressionResistancePriority_forOrientation(
+                    1000.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
+                button
+            }).collect();
+            let actions = ResponsiveActions::new(&buttons, mtm);
+            ui::arranged(&actions.stack, &ui::view(mtm), false);
+            ui::arranged(&body, &actions.stack, true);
+            viewer_buttons.push((actions.stack.clone(), buttons));
+            page.actions.push(actions);
         }
         let card = ui::card(&body, mtm);
         ui::arranged(&page.body, &card, true);
@@ -148,6 +178,23 @@ fn main() {
         }
         page.reflow();
         unsafe {
+            for (bar, buttons) in &viewer_buttons {
+                let mut last: Option<NSRect> = None;
+                for button in buttons {
+                    let b: NSRect = msg_send![&**button, convertRect: button.bounds(), toView: &**bar];
+                    assert!(b.origin.x >= -1.0 && b.origin.x + b.size.width <= bar.bounds().size.width + 1.0,
+                            "VM action overflow at {width}: {b:?}, bar={:?}", bar.bounds());
+                    if let Some(a) = last {
+                        assert!(
+                            b.origin.x >= a.origin.x + a.size.width
+                                || b.origin.y >= a.origin.y + a.size.height
+                                || a.origin.y >= b.origin.y + b.size.height,
+                            "Overlapping VM actions at {width}"
+                        );
+                    }
+                    last = Some(b);
+                }
+            }
             for label in &labels {
                 let bounds = label.frame();
                 let cell: Retained<objc2::runtime::AnyObject> = msg_send_id![&**label, cell];

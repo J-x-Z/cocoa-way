@@ -1,0 +1,37 @@
+Private process server: count a clean child only after the original waitid.
+Report command EOF separately from truncated input or remaining contexts.
+Upstream virglrenderer: Copyright 2021 Google LLC, MIT.
+--- a/render_client.c
++++ b/render_client.c
+@@ -286,6 +286,10 @@
+    union render_client_op_request req;
+    size_t req_size;
+-   if (!render_socket_receive_request(&client->socket, &req, sizeof(req), &req_size))
++   bool eof;
++   if (!render_socket_receive_context_request(&client->socket, &req, sizeof(req), &req_size,
++                                              NULL, 0, NULL, &eof)) {
++      cwn_control_drained = eof && list_is_empty(&client->context_records);
+       return false;
++   }
+
+    if (req.header.op >= RENDER_CLIENT_OP_COUNT) {
+@@ -301,6 +305,8 @@
+    }
+
+-   if (!entry->dispatch(client, &req))
++   if (!entry->dispatch(client, &req)) {
++      cwn_control_failed = true;
+       render_log("failed to dispatch client op %d", req.header.op);
++   }
+
+    return true;
+--- a/render_worker.c
++++ b/render_worker.c
+@@ -277,5 +277,6 @@
+    struct render_worker *reaped = NULL;
+    list_for_each_entry (struct render_worker, worker, &jail->workers, head) {
+-      if (worker->pid == pid) {
++      if (worker->pid == pid && !worker->reaped) {
++         cwn_child_reaped(worker, siginfo.si_code == CLD_EXITED && siginfo.si_status == 0);
+          worker->reaped = true;
+          reaped = worker;

@@ -1,0 +1,300 @@
+// Standalone, offline Windows ARM64 lab03 experiment. No saved display changes.
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	root       = `D:\`
+	self       = root + "MTEST.EXE"
+	flag       = root + "MTEST.QA"
+	consent    = "CW-LAB03-NEPTUNE-CWNC1\r\n"
+	probeLimit = 50 * time.Second
+	logLimit   = 64 << 10
+	activeOnly = 0x02
+	supplied   = 0x20
+	validate   = 0x40
+	apply      = 0x80
+)
+
+const apps = root + "APPS\\"
+const resultsDir = root + "RESULTS"
+
+type executable struct {
+	size int64
+	pin  string
+}
+
+var programs = map[string]executable{
+	"CWSCENE.EXE": {1824256, "fa28938a185adf022b9361de838817544a16a61c3f9ba29f7591b35bf8309756"},
+	"CW12X.DLL": {1004032, "97f779c3e04bd372ab81d0c6984a9dd6c64353fb8bf4f1b03d0c61d3c81c5940"},
+}
+
+type trial struct {
+	file, name, tag string
+	args            []string
+}
+
+var tests = [...]trial{
+    {"CWSCENE.EXE", apps + "CWSCENE.EXE", "SCENE", []string{"--neptune-window"}},
+}
+func optedIn(data []byte) bool { return string(data) == consent }
+
+// Win32 CCD with QDC_ONLY_ACTIVE_PATHS (no virtual mode index bitfields).
+type luid struct {
+	Low  uint32
+	High int32
+}
+type source struct {
+	Adapter          luid
+	ID, Mode, Status uint32
+}
+type target struct {
+	Adapter                                                                              luid
+	ID, Mode, Output, Rotation, Scaling, Numerator, Denominator, Scan, Available, Status uint32
+}
+type path struct {
+	Source source
+	Target target
+	Flags  uint32
+}
+
+// DISPLAYCONFIG_MODE_INFO: 16-byte tag + 48-byte union. Only a SOURCE
+// union is edited; the target's complete signal description stays opaque.
+type mode struct {
+	Kind, ID              uint32
+	Adapter               luid
+	Width, Height, Format uint32
+	X, Y                  int32
+	Rest                  [28]byte
+}
+type config struct {
+	Paths []path
+	Modes []mode
+}
+type output struct {
+	Name                string
+	X, Y, Right, Bottom int32
+	Attached            bool
+}
+type adapter struct {
+	Name                  string
+	LUID                  luid
+	Vendor, Device, Flags uint32
+	Outputs               []output
+}
+type identity struct{ GDI, Device string }
+type logger func(string, ...any)
+
+type workerExit struct {
+	code int
+	err  error
+}
+
+func awaitExit(done <-chan workerExit, deadline <-chan struct{}, grace time.Duration) (workerExit, bool) {
+	select {
+	case result := <-done:
+		return result, true
+	case <-deadline:
+	}
+	// CommandContext has requested termination. Do not strand the original
+	// display if the OS cannot finish reaping a stuck graphics thread.
+	select {
+	case result := <-done:
+		return result, true
+	case <-time.After(grace):
+		return workerExit{code: -1}, false
+	}
+}
+
+func (c config) valid() bool {
+	if len(c.Paths) == 0 || len(c.Modes) == 0 {
+		return false
+	}
+	for _, p := range c.Paths {
+		s, t := p.Source, p.Target
+		if p.Flags&1 == 0 || t.Available != 1 || s.Adapter != t.Adapter ||
+			int(s.Mode) >= len(c.Modes) || int(t.Mode) >= len(c.Modes) {
+			return false
+		}
+		a, b := c.Modes[s.Mode], c.Modes[t.Mode]
+		if a.Kind != 1 || a.ID != s.ID || a.Adapter != s.Adapter || a.Width == 0 || a.Height == 0 ||
+			b.Kind != 2 || b.ID != t.ID || b.Adapter != t.Adapter {
+			return false
+		}
+	}
+	return true
+}
+
+func (c config) copy() config {
+	return config{append([]path(nil), c.Paths...), append([]mode(nil), c.Modes...)}
+}
+
+// Compare active paths in priority order, independent of transient flags,
+// unused source union bytes and the indices assigned by a fresh query.
+func (c config) fingerprint() string {
+	if !c.valid() {
+		return ""
+	}
+	h := sha256.New()
+	for _, p := range c.Paths {
+		a, b := c.Modes[p.Source.Mode], c.Modes[p.Target.Mode]
+		a.Rest = [28]byte{}
+		p.Source.Mode, p.Target.Mode = 0, 0
+		p.Source.Status, p.Target.Status, p.Flags = 0, 0, 1
+		fmt.Fprintf(h, "%v|%v|%v\n", p, a, b)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func virtioPCI(device string) bool {
+	parts := strings.Split(strings.ToUpper(device), "#")
+	if len(parts) != 4 || parts[0] != `\\?\PCI` || parts[2] == "" || parts[3] == "" {
+		return false
+	}
+	id := strings.Split(parts[1], "&")
+	return len(id) >= 2 && id[0] == "VEN_1AF4" && id[1] == "DEV_1050"
+}
+
+// Compare the active source to the attached DXGI output, not a localized
+// adapter description or a render-only Microsoft fallback.
+func identify(c config, names []identity, cards []adapter) (int, error) {
+	if !c.valid() || len(c.Paths) != 2 || len(names) != 2 || c.Paths[0].Source.Adapter == c.Paths[1].Source.Adapter ||
+		strings.EqualFold(names[0].GDI, names[1].GDI) {
+		return -1, fmt.Errorf("not two independent active sources")
+	}
+	found, active := -1, 0
+	for i, a := range cards {
+		if a.Vendor == 0x1af4 && a.Device == 0x1050 {
+			if found >= 0 || a.Flags&3 != 0 {
+				return -1, fmt.Errorf("ambiguous, remote or software VirtIO")
+			}
+			found = i
+		}
+		for _, o := range a.Outputs {
+			if o.Attached {
+				active++
+			}
+		}
+	}
+	if found < 0 || active != 2 {
+		return -1, fmt.Errorf("expected one VirtIO and two attached outputs")
+	}
+	vi := -1
+	for i, p := range c.Paths {
+		s := c.Modes[p.Source.Mode]
+		matched := 0
+		for j, a := range cards {
+			if a.LUID != s.Adapter {
+				continue
+			}
+			if len(a.Outputs) != 1 || !a.Outputs[0].Attached || names[i].GDI == "" ||
+				!strings.EqualFold(a.Outputs[0].Name, names[i].GDI) || a.Outputs[0].X != s.X || a.Outputs[0].Y != s.Y {
+				return -1, fmt.Errorf("DXGI/CCD source mismatch")
+			}
+			if j == found {
+				if !virtioPCI(names[i].Device) {
+					return -1, fmt.Errorf("unverified VirtIO PCI path")
+				}
+				vi = i
+			} else if a.Vendor != 0x1414 || a.Device != 0x008c || a.Flags&3 != 0 || names[i].Device == "" || virtioPCI(names[i].Device) {
+				return -1, fmt.Errorf("unexpected companion display")
+			}
+			matched++
+		}
+		if matched != 1 {
+			return -1, fmt.Errorf("unmatched or duplicate adapter LUID")
+		}
+	}
+	if vi < 0 {
+		return -1, fmt.Errorf("no active VirtIO source")
+	}
+	return vi, nil
+}
+
+func (c config) primary(vi int, single bool) (config, error) {
+	if !c.valid() || len(c.Paths) != 2 || vi < 0 || vi > 1 {
+		return config{}, fmt.Errorf("invalid display layout")
+	}
+	p, q := c.Paths[vi], c.Paths[1-vi]
+	a, b := c.Modes[p.Source.Mode], c.Modes[q.Source.Mode]
+	if b.X != 0 || b.Y != 0 || (a.X == 0 && a.Y == 0) || a.X == -1<<31 || a.Y == -1<<31 {
+		return config{}, fmt.Errorf("not an unambiguous non-primary VirtIO desktop")
+	}
+	x, y := int64(a.X), int64(a.Y)
+	if x < int64(b.Width) && x+int64(a.Width) > 0 && y < int64(b.Height) && y+int64(a.Height) > 0 {
+		return config{}, fmt.Errorf("overlapping sources")
+	}
+	a.X, a.Y = 0, 0
+	if single {
+		t := c.Modes[p.Target.Mode]
+		p.Source.Mode, p.Target.Mode = 0, 1
+		return config{[]path{p}, []mode{a, t}}, nil
+	}
+	next := c.copy()
+	next.Paths[0], next.Paths[1] = p, q
+	next.Modes[p.Source.Mode] = a
+	next.Modes[q.Source.Mode].X, next.Modes[q.Source.Mode].Y = int32(-x), int32(-y)
+	return next, nil
+}
+
+func selectPlan(c config, vi int, check func(config) uint32) (config, error) {
+	if rc := check(c.copy()); rc != 0 {
+		return config{}, fmt.Errorf("original configuration not restorable: %d", rc)
+	}
+	both, err := c.primary(vi, false)
+	if err != nil {
+		return config{}, err
+	}
+	rc := check(both)
+	if rc == 0 {
+		return both, nil
+	}
+	// Only an unsupported layout or ERROR_BAD_CONFIGURATION permits
+	// reducing the supplied active set. Never retry a permissions/API error.
+	if rc != 50 && rc != 1610 {
+		return config{}, fmt.Errorf("dual validation failed: %d", rc)
+	}
+	one, err := c.primary(vi, true)
+	if err != nil {
+		return config{}, err
+	}
+	if rc = check(one); rc != 0 {
+		return config{}, fmt.Errorf("single validation failed: %d", rc)
+	}
+	return one, nil
+}
+
+// A successful API return alone is not a rollback receipt. Both processes
+// independently re-query the desktop, even after a failed apply.
+func recoverDisplay(matches func() bool, setStep func(uint32) uint32, pause func(time.Duration)) bool {
+	for range 3 {
+		if matches() {
+			return true
+		}
+		if setStep(validate) == 0 && setStep(apply) == 0 {
+			for range 4 {
+				pause(200 * time.Millisecond)
+				if matches() {
+					return true
+				}
+			}
+		}
+		pause(300 * time.Millisecond)
+	}
+	return matches()
+}
+
+func primaryVerified(got, plan config, ids []identity, cards []adapter) bool {
+	if !plan.valid() || got.fingerprint() != plan.fingerprint() || len(cards) == 0 || len(ids) == 0 {
+		return false
+	}
+	a := cards[0]
+	return a.LUID == plan.Paths[0].Source.Adapter && a.Vendor == 0x1af4 && a.Device == 0x1050 &&
+		a.Flags&3 == 0 && len(a.Outputs) == 1 && a.Outputs[0].Attached && a.Outputs[0].X == 0 && a.Outputs[0].Y == 0 &&
+		virtioPCI(ids[0].Device) && ids[0].GDI != "" && strings.EqualFold(a.Outputs[0].Name, ids[0].GDI)
+}

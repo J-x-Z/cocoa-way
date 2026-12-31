@@ -1,0 +1,50 @@
+{
+  "assets": {
+    "runtime/Image": [50485760, "c0913c0aecc547cbb8040cc73b8ee0ad92a377b8d8f70a5f3d3f4f7747e552a1"],
+    "runtime/base.ext4": [8589934592, "53d2ad88d6eec2105e826d6a24b9b507f01bec7ea700049a2cf3c91f0c5c5081"],
+    "runtime/cocoa-way-viewer": [1915920, "96d61d21e0f34b74ab1cb0a675e71c06f3b3707fb6908a289db487d1bbd00c21"],
+    "runtime/g0-initramfs.img": [21501285, "86de2c15a1f7023c31442ff1838512cd6dd7bed5e66f4eb05e9fc1b763b24995"],
+    "runtime/g2-host": [961696, "42e2c70afd6a7bff8b9b117b56d98edba8a775edc14f75002ca0caacff81369b"],
+    "runtime/guest-inputs/.build/metal-vz-graphics-app-fte-ready-a1/cocoa-way-bridge": [7082160, "474a76fd329d455d4d297cfc3ed3bc46bc9d6f8a20f9f85acb7152f05c26c941"],
+    "runtime/guest-inputs/Ready/cw-proton-aarch64.tar.zst": [46582487, "4c96d18f09010a1b4eff6e345319fd1af6f468f6d02cd1b2777d3e148f24809e"],
+    "runtime/libvirglrenderer.1.dylib": [2606808, "be1d75a8772080dcfc5b4c94b755a51653479fff56adb47d98d44d839b86acec"],
+    "runtime/provider/libvulkan.dylib": [10974064, "74c8b777f935ecafb87685bf1de37a95d4cf3cd0fc33a03e8cef3dd8f3ec2447"]
+  },
+  "session": {
+    "cw-pad": [416000, "1e8c61572094a43cd5c20853ca630b6a94752d1a738e0153e6ffc6bca61e14cb"],
+    "wayland-umu.sha256": [36657, "22af3bc1da143da4f9344ef4b3ba8441fa82098ffd07f03d5c2426a05a929972"],
+    "wayland-umu.tar.zst": [1457415, "67bef2c370df52ea6dc06515b56511fcbdd8db1dc583625c5e8edfcc994c90f6"],
+    "winewayland.so": [172000, "b4cff7a4cbf4ef9c175873bc2ea51b3afbf1c9668b4dab9eaaaf0e9e10b9ee84"]
+  },
+  "dx12": {
+    "d3d12.dll": [135168, "a370f30e031ac325ad525d6f034a824ba1d9547674b046fa95c10643d987a0ce"],
+    "d3d12core.dll": [4968448, "e5a1847e81613127306d6513a81a2dce68cd7b2899231be07263735c6c6782bb"]
+  },
+  "composition": {
+    "dcomp.dll": [32768, "6188c73110b3c37a4142a96ab1ae2a38ab4a12c953f1a489d089adb363ce0138"],
+    "dxgi64.dll": [2433024, "171de84603e7e2624ae8624674091c523d9c4bdc88a80fb6401330b1594c64c7"]
+  },
+  "composition_notices": {
+    "CW-MODIFIED.txt": "eba11d69e99ac9ea2c35bf4f771d18dc10b09223067e598cac76fab876f2571f",
+    "dxvk-LICENSE": "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64",
+    "libdisplay-info-LICENSE": "15b396244e58830c5614b9394f4deccfe684970cd507f299383ab57ad339eedd",
+    "llvm-mingw.txt": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+    "spirv-LICENSE": "ff04ae7e6a468587fe59434fee2e67c0e2a749b592c794b764ff80f30b94a084",
+    "vulkan-Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "vulkan-LICENSE.md": "ac24e5ea920e4318e4d02c4086ae51f53cfb03feed06c18df1019e7ada1ec7bc",
+    "vulkan-MIT.txt": "1ca3502222d967f3be5751c55f6b7ee735b5383909c3b501495f54b216dbf227"
+  },
+  "topology": {
+    "d3d12core.dll": [4964352, "78c0b7d074a5ea41d62459ac2ee8a24e451a6d117219722ea93ae383b53d8e44"]
+  },
+  "topology_c": {
+    "cw_ia_key_v1.obj": [793, "9a09fb12959e81dcc3a91253a163ca4936c9727908f5b3bc3c5319523ce8a044"],
+    "d3d12core.dll": [4964352, "5dc22328f1351c769a8b668fffb9fab6f2a6e15b8fa0491627d1fa6514252eed"]
+  },
+  "wow64": {
+    "d3d11.dll": [3940352, "a048da238cfb41c5769eeb9cf2de8c2299ec29ac75c41a6dce445f76e6b6a0ce"],
+    "dxgi.dll": [2572288, "f9be3d063c6458805001d0a91084d306eb41f5867a759211d50ccc1e280d2532"],
+    "winewayland.drv": [8704, "c380a06f24a940ff85508d5478c92d8259b538b546434e1676455dac00c259c6"],
+    "wow64.tar.gz": [66995450, "de77d81ae14eabd0b73709760211365144beac508460adb49e53d7e95434eeb4"]
+  }
+}

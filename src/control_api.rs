@@ -14,6 +14,8 @@ use crate::container_sessions::{self, ContainerSession};
 #[allow(dead_code)]
 #[path = "control_client.rs"]
 mod control_io;
+#[path = "preview_identity.rs"]
+mod preview_identity;
 use crate::control_protocol::{ControlRequest, ControlResponse};
 use crate::diagnostics;
 use crate::event_loop_signal::Sender;
@@ -226,6 +228,7 @@ fn dispatch(
         "applications" | "sessions" => ControlResponse::success(&command, sessions_snapshot()),
         "running" => ControlResponse::success(&command, active_sessions_json()),
         "displays" => ControlResponse::success(&command, displays_snapshot()),
+        "machines" => ControlResponse::success(&command, crate::machines::snapshot().summary(true)),
         "debug-snapshot" => ControlResponse::success(&command, debug_snapshot(path)),
         "performance" => ControlResponse::success(&command, performance_snapshot(path)),
         "clipboard" => ControlResponse::success(&command, json!(diagnostics::clipboard_snapshot())),
@@ -266,7 +269,7 @@ fn dispatch(
         "open-panel" => queue_panel_command(request.session.as_deref(), sender),
         _ => ControlResponse::failure(
             &command,
-            "unsupported command; use status, applications, running, displays, debug-snapshot, performance, clipboard, images, volumes, runtimes, tasks, environment, features, diagnostics, logs, check, launch, stop, display-create, display-close, or open-panel",
+            "unsupported command; use status, applications, running, displays, machines, debug-snapshot, performance, clipboard, images, volumes, runtimes, tasks, environment, features, diagnostics, logs, check, launch, stop, display-create, display-close, or open-panel",
         ),
     }
 }
@@ -354,11 +357,13 @@ fn queue_panel_command(page: Option<&str>, sender: &Sender<CompositorMessage>) -
     let target = match page {
         "applications" => container_mode::PanelPage::Applications,
         "displays" => container_mode::PanelPage::Displays,
+        "machines" => container_mode::PanelPage::Machines,
+        "windows-apps" => container_mode::PanelPage::WindowsApps,
         "diagnostics" => container_mode::PanelPage::Diagnostics,
         _ => {
             return ControlResponse::failure(
                 "open-panel",
-                "page must be applications, displays, or diagnostics",
+                "page must be applications, displays, machines, windows-apps, or diagnostics",
             );
         }
     };
@@ -502,6 +507,18 @@ fn resolve_session_in(
     Err(format!("session '{selector}' was not found"))
 }
 
+fn with_identity(mut data: Value, preview: bool) -> Value {
+    if preview {
+        data["version"] = json!(preview_identity::VERSION);
+        data["channel"] = json!("developer-preview");
+        data["version_label"] = json!(preview_identity::LABEL);
+        data["baseline_version"] = json!(preview_identity::BASELINE);
+    } else {
+        data["version"] = json!(preview_identity::BASELINE);
+    }
+    data
+}
+
 fn status_snapshot(path: &Path) -> Value {
     let config = inspect_profile_config();
     let active = active_sessions_json();
@@ -530,8 +547,7 @@ fn status_snapshot(path: &Path) -> Value {
             })
         },
     );
-    json!({
-        "version": env!("CARGO_PKG_VERSION"),
+    let status = json!({
         "pid": std::process::id(),
         "control_socket": path,
         "configured_sessions": config.sessions.len(),
@@ -544,7 +560,8 @@ fn status_snapshot(path: &Path) -> Value {
         "audio": crate::audio::snapshot(),
         "activity": container_mode::control_activity_snapshot(10),
         "tasks": container_mode::control_operation_tasks(20),
-    })
+    });
+    with_identity(status, preview_identity::is_preview())
 }
 
 fn debug_snapshot(path: &Path) -> Value {
@@ -557,6 +574,7 @@ fn debug_snapshot(path: &Path) -> Value {
         "status": status_snapshot(path),
         "applications": sessions_snapshot(),
         "displays": displays_snapshot(),
+        "virtual_machines": crate::machines::snapshot().summary(false),
         "features": feature_matrix_snapshot(),
         "collection": "cached state and read-only configuration; no runtime subprocesses or network probes",
         "privacy": "Diagnostic redaction is applied; clipboard contents are never included. Review before sharing.",
@@ -782,13 +800,12 @@ fn orbstack_machines_snapshot(status: &Value, list_machines: impl FnOnce() -> Va
 fn environment_snapshot(path: &Path) -> Value {
     let child_path = build_child_path();
     redact_value(json!({
-        "cocoa_way": {
-            "version": env!("CARGO_PKG_VERSION"),
+        "cocoa_way": with_identity(json!({
             "pid": std::process::id(),
             "control_socket": path,
             "config_path": container_sessions::config_path(),
             "config_exists": container_sessions::config_path().is_file(),
-        },
+        }), preview_identity::is_preview()),
         "host": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -820,11 +837,19 @@ fn feature_matrix_snapshot() -> Value {
             "audio": { "status": "supported_default_on", "format": "s16le/48000/2", "note": "Apple Container playback uses an independent published socket and macOS CoreAudio. Profiles can explicitly disable it; Metal rendering is unchanged." },
         },
         "runtime_control": {
+            "virtual_machines": {"backend":"Virtualization.framework","requires":"macOS 13+ on a supported Mac",
+                "guest":"host-native Linux","providers":["linux","macos","windows-hvf","windows-tcg"],
+                "backends":["Virtualization.framework","QEMU HVF","QEMU TCG"], "experimental":["windows-hvf","windows-tcg"],
+                "data_iso":{"action":"Start + Data ISO…","read_only":true,"scope":"one disk boot","probe":"limits.data_iso","mcp_can_attach":false},
+                "installer_once":{"action":"Boot from Another Installer…","probe":"limits.installer_once","requires_local_confirmation":true,"mcp_can_attach":false},
+                "guide":"machine-plan", "container_runtime_required":false, "inventory":"machines", "lifecycle":"GUI only"},
             "apple_container": ["system", "containers", "images", "volumes"],
             "docker": ["contexts", "containers", "images"],
             "orbstack": ["system", "machines", "docker_compatible_containers"],
         },
         "automation": {
+            "offline_guides":["machine-plan","guest-desktops","app-plan","acceleration-plan","transport-plan"],
+            "local_cli_inspection":["app-inspect","acceleration-check"],
             "control_socket": "local Unix socket",
             "cli": "cocoa-wayctl",
             "mcp": { "status": "read_only_by_default", "optional_control_flag": "--allow-control", "control": ["open-panel", "check", "launch", "stop", "display-create", "display-close"], "destructive_tools": false },
@@ -955,6 +980,25 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_identity_in_status_and_environment_preserves_the_baseline() {
+        let baseline = env!("CARGO_PKG_VERSION");
+        let data = json!({"pid": 42});
+        assert_eq!(
+            with_identity(data.clone(), false),
+            json!({"pid":42,"version":baseline})
+        );
+        let preview = with_identity(data, true);
+        assert_eq!(preview["pid"], 42);
+        assert_eq!(preview["version"], "3.0.0");
+        assert_eq!(preview["channel"], "developer-preview");
+        assert_eq!(preview["baseline_version"], baseline);
+        assert_eq!(
+            preview["version_label"],
+            format!("Cocoa-Way 3.0 Developer Preview (baseline {baseline})")
+        );
+    }
 
     fn identity_profile(name: &str) -> ContainerSession {
         let mut session: ContainerSession =
@@ -1105,7 +1149,7 @@ mod tests {
     #[test]
     fn panel_requests_queue_only_allowlisted_nonmodal_pages() {
         let (sender, receiver) = crate::event_loop_signal::channel_with_waker(|| {});
-        for page in ["applications", "displays", "diagnostics"] {
+        for page in ["applications", "displays", "machines", "windows-apps", "diagnostics"] {
             let response = queue_panel_command(Some(page), &sender);
             assert!(response.ok);
             assert_eq!(response.data["accepted"], true);

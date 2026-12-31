@@ -214,38 +214,92 @@ impl<T> TextureVersions<T> {
         self.retain_idle_spare(|_| false)
     }
 
+    /// Read-only storage access. GPU readers can still own these versions.
+    pub(crate) fn alternates(&self) -> impl Iterator<Item = &T> {
+        self.versions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (i != self.current).then_some(&v.resource))
+    }
+
     pub(crate) fn has_alternates(&self) -> bool {
         self.versions.len() > 1
+    }
+
+    /// Stage a separate write without exposing the current image, even if idle.
+    pub(crate) fn take_idle_alternate(&mut self, compatible: impl Fn(&T) -> bool) -> Option<T> {
+        let current = self.current;
+        let index = self
+            .versions
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, version)| {
+                (index != current && version.writable() && compatible(&version.resource))
+                    .then_some(index)
+            })?;
+        if index < current {
+            self.current -= 1;
+        }
+        Some(self.versions.remove(index).resource)
+    }
+
+    pub(crate) fn has_room(&self) -> bool {
+        self.versions.len() < MAX_VERSIONS
+    }
+
+    /// Publish the staged image without replacing the previous current version.
+    pub(crate) fn publish_separate(&mut self, resource: T) -> Result<(), UpdateError> {
+        if !self.has_room() {
+            return Err(UpdateError::Busy);
+        }
+        self.versions.push(Version {
+            resource,
+            readers: Vec::new(),
+        });
+        self.current = self.versions.len() - 1;
+        Ok(())
     }
 
     /// Keep one reusable, still budget-accounted alternate. Busy versions do not
     /// compete for this spare; they must survive until ALL their readers complete.
     pub(crate) fn retain_idle_spare(&mut self, compatible: impl Fn(&T) -> bool) -> usize {
+        self.retain_idle_spare_by_key(|resource| compatible(resource).then_some(()))
+    }
+
+    /// Prefer the lowest key among idle alternates only. Equal keys keep the
+    /// first match. Decide before dropping anything so readers are sampled once.
+    pub(crate) fn retain_idle_spare_by_key<K: Ord>(
+        &mut self,
+        key: impl Fn(&T) -> Option<K>,
+    ) -> usize {
         let previous_len = self.versions.len();
-        let mut index = 0;
-        let mut current = self.current;
-        let mut spare = false;
-        self.versions.retain_mut(|version| {
-            let keep = if index == self.current || !version.writable() {
-                true
-            } else if !spare && compatible(&version.resource) {
-                spare = true;
-                true
-            } else {
-                false
-            };
-            if !keep && index < self.current {
-                current -= 1;
+        let mut keep = [false; MAX_VERSIONS];
+        let mut best: Option<(usize, K)> = None;
+        for (index, version) in self.versions.iter_mut().enumerate() {
+            if index == self.current || !version.writable() {
+                keep[index] = true;
+            } else if let Some(rank) = key(&version.resource)
+                && best.as_ref().is_none_or(|(_, current)| rank < *current)
+            {
+                best = Some((index, rank));
             }
-            index += 1;
-            keep
-        });
-        self.current = current;
+        }
+        if let Some((index, _)) = best {
+            keep[index] = true;
+        }
+        for index in (0..previous_len).rev() {
+            if !keep[index] {
+                self.versions.remove(index);
+                if index < self.current {
+                    self.current -= 1;
+                }
+            }
+        }
         previous_len - self.versions.len()
     }
 
     /// The callback can CPU-write only the idle resource it receives. `is_current`
-    /// permits damage-only updates; other slots need a complete snapshot, not just damage.
+    /// identifies the last image. Other slots need the complete history since their last upload.
     /// A failed callback must leave the existing resource unchanged.
     #[allow(dead_code)] // Also used by the non-test scripts/audit-shm.rs rustc entry point.
     pub(crate) fn update(
@@ -302,6 +356,7 @@ impl<T> TextureVersions<T> {
     /// Allocate only when no compatible idle version exists. The returned storage
     /// stays owned by the caller until the snapshot succeeds; publishing must NOT
     /// allocate again. Without cache mutation, completion can only add idle choices.
+    #[cfg(test)]
     pub(crate) fn prepare_matching<E>(
         &mut self,
         compatible: impl Fn(&T) -> bool,
@@ -358,6 +413,93 @@ mod tests {
             }
             Some(texture)
         })
+    }
+
+    #[test]
+    fn separate_publish_never_evicts_an_idle_image_at_capacity() {
+        let mut versions = TextureVersions::new();
+        for id in 0..MAX_VERSIONS {
+            assert!(versions.has_room());
+            versions.publish_separate(id).unwrap();
+        }
+        assert!(!versions.has_room());
+        let current = MAX_VERSIONS - 1;
+        assert_eq!(
+            versions.publish_separate(MAX_VERSIONS),
+            Err(UpdateError::Busy)
+        );
+        assert_eq!(versions.take_idle_alternate(|id| *id == current), None);
+        assert_eq!(versions.current(), Some(&current));
+        assert!(versions.alternates().copied().eq(0..current));
+
+        let spare = versions.take_idle_alternate(|id| *id == 1).unwrap();
+        assert_eq!(spare, 1);
+        assert_eq!(versions.current(), Some(&current));
+        assert!(versions.has_room());
+        versions.publish_separate(spare).unwrap();
+        assert_eq!(versions.current(), Some(&spare));
+        assert_eq!(
+            versions.take_idle_alternate(|id| *id == current),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn separate_publish_preserves_readers_until_the_last_completion() {
+        let gate = Arc::new(FrameGate::default());
+        let mut versions = TextureVersions::new();
+        versions.publish_separate(1).unwrap();
+        let first = gate.begin().unwrap();
+        let second = gate.begin().unwrap();
+        versions.mark_read(&first);
+        versions.mark_read(&second);
+        versions.publish_separate(2).unwrap();
+        assert!(!versions.current_busy());
+        let current = gate.begin().unwrap();
+        versions.mark_read(&current);
+        first.complete();
+        assert_eq!(versions.take_idle_alternate(|_| true), None);
+        second.complete();
+        assert_eq!(versions.take_idle_alternate(|_| true), Some(1));
+        assert_eq!(versions.current(), Some(&2));
+        assert!(versions.current_busy());
+    }
+
+    #[test]
+    fn ranked_spares_keep_busy_versions_and_reselect_after_completion() {
+        let gate = Arc::new(FrameGate::default());
+        let frame = gate.begin().unwrap();
+        let mut versions = TextureVersions::new();
+        versions.publish_separate(2).unwrap();
+        versions.publish_separate(1).unwrap();
+        versions.mark_read(&frame);
+        versions.publish_separate(0).unwrap();
+        // Neither the current image nor the preferred, still busy alternate
+        // can displace the only immediately writable spare.
+        assert_eq!(
+            versions.retain_idle_spare_by_key(|id| {
+                assert_eq!(*id, 2);
+                Some(*id)
+            }),
+            0
+        );
+        frame.complete();
+        assert_eq!(versions.retain_idle_spare_by_key(|id| Some(*id)), 1);
+        assert_eq!(versions.take_idle_alternate(|_| true), Some(1));
+        assert_eq!(versions.current(), Some(&0));
+    }
+
+    #[test]
+    fn taking_a_spare_after_the_current_slot_keeps_the_current_image() {
+        let mut versions = TextureVersions::new();
+        versions.publish_separate(1).unwrap();
+        versions.publish_separate(2).unwrap();
+        versions
+            .update_matching(|id| *id == 1, |_, _| Some(3))
+            .unwrap();
+        assert_eq!(versions.take_idle_alternate(|_| true), Some(2));
+        assert_eq!(versions.take_idle_alternate(|_| true), None);
+        assert_eq!(versions.current(), Some(&3));
     }
 
     #[test]

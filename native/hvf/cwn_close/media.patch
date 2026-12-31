@@ -1,0 +1,38 @@
+diff --git a/crates/bridgevm-hvf/src/media.rs b/crates/bridgevm-hvf/src/media.rs
+--- a/crates/bridgevm-hvf/src/media.rs
++++ b/crates/bridgevm-hvf/src/media.rs
+@@ -16,19 +16,10 @@
+ 
+ use crate::platform_virt::VirtPlatformDeviceConfig;
+ 
+-// The default firmware code volume is vendored in-repo: a pinned
+-// tianocore/edk2 ArmVirtQemu build with Secure Boot and TPM2 measurement.
+-// Homebrew's stale qemu-11.0.1
+-// `edk2-aarch64-code.fd` does NOT bind our NVMe endpoint (its older
+-// NvmExpressDxe/PciBus never reads the controller registers), whereas a
+-// firmware built from current edk2 binds it and boots Windows from NVMe.
+-// The variable store stays on the (version-insensitive) Homebrew template.
+-pub const DEFAULT_QEMU_AARCH64_CODE: &str = concat!(
+-    env!("CARGO_MANIFEST_DIR"),
+-    "/firmware/edk2-aarch64-secure-code.fd"
+-);
+-/// Linked share dir: a Cellar path pins a version and had stopped resolving.
+-pub const DEFAULT_QEMU_AARCH64_VARS: &str = "/opt/homebrew/share/qemu/edk2-arm-vars.fd";
++// Cocoa-Way supplies both checked paths for this board. An absent path must
++// fail to open rather than reading the build checkout or a host template.
++pub const DEFAULT_QEMU_AARCH64_CODE: &str = "";
++pub const DEFAULT_QEMU_AARCH64_VARS: &str = "";
+ pub const DEFAULT_RAM_MIB: u64 = 512;
+ pub const MIB: u64 = 1024 * 1024;
+ pub const VIRTIO_GPU_3D_DRIVER_PCI_DEVICE_ID: u16 = 0x10f7;
+diff --git a/crates/bridgevm-hvf/build.rs b/crates/bridgevm-hvf/build.rs
+--- a/crates/bridgevm-hvf/build.rs
++++ b/crates/bridgevm-hvf/build.rs
+@@ -23,6 +23,6 @@
+     println!("cargo:rustc-link-search=native={lib_dir}");
+     println!("cargo:rustc-link-lib=dylib=virglrenderer");
+-    println!("cargo:rustc-link-arg=-Wl,-rpath,{lib_dir}");
++    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+         println!("cargo:rustc-link-lib=framework=OpenGL");
+     }

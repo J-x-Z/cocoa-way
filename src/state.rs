@@ -31,6 +31,10 @@ const MAX_CLIPBOARD_IMAGE_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_SURFACE_ANCESTORS: usize = 128;
 
+fn host_clipboard_allowed(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
 fn bounded_parent_chain<T, Id: Eq + std::hash::Hash>(
     first: T,
     id: impl Fn(&T) -> Id,
@@ -160,6 +164,7 @@ pub struct AppState {
     pub trace_forwarded: Option<(u64, u32, u32)>,
     trace_frames:
         std::collections::HashMap<smithay::reexports::wayland_server::backend::ObjectId, u64>,
+    host_clipboard_enabled: bool,
     host_clipboard: HostClipboardContents,
     host_clipboard_images: HostImageWorker,
     pending_host_image_requests: PendingHostImageRequests,
@@ -424,6 +429,9 @@ impl AppState {
             trace_forwarded: None,
             trace_frames: std::collections::HashMap::new(),
             commit_counter: 0,
+            host_clipboard_enabled: host_clipboard_allowed(
+                std::env::var("COCOA_WAY_CLIPBOARD").ok().as_deref(),
+            ),
             host_clipboard: HostClipboardContents::default(),
             host_clipboard_images: HostImageWorker::default(),
             pending_host_image_requests: PendingHostImageRequests::default(),
@@ -1071,7 +1079,14 @@ impl AppState {
         }
     }
 
+    pub fn host_clipboard_enabled(&self) -> bool {
+        self.host_clipboard_enabled
+    }
+
     pub fn poll_host_clipboard(&mut self) {
+        if !self.host_clipboard_enabled {
+            return;
+        }
         self.poll_host_clipboard_results();
         let now = std::time::Instant::now();
         if now.duration_since(self.last_pasteboard_poll) < std::time::Duration::from_millis(100) {
@@ -1082,6 +1097,9 @@ impl AppState {
 
     /// Focus and paste input must not wait for the background maintenance timer.
     pub fn refresh_host_clipboard(&mut self) {
+        if !self.host_clipboard_enabled {
+            return;
+        }
         self.last_pasteboard_poll = std::time::Instant::now();
 
         let Some(snapshot) = pasteboard_snapshot_if_changed(self.pasteboard_change_count) else {
@@ -1123,13 +1141,13 @@ impl AppState {
 
     /// Include this in the existing maintenance work decision, not a new timer.
     pub fn has_pending_host_clipboard_image(&self) -> bool {
-        self.host_clipboard_images.has_work()
+        self.host_clipboard_enabled && self.host_clipboard_images.has_work()
     }
 
     /// Cheap completion polling for maintenance or an existing event wake.
     /// No provider fetching or image conversion takes place here.
     pub fn poll_host_clipboard_results(&mut self) {
-        if !self.host_clipboard_images.has_work() {
+        if !self.has_pending_host_clipboard_image() {
             return;
         }
         let generation = self.guest_clipboard_generation.load(Ordering::Relaxed);
@@ -1253,6 +1271,9 @@ impl AppState {
         pasteboard_change_count: isize,
         payload: ClipboardPayload,
     ) {
+        if !self.host_clipboard_enabled {
+            return;
+        }
         // A slow source must not replace a newer guest selection or host copy.
         let source = HostImageToken {
             generation,
@@ -1331,6 +1352,9 @@ impl AppState {
     /// Read a client selection only after Smithay has committed it to the seat.
     /// `SelectionHandler::new_selection` runs before that protocol state update.
     pub fn request_pending_guest_clipboard(&mut self) {
+        if !self.host_clipboard_enabled {
+            return;
+        }
         let Some(mime) = self.pending_guest_clipboard_mime.take() else {
             return;
         };
@@ -1428,8 +1452,8 @@ impl CompositorHandler for AppState {
             .expect("Client data missing");
         &client_data.compositor_state
     }
-    fn new_surface(&mut self, _surface: &WlSurface) {
-        // No-op: pre-commit hook logging removed to avoid 60fps log spam
+    fn new_surface(&mut self, surface: &WlSurface) {
+        crate::presentation::install_damage_hook::<Self>(surface);
     }
     fn commit(&mut self, surface: &WlSurface) {
         let commit_arrived_at = self
@@ -1925,7 +1949,9 @@ impl SelectionHandler for AppState {
         source: Option<SelectionSource>,
         _seat: smithay::input::Seat<Self>,
     ) {
-        if ty != SelectionTarget::Clipboard {
+        // Smithay commits the client selection after this notification. Only
+        // skip our host mirror, not the guest's own selection or transfers.
+        if !self.host_clipboard_enabled || ty != SelectionTarget::Clipboard {
             return;
         }
         self.guest_clipboard_generation
@@ -1960,7 +1986,7 @@ impl SelectionHandler for AppState {
         _seat: smithay::input::Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
-        if ty != SelectionTarget::Clipboard {
+        if !self.host_clipboard_enabled || ty != SelectionTarget::Clipboard {
             return;
         }
         if !user_data.is_current(
@@ -2663,6 +2689,22 @@ mod role_lifecycle_tests {
     }
 
     #[test]
+    fn clipboard_off_skips_host_mirroring_on_selection_and_refresh() {
+        let mut scene = Scene::new(PresentationMode::Desktop);
+        let state = &mut scene.state;
+        state.host_clipboard_enabled = host_clipboard_allowed(Some("off"));
+        let last_poll = state.last_pasteboard_poll;
+        let seat = state.seat.clone();
+        state.new_selection(SelectionTarget::Clipboard, None, seat);
+        state.request_pending_guest_clipboard();
+        state.poll_host_clipboard();
+        state.refresh_host_clipboard();
+        assert_eq!(state.last_pasteboard_poll, last_poll);
+        assert_eq!(state.guest_clipboard_generation.load(Ordering::Relaxed), 0);
+        assert!(!state.has_pending_host_clipboard_image());
+    }
+
+    #[test]
     fn desktop_ready_root_and_popup_ack_without_retiring_blocked_root() {
         let mut scene = Scene::new(PresentationMode::Desktop);
         let (blocked, _) = scene.configured_toplevel();
@@ -3074,6 +3116,16 @@ mod clipboard_tests {
         png[16..20].copy_from_slice(&width.to_be_bytes());
         png[20..24].copy_from_slice(&height.to_be_bytes());
         png
+    }
+
+    #[test]
+    fn clipboard_off_is_opt_in() {
+        for setting in [None, Some(""), Some("on"), Some("other")] {
+            assert!(super::host_clipboard_allowed(setting));
+        }
+        for setting in ["off", " OFF ", "Off"] {
+            assert!(!super::host_clipboard_allowed(Some(setting)));
+        }
     }
 
     #[test]

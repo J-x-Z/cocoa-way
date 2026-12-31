@@ -1,0 +1,40 @@
+// Local, serialized resource state. Neither the producer nor the reader
+// exports host handles to the other side. See read_lease.h for event values.
+#![no_std]
+
+struct Lease { serial:u64, phase:u32, lane:u32 }
+
+#[no_mangle]
+pub fn cw_lease_step_v1(s:*Lease, op:u32, serial:u64, value:u64)->u32 {
+    if (s as u64)==0 || serial==0 || serial==0xffffffffffffffff { return 2; }
+    if op==1 {
+        if value>1 || serial<=s.serial || s.phase>=5 { return 2; }
+        if s.phase!=0 { return 1; }
+        s.serial=serial;
+        s.lane=value as u32;
+        s.phase=1;
+        return 0;
+    }
+    if s.serial!=serial { return 2; }
+    if op==2 && s.phase==1 {
+        s.phase=2;
+    } else if op==3 && s.phase==2 {
+        if value<serial { return 1; }
+        if value!=serial { s.phase=6; return 3; }
+        s.phase=3;
+    } else if op==4 && s.phase==3 {
+        s.phase=4;
+    } else if op==5 && s.phase==4 {
+        if value==0 { return 1; }
+        if value!=1 { s.phase=5; return 4; }
+        s.phase=0;
+    } else if op==6 && s.phase==3 {
+        s.phase=0;
+    } else if op==7 && s.phase==1 {
+        s.phase=5;
+    } else if op==8 && (s.phase==1 || s.phase==3) {
+        s.phase=6;
+        return 3;
+    } else { return 2; }
+    return 0;
+}

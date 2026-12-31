@@ -64,10 +64,10 @@ pub(crate) fn resolve_example_image_resources_for(
         .filter(|name| *name == "bin" || *name == "sbin")
         .and_then(|_| directory.parent())
         .map(|prefix| prefix.join("share/cocoa-way/container-images"));
-    if let Some(context) = &share
-        && context.exists()
-    {
-        return validate_context(context, true);
+    // An installed prefix can itself be nested inside a checkout. A missing
+    // share directory is an incomplete install, not a source-build hint.
+    if let Some(context) = share {
+        return validate_context(&context, true);
     }
 
     // Cargo's native, cross-target and test executables all live below the
@@ -80,11 +80,8 @@ pub(crate) fn resolve_example_image_resources_for(
             return validate_context(root, false);
         }
     }
-    let share_hint = share
-        .map(|path| format!(" Expected installed context: '{}'.", path.display()))
-        .unwrap_or_default();
     Err(format!(
-        "Example image resources were not found next to '{}'.{share_hint} Reinstall Cocoa-Way with its container-images resources, or run a binary built inside the source checkout. The working directory is not searched.",
+        "Example image resources were not found next to '{}'. Reinstall Cocoa-Way with its container-images resources, or run a binary built inside the source checkout. The working directory is not searched.",
         executable.display()
     ))
 }
@@ -340,12 +337,15 @@ mod tests {
     #[test]
     fn missing_resources_and_relative_executables_fail_clearly() {
         let fixture = Fixture::new();
-        let executable = fixture.file("prefix/bin/cocoa-way", b"fixture");
-        let error = resolve_example_image_resources_for(&executable).unwrap_err();
-        assert!(
-            error.contains("share/cocoa-way/container-images") && error.contains("Reinstall"),
-            "{error}"
-        );
+        fixture.checkout();
+        for dir in ["bin", "sbin"] {
+            let executable = fixture.file(&format!("checkout/prefix/{dir}/cocoa-way"), b"fixture");
+            let error = resolve_example_image_resources_for(&executable).unwrap_err();
+            assert!(
+                error.contains("share/cocoa-way/container-images") && error.contains("Reinstall"),
+                "{error}"
+            );
+        }
         let error =
             resolve_example_image_resources_for(Path::new("target/debug/cocoa-way")).unwrap_err();
         assert!(

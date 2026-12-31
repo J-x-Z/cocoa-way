@@ -1,0 +1,14 @@
+[Unit]
+Description=Provision the offline Cocoa-Way ARM64 runtime
+ConditionKernelCommandLine=cw.provision=1
+After=local-fs.target systemd-random-seed.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+TimeoutStartSec=8min
+ExecStart=/usr/bin/bash /var/lib/cw-bootstrap/provision.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyAMA0

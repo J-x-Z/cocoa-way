@@ -1,0 +1,155 @@
+Apple stream: distinguish an orderly command boundary from a partial read.
+Only the top-level request may terminate at EOF. Render success and resource
+retirement are still checked independently by the owner.
+Upstream virglrenderer: Copyright 2021 Google LLC, MIT.
+
+render_context.c SHA256
+  input  5326e1fecc23f1337803f8cfde185360fe23fe2d54e207bbca9df5b0d11a0d2a
+  output 34b69e6ad60c810e67c40491cd14369de60c72270c72ec3bcb4406bb4b7589ac
+
+render_socket.c SHA256
+  input  6a2b1a54397c2b6fd55d3db306bdb448a94242ad0c09ed01258640580c6a848f
+  output 7deaadeb0eb99934839e443ee1a0a4754182feb55c7049cdff718754f7718136
+
+render_socket.h SHA256
+  input  9873b76392b22d27cbc95c1b2f1010ee16fdd6eef570e50209fd15ae88f32aba
+  output 0f0f643b625fe9137c1fcf6c2f460b97a83fd59b6ee00acd558be3ef694fa055
+
+--- a/render_context.c
++++ b/render_context.c
+@@ -289,15 +289,15 @@
+    };
+ 
+ static bool
+-render_context_dispatch(struct render_context *ctx)
++render_context_dispatch(struct render_context *ctx, bool *clean_eof)
+ {
+    union render_context_op_request req;
+    size_t req_size;
+    int req_fds[8];
+    int req_fd_count;
+-   if (!render_socket_receive_request_with_fds(&ctx->socket, &req, sizeof(req), &req_size,
++   if (!render_socket_receive_context_request(&ctx->socket, &req, sizeof(req), &req_size,
+                                                req_fds, ARRAY_SIZE(req_fds),
+-                                               &req_fd_count))
++                                               &req_fd_count, clean_eof))
+       return false;
+ 
+    assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
+@@ -332,12 +332,12 @@
+ static bool
+ render_context_run(struct render_context *ctx)
+ {
+-   while (true) {
+-      if (!render_context_dispatch(ctx))
+-         return false;
+-   }
++   bool clean_eof = false;
++   bool active = false;
++   while (render_context_dispatch(ctx, &clean_eof))
++      active = true;
+ 
+-   return true;
++   return active && clean_eof;
+ }
+ 
+ static void
+--- a/render_socket.c
++++ b/render_socket.c
+@@ -102,7 +102,8 @@
+ #endif
+ 
+ static bool
+-render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *out_size)
++render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *out_size,
++                      bool *clean_eof)
+ {
+ #ifdef __APPLE__
+    enum socket_state state = SOCKET_STATE_FIRST_MSG;
+@@ -133,6 +134,10 @@
+          return false;
+       }
+       if (unlikely(s == 0)) {
++         if (clean_eof && state == SOCKET_STATE_FIRST_MSG) {
++            *clean_eof = true;
++            return false;
++         }
+          /* Peer closed the socket. */
+          render_log("socket disconnected");
+          return false;
+@@ -217,7 +222,8 @@
+                                        size_t *out_size,
+                                        int *fds,
+                                        int max_fd_count,
+-                                       int *out_fd_count)
++                                       int *out_fd_count,
++                                       bool *clean_eof)
+ {
+    assert(data && max_size);
+    struct msghdr msg = {
+@@ -239,7 +245,7 @@
+       memset(cmsg, 0, sizeof(*cmsg));
+    }
+ 
+-   if (!render_socket_recvmsg(socket, &msg, out_size))
++   if (!render_socket_recvmsg(socket, &msg, out_size, clean_eof))
+       return false;
+ 
+    if (max_fd_count) {
+@@ -263,7 +269,7 @@
+                               size_t *out_size)
+ {
+    return render_socket_receive_request_internal(socket, data, max_size, out_size, NULL,
+-                                                 0, NULL);
++                                                 0, NULL, NULL);
+ }
+ 
+ bool
+@@ -276,10 +282,25 @@
+                                        int *out_fd_count)
+ {
+    return render_socket_receive_request_internal(socket, data, max_size, out_size, fds,
+-                                                 max_fd_count, out_fd_count);
++                                                 max_fd_count, out_fd_count, NULL);
+ }
+ 
+ bool
++render_socket_receive_context_request(struct render_socket *socket,
++                                       void *data,
++                                       size_t max_size,
++                                       size_t *out_size,
++                                       int *fds,
++                                       int max_fd_count,
++                                       int *out_fd_count,
++                                       bool *clean_eof)
++{
++   *clean_eof = false;
++   return render_socket_receive_request_internal(socket, data, max_size, out_size, fds,
++                                                 max_fd_count, out_fd_count, clean_eof);
++}
++
++bool
+ render_socket_receive_data(struct render_socket *socket, void *data, size_t size)
+ {
+    size_t received_size;
+--- a/render_socket.h
++++ b/render_socket.h
+@@ -39,7 +39,18 @@
+                                        int max_fd_count,
+                                        int *out_fd_count);
+ 
++/* EOF only between requests, never after a partial header or body. */
+ bool
++render_socket_receive_context_request(struct render_socket *socket,
++                                       void *data,
++                                       size_t max_size,
++                                       size_t *out_size,
++                                       int *fds,
++                                       int max_fd_count,
++                                       int *out_fd_count,
++                                       bool *clean_eof);
++
++bool
+ render_socket_receive_data(struct render_socket *socket, void *data, size_t size);
+ 
+ bool

@@ -64,7 +64,7 @@ impl Report {
 
     pub fn text(&self) -> String {
         let mut lines = vec![
-            format!("Cocoa-Way {}", env!("CARGO_PKG_VERSION")),
+            crate::startup::version_label("Cocoa-Way"),
             tr("Read-only checks: no runtime, container, image download or application is started.").into_owned(),
             tr("A passed image inspection does not verify its GUI command or Guest dependencies. Use the application's Run Health Check for those checks.").into_owned(),
         ];

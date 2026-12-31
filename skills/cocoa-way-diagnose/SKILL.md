@@ -9,7 +9,9 @@ Collect evidence before changing code. Distinguish host compositor, transport, r
 
 ## Workflow
 
-1. Call `cocoa_way_environment`, `cocoa_way_features`, and `cocoa_way_status`.
+1. For a Cocoa-Way VM, use `cocoa_way_machines` and Virtual Machines > Reload instead of container probes. A null limit means no successful host check yet; an unavailable disk should be reconnected, not replaced. For container applications call `cocoa_way_environment`, `cocoa_way_features`, and `cocoa_way_status`.
+   For source-kit App Windows, inspect `viewer_metrics` before Receive Next App. Compare lane bytes and Metal staging separately. `seat_ack_rtt_us` is the last 256 accepted seat round trips, not motion-to-photon latency. Missing counters or null timings mean unmeasured. Never request typed input or a viewer approval ticket.
+   If a running guest still responds but has borders after a resize, check the preferred resolution in Linux display settings. A visible console does not prove the guest has selected the new mode.
 2. Call `cocoa_way_sessions` and `cocoa_way_displays`. If one session is implicated, call `cocoa_way_logs` for it.
 3. Prefer `cocoa_way_diagnostics` for a single redacted snapshot. If MCP is unavailable, run `cocoa-wayctl --json diagnostics [SESSION]` against the local control socket.
 4. Reproduce once with the smallest suitable guest application. Use desktop presentation for niri/Hyprland and rootless only for regular xdg-shell applications.
