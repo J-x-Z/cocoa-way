@@ -168,6 +168,11 @@ selecting another directory is not permission to run an arbitrary helper.
   up to 64 large data files are projected as read-only snapshots. The EXE,
   approved DLLs and remaining files must still fit in 512 MiB; the combined
   limit is 8 GiB. The guest never gets the host installation directory.
+  Since the EXE runs as `game.exe`, x64 Godot games with a separate resource
+  pack can need **Add Data** → **Use Godot pack**. Select the trusted sibling
+  `.pck` explicitly. The option appears for one recognizable pack and adds
+  `--main-pack` and its name, not a second copy. The equivalent CLI suffix
+  is `--asset Game.pck -- --main-pack Game.pck`. No pack is auto-selected.
   The guest is offline and session changes are discarded. Use the
   bundled `cocoa-wayctl --json app-preview` to check the local runtime and
   storage. `cocoa_way_app_preview` provides read-only guidance, not execution.

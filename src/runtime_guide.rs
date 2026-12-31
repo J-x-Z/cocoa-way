@@ -127,6 +127,11 @@ pub(crate) fn app_preview(
                    "paired_directory":paired, "readiness":readiness, "storage":space,
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
+        "godot_pack":{
+            "panel":"For x64 games with a separate Godot pack, add the trusted .pck next to the EXE. If exactly one header matches, optionally check Use Godot pack. The guest EXE is named game.exe.",
+            "cli_suffix":"--asset Game.pck -- --main-pack Game.pck",
+            "automatic":false
+        },
         "graphics_hint":{
             "local_cli":"cocoa-wayctl --json app-inspect --directx FILE.exe",
             "mcp_reads_files":false, "auto_run":false,

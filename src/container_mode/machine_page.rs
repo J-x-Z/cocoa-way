@@ -1995,6 +1995,7 @@ fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
             machines::LOCAL_APP_DATA => return "请选择 .exe 所在目录内的数据文件或非空子目录，最多 2,047 个不同文件。名称仅限 ASCII，不能包含链接、程序或替换用运行库。".into(),
             machines::LOCAL_APP_SIZE => return "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。".into(),
             machines::LOCAL_APP_ARGS => return "参数最多 64 行，仅限可打印的 ASCII 字符，不留空行。每行最多 512 个字符，含分隔符总计不超过 8192。".into(),
+            machines::LOCAL_APP_PACK => return "请选择单个 Godot 资源包，或手动填写 --main-pack，不要同时使用。".into(),
             machines::LOCAL_APP_UNAVAILABLE => return "所选 DirectX 运行环境已不可用，请刷新虚拟机页面。".into(),
             machines::LOCAL_APP_X86_UNAVAILABLE => return "没有可用的 x86 DX11 长会话运行包。请选择支持 x86 的运行库。".into(),
             machines::LOCAL_APP_X86_DATA => return "x86 仅可添加普通数据文件，不可添加 DLL。含 EXE 共限 512 MiB。".into(),
@@ -2259,6 +2260,7 @@ fn confirm_local_app(
     let mut needs_mode = false;
     let mut args = app.argument_text();
     let mut keep = previous.is_some();
+    let mut selected_pack: Option<String> = None;
     // One prior frozen list, local to this approval. Never rescan on undo.
     let mut undo = None;
     while available() {
@@ -2268,7 +2270,8 @@ fn confirm_local_app(
         let count = app.assets().len();
         let list_height = if count > 4 { 120. } else { 62. };
         let fields = if count == 0 { 86. } else { 118. + list_height };
-        let controls_y = 26.;
+        let pack = app.godot_pack(&args).filter(|_| !imports.x86);
+        let controls_y = if pack.is_some() { 52. } else { 26. };
         let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., controls_y + fields + 40.)) };
         let remember = unsafe {
             let title = app_text("Keep files, mode and arguments in memory until quit",
@@ -2281,6 +2284,22 @@ fn confirm_local_app(
             view.addSubview(&check);
             check
         };
+        let pack_check = pack.map(|name| unsafe {
+            let label = app_text("Use Godot pack", "使用 Godot 资源包");
+            let title = if name.len() <= 16 {
+                format!("{label} · --main-pack {name}")
+            } else {
+                format!("{label} · --main-pack {}…", name.chars().take(14).collect::<String>())
+            };
+            let check = NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(&title), None, None, mtm,
+            );
+            check.setToolTip(Some(&NSString::from_str(&format!("--main-pack\n{name}"))));
+            check.setState(if selected_pack.as_deref() == Some(name) { 1 } else { 0 });
+            check.setFrame(rect(0., 26., 440., 22.));
+            view.addSubview(&check);
+            check
+        });
         let fields = fields + controls_y;
         let picker = add_popup(&view, rect(0., fields + 8., 440., 30.), &labels, selected, mtm);
         if count != 0 {
@@ -2346,12 +2365,14 @@ fn confirm_local_app(
         }
         args = input.to_string();
         keep = unsafe { remember.state() } == 1;
+        selected_pack = pack.filter(|_| pack_check.as_ref()
+            .is_some_and(|check| unsafe { check.state() } == 1)).map(str::to_owned);
         needs_mode = reply == 1001 && mode.is_none();
         if needs_mode {
             continue;
         }
         match reply {
-            1001 => match app.set_arguments(&args) {
+            1001 => match app.approve_arguments(&args, selected_pack.is_some()) {
                 Ok(()) => return mode.filter(|_| available()).map(|m| (m, keep)),
                 Err(error) => show_error_alert(&machine_error(error)),
             },
@@ -2379,6 +2400,7 @@ fn confirm_local_app(
             }
             1003 => {
                 app.clear_assets();
+                selected_pack = None;
                 undo = None;
             }
             1004 => *app = undo.take()?,

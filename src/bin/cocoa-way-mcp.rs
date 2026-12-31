@@ -1442,6 +1442,8 @@ mod tests {
         assert_eq!(optional["large_assets"]["max_inline_bytes"], 512 << 20);
         assert_eq!(optional["large_assets"]["max_read_only_assets"], 64);
         assert_eq!(optional["large_assets"]["host_directory_shared"], false);
+        assert_eq!(optional["godot_pack"]["automatic"], false);
+        assert_eq!(optional["godot_pack"]["cli_suffix"], "--asset Game.pck -- --main-pack Game.pck");
         assert!(optional["session"]["dx11"]["launch"].is_null());
         assert_eq!(optional["session"]["dx12"]["launch"], "cocoa-wayctl app-run --session dx12 FILE.exe");
         assert_eq!(optional["session"]["dx12"]["direct_composition_single_opaque_root"], false);

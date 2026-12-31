@@ -1631,6 +1631,7 @@ pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local .exe and regular da
 pub(crate) const LOCAL_APP_DATA: &str = "Choose data files or nonempty data subfolders under the .exe folder. Up to 2,047 distinct files, ASCII names only. No links, programs or runtime overrides.";
 pub(crate) const LOCAL_APP_SIZE: &str = "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB.";
 pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
+pub(crate) const LOCAL_APP_PACK: &str = "Choose a single Godot pack or enter --main-pack manually, not both.";
 pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
     "The selected DirectX runtime is no longer available. Refresh the Machines page.";
 pub(crate) const LOCAL_APP_BAD_PE: &str = "Choose a standalone Windows x64 or x86 EXE. ARM64 applications are not supported here.";
@@ -1922,6 +1923,7 @@ pub(crate) struct SelectedApp {
     // Keep the EXE open, not thousands of data descriptors. Check these stamps
     // both on reopen before launch and against the packer's own descriptors.
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
+    godot_pack: Option<String>,
     argv: Vec<String>,
 }
 
@@ -1932,6 +1934,7 @@ pub(crate) struct AppReview {
     path: PathBuf,
     stamp: std::fs::Metadata,
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
+    godot_pack: Option<String>,
     argv: Vec<String>,
     pub(crate) mode: LocalMode,
 }
@@ -1945,6 +1948,7 @@ impl AppReview {
         // The worker rechecks all data on its own descriptors before packing.
         // Do not open 2,047 files on the AppKit thread or refresh their stamps.
         app.assets = self.assets;
+        app.godot_pack = self.godot_pack;
         app.argv = self.argv;
         Some(app)
     }
@@ -1965,6 +1969,21 @@ pub(crate) enum AppDataIssue {
     Scratch,
 }
 
+// Advisory only. PCK also names unrelated audio containers. Read just the header
+// from an already selected file on the review worker, never from a new path.
+fn godot_data(name: &Path, picked: &PickedFile) -> bool {
+    use std::os::unix::fs::FileExt;
+    if name.components().count() != 1
+        || !name.extension().is_some_and(|s| s.eq_ignore_ascii_case("pck"))
+        || picked.original.len() < 88
+    {
+        return false;
+    }
+    let mut header = [0; 12];
+    picked.file.read_exact_at(&mut header, 0).is_ok()
+        && matches!(&header, [b'G', b'D', b'P', b'C', 1..=4, 0, 0, 0, 2..=4, 0, 0, 0])
+}
+
 impl SelectedApp {
     fn open(path: PathBuf) -> Option<Self> {
         if !path.extension()?.eq_ignore_ascii_case("exe") {
@@ -1973,6 +1992,7 @@ impl SelectedApp {
         Some(Self {
             exe: Arc::new(PickedFile::open(path)?),
             assets: Default::default(),
+            godot_pack: None,
             argv: Vec::new(),
         })
     }
@@ -1982,6 +2002,7 @@ impl SelectedApp {
             path: self.exe.path.clone(),
             stamp: self.exe.original.clone(),
             assets: self.assets.clone(),
+            godot_pack: self.godot_pack.clone(),
             argv: self.argv.clone(),
             mode,
         }
@@ -2001,6 +2022,16 @@ impl SelectedApp {
 
     pub(crate) fn clear_assets(&mut self) {
         self.assets = Default::default();
+        self.godot_pack = None;
+    }
+
+    pub(crate) fn godot_pack(&self, text: &str) -> Option<&str> {
+        if text.lines().take_while(|s| !matches!(*s, "--" | "++"))
+            .any(|arg| arg == "--main-pack" || arg.starts_with("--main-pack="))
+        {
+            return None;
+        }
+        self.godot_pack.as_deref()
     }
 
     pub(crate) fn total_bytes(&self) -> u64 {
@@ -2058,6 +2089,7 @@ impl SelectedApp {
             .map_err(|error| Data(error.issue))?;
         // Commit only a complete batch. Never refresh an earlier selection's stamp.
         let mut batch = std::collections::BTreeMap::new();
+        let mut packs = Vec::new();
         for name in &selected.files {
             if !active() {
                 return Err(Selection);
@@ -2065,6 +2097,9 @@ impl SelectedApp {
             let picked = PickedFile::open(root.join(name)).ok_or(Data(Issue::Access))?;
             if !allowed_asset_mode(name, picked.original.mode()) {
                 return Err(Data(Issue::blocked(name)));
+            }
+            if packs.len() < 2 && godot_data(name, &picked) {
+                packs.push(name);
             }
             if !selected.matches(name, &picked.original) || !picked.held_unchanged() {
                 return Err(Data(Issue::Changed));
@@ -2084,7 +2119,21 @@ impl SelectedApp {
                 _ => AppDataIssue::Total,
             })?;
         Arc::make_mut(&mut self.assets).append(&mut batch);
+        self.godot_pack = match packs.as_slice() {
+            [name] => name.to_str().map(str::to_owned),
+            _ => None,
+        };
         Ok(())
+    }
+
+    pub(crate) fn approve_arguments(&mut self, text: &str, include_pack: bool) -> Result<(), &'static str> {
+        if !include_pack {
+            return self.set_arguments(text);
+        }
+        let name = self.godot_pack(text).ok_or(LOCAL_APP_PACK)?;
+        // Preserve the exact resolved arguments in a reopened review, just like
+        // manually entered values. Always account for both new argument slots.
+        self.set_arguments(&format!("--main-pack\n{name}\n{text}"))
     }
 
     pub(crate) fn set_arguments(&mut self, text: &str) -> Result<(), &'static str> {

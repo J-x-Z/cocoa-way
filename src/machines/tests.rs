@@ -429,6 +429,51 @@ fn local_app_review_keeps_stamps_not_open_files_or_an_approval() {
 }
 
 #[test]
+fn local_app_offers_only_one_explicit_godot_pack_and_preserves_argument_boundaries() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let exe = root.join("game.exe");
+    let data = root.join("Night Train.PCK");
+    let next = root.join("Overpass.pck");
+    let nested = root.join("levels/bonus.pck");
+    let audio = root.join("audio.pck");
+    fs::create_dir(root.join("levels")).unwrap();
+    fs::write(&exe, b"exe").unwrap();
+    fs::write(&audio, [0; 128]).unwrap();
+    let mut header = [0; 128];
+    header[..12].copy_from_slice(b"GDPC\x04\0\0\0\x04\0\0\0");
+    for name in [&data, &next, &nested] {
+        fs::write(name, header).unwrap();
+    }
+    let mut app = SelectedApp::open(exe).unwrap();
+    app.add_assets(vec![audio, nested], vec![]).unwrap();
+    assert_eq!(app.godot_pack(""), None);
+    assert_eq!(app.approve_arguments("", true), Err(LOCAL_APP_PACK));
+    app.add_assets(vec![data.clone()], vec![]).unwrap();
+    assert_eq!(app.godot_pack(""), Some("Night Train.PCK"));
+    app.approve_arguments("--fullscreen", false).unwrap();
+    assert_eq!(app.argument_text(), "--fullscreen");
+    for duplicate in ["--main-pack\nnight.pck", "--main-pack=other.pck"] {
+        assert_eq!(app.approve_arguments(duplicate, true), Err(LOCAL_APP_PACK));
+    }
+    assert_eq!(app.approve_arguments(&"x\n".repeat(63), true), Err(LOCAL_APP_ARGS));
+    assert_eq!(app.argument_text(), "--fullscreen");
+    app.approve_arguments("--\n--main-pack", true).unwrap();
+    assert_eq!(app.argv, ["--main-pack", "Night Train.PCK", "--", "--main-pack"]);
+    let mut reopened = app.review(DX12_PREVIEW).reopen().unwrap();
+    assert_eq!(reopened.godot_pack(&reopened.argument_text()), None);
+    assert_eq!(reopened.godot_pack(""), Some("Night Train.PCK"));
+    reopened.clear_assets();
+    assert_eq!(reopened.godot_pack(""), None);
+    app.add_assets(vec![next], vec![]).unwrap();
+    assert_eq!(app.godot_pack(""), None);
+    fs::write(data, b"new").unwrap();
+    assert!(!app.unchanged());
+}
+
+#[test]
 fn local_app_keeps_only_explicit_files_and_literal_arguments() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
     fs::create_dir_all(&scratch).unwrap();
