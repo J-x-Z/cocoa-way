@@ -215,6 +215,12 @@ chmod 0020 "$pcm_node"
     done
     chmod 0600 "${lanes[@]}"
     chown 65534:65534 "${lanes[@]}" "$scratch" "$socketdir"
+    if [[ " $(</proc/cmdline) " == *" cw.saves=v1 "* ]]; then
+        [[ -b /dev/vdb && ! -L /dev/vdb && $(</sys/class/block/vdb/serial) == cw-saves-v1 &&
+           $(</sys/class/block/vdb/size) == 16384 && $(</sys/class/block/vdb/ro) == 0 ]] ||
+            fail 'local save transfer'
+        exec 6<>/dev/vdb
+    fi
     timeout -k 3 0 setpriv --reuid 65534 --regid 65534 --clear-groups --no-new-privs \
         env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$scratch" TMPDIR="$scratch" \
         XDG_RUNTIME_DIR="$socketdir" XDG_SESSION_TYPE=wayland \
@@ -379,6 +385,13 @@ CW_APP_PROOF
     printf 'CW_WLOG_END %s\n' "${sum%% *}"
 }
 
+local_saves() {
+    env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$state/home" \
+        "LD_LIBRARY_PATH=$unix:$state/addon/usr/lib:$kit/arm-libs:/usr/lib" \
+        "$kit/python/bin/python3.12" -I -B -S /host/Ready/payload.py "$1" ||
+        fail 'local save transfer'
+}
+
 inner() {
     [[ $EUID == 65534 && $HOME =~ ^/tmp/g2-proton\.[A-Za-z0-9]{8}$ && $TMPDIR == "$HOME" &&
        $XDG_RUNTIME_DIR =~ ^/run/g2-efte\.[A-Za-z0-9]{8}$ && -O $HOME && ! -L $HOME &&
@@ -392,14 +405,22 @@ inner() {
         stage_inputs
         return
     fi
-    timeout -k 3 108 /bin/bash /host/Ready/umu.sh --stage
+    timeout -k 3 108 /bin/bash /host/Ready/umu.sh --stage 6>&-
     exec 3<&- 4<&- 5<&-
     source /host/Ready/cold.sh
     source /host/Ready/env.sh
     prefix_cmd=()
     cd "$kit/app"
-    attest_app
-    run_app
+    if [[ " $(</proc/cmdline) " == *" cw.saves=v1 "* ]]; then
+        [[ ! -r /dev/vdb && ! -w /dev/vdb ]] || fail 'local save transfer'
+        local_saves restore
+        # The bridge, game and Wine servers inherit no save descriptor.
+        # A nonzero exit stops the shell before capture.
+        (run_app) 6>&-
+        local_saves capture
+    else
+        run_app
+    fi
 }
 
 stage_inputs() {
@@ -419,6 +440,8 @@ stage_inputs() {
 }
 
 run_app() {
+    # The existing receipt binds prefix, begin and end to this same PID.
+    attest_app
     [[ "$pfx/drive_c/windows/system32/winewayland.drv" -ef "$win/winewayland.drv" ]] || fail 'driver link'
     "$state/bridge" check /bin/bash >/dev/null
     trap stop_servers EXIT

@@ -139,6 +139,41 @@ pub(crate) struct Selection {
     pub selected: bool,
 }
 
+// Older portable kits have the same manifest schema but no save device.
+// This is a preflight only: the guest must also return a fresh, valid export.
+#[allow(dead_code)] // MCP uses only the read-only Entries scan, never this launch recheck.
+pub(crate) fn local_saves_available(root: &Path, dx12: bool, x86: bool) -> bool {
+    use super::AppRoute;
+    let route = if x86 { AppRoute::X86 } else { AppRoute::Session };
+    route.portable() && route.checked_runner(root, dx12)
+        .is_some_and(|(runner, manifest)| supports_saves(&runner, &manifest))
+}
+
+fn supports_saves(runner: &Path, manifest: &[u8]) -> bool {
+    // checked_runner has already verified the pinned manifest, controller,
+    // file modes and ownership. Leave full file digests to the launch lease.
+    let Some(ready) = runner.parent().and_then(Path::parent) else { return false };
+    let Some(generation) = ready.parent().and_then(Path::parent) else { return false };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest) else { return false };
+    if doc["id"] != "local-app" || doc["variant"] != "LocalSession-v1"
+        || doc["profile"] != "interactive" || !doc["catalog"].is_null()
+        || doc["save_exchange"] != "CWI1/CWO1"
+    {
+        return false;
+    }
+    [
+        ("runtime/g2-host", generation.join("assets/runtime/g2-host")),
+        ("runtime/guest-inputs/Ready/payload.py", ready.join("addons/payload.py")),
+        ("runtime/guest-inputs/Ready/umu.sh", ready.join("addons/umu.sh")),
+    ].into_iter().all(|(key, path)| {
+        let entry = &doc["entries"][key];
+        entry["sha256"].as_str().is_some_and(|s| s.len() == 64)
+            && fs::symlink_metadata(path).is_ok_and(|m| {
+                m.is_file() && m.len() != 0 && entry["bytes"] == m.len()
+            })
+    })
+}
+
 /// Read once for each discovery pass. A lost or malformed selection cannot
 /// silently activate the adjacent kit; launch still resolves under its lock.
 pub(crate) fn selection() -> Selection {
@@ -160,6 +195,8 @@ pub(crate) struct Entries {
     /// DX11, DX12 in that order for both x64 routes.
     pub preview: [bool; 2],
     pub session: [bool; 2],
+    /// Standalone x64 DX11, x64 DX12, x86 DX11. Not a saved preference.
+    pub save_slots: [bool; 3],
     pub dx12_opaque_root: bool,
     pub x86: bool,
     pub heaven: bool,
@@ -194,13 +231,20 @@ impl Entries {
         let Some(root) = root else {
             return Self::default();
         };
+        let dx11 = AppRoute::Session.checked_runner(root, false);
         let dx12 = AppRoute::Session.checked_runner(root, true);
+        let x86 = AppRoute::X86.checked_runner(root, false);
+        let save_slots = [(AppRoute::Session, &dx11), (AppRoute::Session, &dx12), (AppRoute::X86, &x86)]
+            .map(|(route, checked)| route.portable() && checked.as_ref().is_some_and(|(runner, manifest)| {
+                supports_saves(runner, manifest)
+            }));
         Self {
             preview: [false, true].map(|api| AppRoute::Preview.runner(root, api).is_some()),
-            session: [AppRoute::Session.runner(root, false).is_some(), dx12.is_some()],
+            session: [dx11.is_some(), dx12.is_some()],
+            save_slots,
             dx12_opaque_root: AppRoute::Session.portable()
                 && dx12.is_some_and(|(runner, manifest)| supports_opaque_root(&runner, &manifest)),
-            x86: AppRoute::X86.runner(root, false).is_some(),
+            x86: x86.is_some(),
             heaven: AppRoute::Wow64.runner(root, false).is_some(),
         }
     }
@@ -214,6 +258,47 @@ impl Entries {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn local_save_capability_requires_paired_guest_and_host() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
+        let ready = dir.path().join("dx11/FTEReady");
+        let runner = ready.join("kit/cw-fte");
+        let host = dir.path().join("assets/runtime/g2-host");
+        let fixture = |path: &Path, bytes: &[u8], mode| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(path).unwrap();
+            file.write_all(bytes).unwrap();
+            serde_json::json!({"bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(bytes))})
+        };
+        let mut doc = serde_json::json!({
+            "id":"local-app", "variant":"LocalSession-v1", "profile":"interactive",
+            "entries":{
+                "runtime/guest-inputs/Ready/payload.py": fixture(&ready.join("addons/payload.py"), b"CWI1", 0o400),
+                "runtime/guest-inputs/Ready/umu.sh": fixture(&ready.join("addons/umu.sh"), b"cw.saves=v1", 0o400),
+                "runtime/g2-host": fixture(&host, b"old", 0o500)
+            }
+        });
+        let supported = |doc: &serde_json::Value| supports_saves(&runner, &serde_json::to_vec(doc).unwrap());
+        assert!(!supported(&doc));
+        doc["save_exchange"] = "CWI1/CWO1".into();
+        fs::remove_file(&host).unwrap();
+        assert!(!supported(&doc));
+        doc["entries"]["runtime/g2-host"] = fixture(&host, b"--local-saves-v1", 0o500);
+        assert!(supported(&doc));
+        doc["entries"]["runtime/g2-host"]["bytes"] = 4.into();
+        assert!(!supported(&doc));
+        doc["entries"]["runtime/g2-host"]["bytes"] = 16.into();
+        assert!(supported(&doc));
+        doc["catalog"] = "heaven-4.0".into();
+        assert!(!supported(&doc));
+        doc["catalog"] = serde_json::Value::Null;
+        doc["entries"]["runtime/guest-inputs/Ready/umu.sh"]["sha256"] = "bad".into();
+        assert!(!supported(&doc));
+        assert_eq!(Entries::scan(None).save_slots, [false; 3]);
+    }
 
     #[test]
     fn dx12_opaque_root_requires_the_session_marker_and_both_addons() {

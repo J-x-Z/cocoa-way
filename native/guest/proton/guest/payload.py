@@ -318,8 +318,173 @@ def prepare(doc, source, kit, stage, mapped):
     return cwd, command
 
 
+# CWI1/CWO1: a fixed private exchange, never a mounted filesystem. Keep this
+# list in step with game_session/saves.rs. Do not walk the whole Wine profile.
+SAVE_MAX = (8 << 20) - 72
+SAVE_ROOTS = ("Saved Games", "Documents/My Games", "AppData/LocalLow",
+              "AppData/Roaming/Godot/app_userdata")
+SAVE_EXT = set("sav save dat json ini cfg bin xml res tres rpgsave rmmzsave bak slot profile settings prefs config".split())
+SAVE_SKIP = {"steam", "valve", "steamapps", "userdata", "temp", "cache", "logs"}
+
+
+def save_dir(parent, part, create=False):
+    if create:
+        try:
+            os.mkdir(part, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise ValueError("save directory")
+    return fd
+
+
+def save_path(root, parts, create=False):
+    fd = os.dup(root)
+    try:
+        for part in parts:
+            child = save_dir(fd, part, create)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def save_part(part):
+    return (0 < len(part.encode("utf8")) <= 128 and not part.startswith(".")
+            and not part.endswith((" ", ".")) and part.lower() not in SAVE_SKIP
+            and not re.search(r'[\x00-\x1f\x7f-\x9f\\:<>"|?*]', part))
+
+
+def save_entries(data):
+    require(len(data) <= SAVE_MAX, "save size")
+    rows, seen = [], set()
+    pos = 0
+    while pos < len(data):
+        require(pos + 6 <= len(data) and len(rows) < 512, "save count")
+        n = int.from_bytes(data[pos:pos+2], "little")
+        size = int.from_bytes(data[pos+2:pos+6], "little")
+        pos += 6
+        require(n <= 512 and pos + n + size <= len(data), "save bounds")
+        name = data[pos:pos+n].decode("utf8")
+        parts = name.split("/")
+        pos += n
+        raw = data[pos:pos+size]
+        pos += size
+        require(len(parts) <= 12 and all(map(save_part, parts))
+                and (any(name.startswith(r + "/") for r in SAVE_ROOTS)
+                     or re.fullmatch(r"AppData/Local/[^/]+/Saved/(?:SaveGames|Config)/.+", name))
+                and parts[-1].rpartition(".")[2].lower() in SAVE_EXT and "." in parts[-1]
+                and name.lower() not in seen and not raw.startswith((b"MZ", b"\x7fELF", b"#!")),
+                "save record")
+        seen.add(name.lower())
+        rows.append((parts, raw))
+    require(not seen.intersection(parents(seen)), "save conflict")
+    return rows
+
+
+def save_restore(root, data):
+    rows = save_entries(data)
+    # Create real directories before Wine can map known folders elsewhere.
+    for path in ("Saved Games", "Documents/My Games", "AppData/LocalLow"):
+        os.close(save_path(root, path.split("/"), True))
+    for parts, raw in rows:
+        parent = save_path(root, parts[:-1], True)
+        try:
+            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=parent)
+            with os.fdopen(fd, "wb") as out:
+                out.write(raw)
+        finally:
+            os.close(parent)
+
+
+def save_capture(root):
+    data = bytearray()
+    visited = 0
+
+    def walk(parent, prefix):
+        nonlocal visited
+        names = []
+        with os.scandir(parent) as items:
+            for item in items:
+                visited += 1
+                require(visited <= 4096, "save directory limit")
+                if save_part(item.name):
+                    names.append(item.name)
+        for name in sorted(names):
+            path = prefix + "/" + name
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if prefix == "AppData/Local":
+                if stat.S_ISDIR(info.st_mode):
+                    for leaf in ("SaveGames", "Config"):
+                        visit(path + "/Saved/" + leaf)
+                continue
+            require(path.count("/") < 12, "save depth")
+            if stat.S_ISDIR(info.st_mode):
+                visit(path)
+                continue
+            if "." not in name or name.rpartition(".")[2].lower() not in SAVE_EXT:
+                continue
+            key = path.encode("utf8")
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                    and len(key) <= 512 and len(data) + 6 + len(key) + info.st_size <= SAVE_MAX,
+                    "save file")
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            with os.fdopen(fd, "rb") as source:
+                require(stamp(info) == stamp(os.fstat(fd)), "save identity")
+                raw = source.read(info.st_size + 1)
+                require(len(raw) == info.st_size and stamp(info) == stamp(os.fstat(fd)), "save changed")
+            data.extend(len(key).to_bytes(2, "little") + len(raw).to_bytes(4, "little") + key + raw)
+
+    def visit(path):
+        try:
+            fd = save_path(root, path.split("/"))
+        except FileNotFoundError:
+            return
+        try:
+            walk(fd, path)
+        finally:
+            os.close(fd)
+
+    for path in (*SAVE_ROOTS, "AppData/Local"):
+        visit(path)
+    save_entries(bytes(data))
+    return bytes(data)
+
+
+def save_digest(data):
+    out = subprocess.check_output([SUM], input=data, env={"LC_ALL": "C"})
+    require(re.fullmatch(b"[0-9a-f]{64}  -\n", out), "save checksum")
+    return bytes.fromhex(out[:64].decode("ascii"))
+
+
+def save_exchange(root, fd, phase):
+    head = os.pread(fd, 72, 0)
+    require(len(head) == 72 and head[:4] == b"CWI1" and re.fullmatch(b"[0-9a-f]{32}", head[4:36]),
+            "save input")
+    size = int.from_bytes(head[36:40], "little")
+    require(size <= SAVE_MAX, "save capacity")
+    if phase == "restore":
+        data = os.pread(fd, size, 72)
+        require(len(data) == size and save_digest(data) == head[40:], "save input digest")
+        save_restore(root, data)
+    else:
+        require(phase == "capture", "save phase")
+        data = save_capture(root)
+        # Publish the success marker last. An interrupted write is never input.
+        require(os.pwrite(fd, data, 72) == len(data), "save body")
+        os.fsync(fd)
+        out = b"CWO1" + head[4:36] + len(data).to_bytes(4, "little") + save_digest(data)
+        require(os.pwrite(fd, out, 0) == len(out), "save completion")
+        os.fsync(fd)
+
+
 def main(phase):
-    require(phase in ("stage", "dispatch") and sys.platform == "linux" and sys.flags.isolated
+    require(phase in ("stage", "dispatch", "restore", "capture") and sys.platform == "linux" and sys.flags.isolated
             and sys.flags.no_site and sys.dont_write_bytecode
             and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 65534 and not os.getgroups(),
             "expected unprivileged Ready guest")
@@ -335,6 +500,18 @@ def main(phase):
             and os.environ.get("HOME") == state + "/home" and os.environ.get("PATH") == "/usr/bin:/bin"
             and os.environ.get("LD_LIBRARY_PATH") == f"{unix}:{state}/addon/usr/lib:{kit}/arm-libs:/usr/lib",
             "wrong UMU interpreter or environment")
+    if phase in ("restore", "capture"):
+        pfx = kit + "/files/share/default_pfx_arm64"
+        user = pfx + "/drive_c/users/steamuser"
+        require(os.path.realpath(state + "/compat/pfx") == pfx and os.path.realpath(user) == user
+                and stat.S_ISBLK(os.fstat(6).st_mode) and os.path.samestat(os.fstat(6), os.stat("/dev/vdb")),
+                "private profile")
+        root = save_dir(None, user)
+        try:
+            save_exchange(root, 6, phase)
+        finally:
+            os.close(root)
+        return
     cwd, command = application(kit, phase == "stage")
     if phase == "stage":
         return

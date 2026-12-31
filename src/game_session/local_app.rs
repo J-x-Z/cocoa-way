@@ -9,10 +9,19 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 
+#[path = "saves.rs"]
+pub(super) mod saves;
+#[allow(unused_imports)] // Panel and CLI map these without exposing filenames.
+pub(crate) use saves::{
+    UNAVAILABLE as SAVES_UNAVAILABLE, UNREADABLE as SAVES_UNREADABLE,
+    NOT_SAVED as SAVES_FAILED, EMPTY as SAVES_EMPTY,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Stats {
     pub(crate) dx12: bool,
     pub(crate) continuous: bool,
+    pub(crate) local_saves: bool,
     pub(crate) gpu_frames: u64,
     pub(crate) presented_frames: u64,
     pub(crate) pointer_protocols_advertised: bool,
@@ -282,6 +291,27 @@ pub(crate) struct PreparedLocal {
 }
 
 impl PreparedLocal {
+    // Only the current review may opt in. No setting, catalog entry or
+    // remembered selection can turn a temporary launch into a saved one.
+    pub(crate) fn with_local_saves(mut self) -> io::Result<Self> {
+        let key = self.package.save_key.ok_or_else(|| io::Error::other(saves::UNAVAILABLE))?;
+        let root = &mut self.runtime.root;
+        if root.saves.is_some() || !matches!(self.route, Route::Session | Route::X86)
+            || !crate::game_preview::library::local_saves_available(
+                &root.path, self.dx12, self.route == Route::X86,
+            )
+        {
+            return Err(io::Error::other(saves::UNAVAILABLE));
+        }
+        let ready = self.command.get_current_dir().and_then(Path::parent).ok_or_else(invalid)?;
+        storage(ready, 3 * saves::DEVICE_SIZE)?;
+        let transfer = saves::Transfer::prepare(&root.path, ready, key)
+            .map_err(|_| io::Error::other(saves::UNREADABLE))?;
+        self.command.arg("--local-saves-v1").arg(transfer.nonce());
+        root.saves = Some(transfer);
+        Ok(self)
+    }
+
     pub(crate) fn start(self, panel_stages: bool) -> io::Result<(GameSession, ChildStdout)> {
         let (mut session, stream) = GameSession::spawn_leased(
             self.lease,
@@ -309,6 +339,21 @@ impl GameSession {
     ) -> io::Result<(Self, ChildStdout)> {
         let x86 = windows_payload::is_x86_exe(exe)?;
         Self::prepare_local_mode(dx12, continuous, x86, exe, assets, argv, selected, || true, |_| {})?
+            .start(false)
+    }
+
+    #[allow(dead_code)] // Explicit foreground CLI option, never a remembered default.
+    pub(crate) fn start_local_mode_with_saves(
+        dx12: bool,
+        continuous: bool,
+        exe: &Path,
+        assets: &[PathBuf],
+        argv: &[String],
+        selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
+    ) -> io::Result<(Self, ChildStdout)> {
+        let x86 = windows_payload::is_x86_exe(exe)?;
+        Self::prepare_local_mode(dx12, continuous, x86, exe, assets, argv, selected, || true, |_| {})?
+            .with_local_saves()?
             .start(false)
     }
 
@@ -379,7 +424,7 @@ impl GameSession {
         let dir = bin.parent().ok_or_else(invalid)?;
         let lease = PreviewLease::acquire(dir)?;
         let runtime = super::library::Lease::acquire(dir)?;
-        let discover = |api| route.runner(&runtime.root, api);
+        let discover = |api| route.runner(&runtime.root.path, api);
         let runner = discover(dx12)
             .ok_or_else(|| io::Error::other(if route == Route::X86 {
                 "Missing or invalid 32-bit DX11 runtime. Select a matching library built with --include-wow64."
@@ -430,15 +475,21 @@ impl GameSession {
         if !matches!(self.game, Game::LocalApp(_)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, BAD));
         }
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
         // No other thread reaps this child, so its pid cannot be reassigned.
-        if unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) } < 0 {
+        if self.child.try_wait()?.is_none()
+            && unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) } < 0
+        {
             let error = io::Error::last_os_error();
             if self.child.try_wait()?.is_none() {
                 return Err(error);
             }
+        }
+        // A panel stop can race a clean exit whose receipt is still queued.
+        // Keep validating that receipt, but revoke permission to publish.
+        if let Some((_, library)) = &mut self.local
+            && let Some(transfer) = &mut library.root.saves
+        {
+            transfer.revoke();
         }
         Ok(())
     }
@@ -466,7 +517,7 @@ pub(crate) const SPACE_REQUIRED: &str =
 pub(super) fn finish(
     dx12: bool,
     route: Route,
-    bin: &Path,
+    library: &super::library::LeasedRoot,
     digest: &str,
     status: Option<i32>,
     bytes: &[u8],
@@ -511,7 +562,7 @@ pub(super) fn finish(
         return Err(invalid());
     }
     let run = end["run"].as_str().ok_or_else(invalid)?;
-    let runner = route.runner(bin, dx12)
+    let runner = route.runner(&library.path, dx12)
         .ok_or_else(invalid)?;
     let root = runner.parent().and_then(Path::parent).ok_or_else(invalid)?;
     fte::persisted(root, run, bytes)?;
@@ -546,6 +597,9 @@ pub(super) fn finish(
     }
     if end["provider_valid"] != true {
         return Err(io::Error::other(preflight_failure(&end)));
+    }
+    if library.saves.is_some() && end["local_save_failure"] == true {
+        return Err(io::Error::other(SAVES_FAILED));
     }
     if continuous {
         match end["host_status"].as_u64() {
@@ -582,7 +636,13 @@ pub(super) fn finish(
         };
         return Err(io::Error::other(why));
     }
-    summary(&end, dx12, continuous)
+    let mut stats = summary(&end, dx12, continuous)?;
+    if let Some(transfer) = &library.saves {
+        storage(root, 2 * saves::DEVICE_SIZE)?;
+        transfer.commit()?;
+        stats.local_saves = true;
+    }
+    Ok(stats)
 }
 
 fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<Stats> {
@@ -642,6 +702,7 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
     Ok(Stats {
         dx12,
         continuous,
+        local_saves: false,
         gpu_frames,
         presented_frames,
         shared: SharedFrames::read(end, unique)?,

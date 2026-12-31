@@ -60,14 +60,15 @@ html[lang=en] .zh,html:not([lang=en]) .en{display:none}
 <li><b>Godot：</b>如有外置资源包，请添加同目录的 <code>.pck</code>，选“使用 Godot 资源包”。只有支持相应后端的导出才选 + DX12。并行加载部分关卡可能停住，见下方说明。</li>
 <li>标题栏提示后按 <kbd>F8</kbd> 锁定鼠标，<kbd>Esc</kbd> 或切走窗口释放。手柄在游戏窗口的“手柄”菜单中连接，失焦断开。长会话支持声音输出；在“显示”菜单切换全屏。</li>
 </ul>
-<aside><b>临时、离线、不存档。</b>程序在 ARM Linux 中通过 FEX 和 Proton 运行。DX11 使用 DXVK，DX12 使用 VKD3D-Proton，经 Vulkan/Venus 和 Metal 显示。退出会丢弃客体更改。“保留上次选择”只保留本次打开期间的选择，不保留游戏进度。联网、反作弊和 Steam 登录不是本预览路径。</aside>
+<p><b>需要存档？</b>每次启动时选择<b>长会话 · 本地存档</b>。正常退出后，受支持的存档保存在当前运行库的 <code>Local Saves</code> 中。下次请选择同一位置的 EXE 和相同的资源文件。移动或更新文件可能会切换到新存档。仅记住文件选择不会保存进度。</p>
+<aside><b>默认临时、离线。</b>这里在 ARM Linux 中通过 FEX 和 Proton 运行程序，不是完整 Windows。存档仅支持部分格式和目录，例如 Saved Games、Documents/My Games、LocalLow 和 Godot 用户数据（含目录信息共 8 MiB、最多 512 个文件）。不保存安装、账号或整个磁盘，不适用于 Steam 登录和联网游戏。</aside>
 </section>
 <section id="vm">
 <h2><span>03</span>创建和管理持久虚拟机</h2>
 <ol>
 <li>菜单栏 → <b>虚拟机</b> → <b>管理虚拟机…</b> → <b>新建虚拟机</b>。第一次建议选择支持 ARM64 UEFI 的 Linux 安装映像。macOS 需要匹配的 IPSW。请选择与客体架构一致的镜像，x64 ISO 不是 ARM64 安装盘。</li>
 <li>在预览版目录之外选择空间充足的存放位置，检查 CPU、内存和磁盘容量。需要联网时检查网络选项；共享 NAT 不是 VPN 绕行。点击“创建并启动”，按系统安装界面完成安装。只操作新建的虚拟磁盘。</li>
-<li>完成后从磁盘启动。可暂停、恢复、关机。正常关机并等待停止，再更改本机新建的 Linux 或 Windows 虚拟机的“更多 → 编辑 CPU 和内存”。导入、状态不明或 macOS 虚拟机不提供此操作。</li>
+<li>完成后从磁盘启动。可暂停、恢复、关机。本机新建的 Linux 或 Windows 虚拟机停止后，可用“更多 → 编辑 CPU 和内存”。若启动失败，请等待进程退出、磁盘检查通过后再调整资源并重试。导入、状态不明或 macOS 虚拟机不提供此操作。</li>
 </ol>
 <p><b>Windows 系统安装另有要求：</b>面板路径需要 Homebrew 的 QEMU 和匹配的 EDK2 固件。部分 Windows 11 介质需要当前配置不具备的 TPM 2.0 或安全启动。已装好的 Windows ARM64 可以在“更多”里选择诊断工具盘，执行 <code>Graphics.cmd</code> 查看适配器。本地游戏加速不等于 Windows 虚拟机安装了硬件驱动。</p>
 </section>
@@ -115,14 +116,15 @@ cd "$HOME/.local/bin"
 <li><b>Godot:</b> add the sibling <code>.pck</code> explicitly and choose <b>Use Godot pack</b>. Only select + DX12 for builds supporting it. Some parallel level loads stall.</li>
 <li>Press <kbd>F8</kbd> when prompted to lock the pointer. <kbd>Esc</kbd> or switching windows releases it. Connect a controller from the Gamepad menu; losing focus disconnects it. Long sessions support audio output. Use View for full screen.</li>
 </ul>
-<aside><b>Offline and temporary.</b> FEX and Proton run in ARM Linux. DX11 uses DXVK; DX12 uses VKD3D-Proton. Vulkan commands travel over Venus to a Metal backend. Guest changes are discarded on exit. Remembering a selection is not a saved game. This is not a Steam login, anti-cheat or network gaming environment.</aside>
+<p><b>Need to keep progress?</b> Choose <b>Long session with local saves</b> for each run. Supported files are stored in <code>Local Saves</code> in the current runtime library on clean exit. Reopen the same EXE at the same location with the same data. Moving or updating files can select a new slot. Remembering a selection does not save progress.</p>
+<aside><b>Offline and temporary by default.</b> FEX and Proton run in ARM Linux, not Windows. Only selected formats in Saved Games, Documents/My Games, LocalLow and Godot user data are supported (8 MiB including metadata, at most 512 files). Installs, accounts and the disk are not saved. This is not a Steam login or network gaming environment.</aside>
 </section>
 <section id="manage">
 <h2><span>03</span>Manage a persistent machine</h2>
 <ol>
 <li>Choose <b>Virtual Machines → Manage Virtual Machines… → New Virtual Machine</b>. Start with an ARM64 UEFI Linux installer. Match your image to the guest architecture. A macOS guest needs a compatible restore IPSW.</li>
 <li>Choose storage outside the preview folder and review CPU, memory, disk and network settings. Shared NAT does not guarantee bypassing a VPN. Choose <b>Create &amp; Start</b>. Install only to the new virtual disk.</li>
-<li>Boot from disk after setup. You can pause, resume and shut down. Once a locally created Linux or Windows VM has stopped cleanly, use <b>More → Edit CPU &amp; Memory</b>. The editor excludes imported, uncertain and macOS machines.</li>
+<li>Boot from disk after setup. You can pause, resume and shut down. When a locally created Linux or Windows VM stops, use <b>More → Edit CPU &amp; Memory</b>. After a failed start, wait for the process to exit and disk checks to pass before editing and retrying. The editor excludes imported, uncertain and macOS machines.</li>
 </ol>
 <p>Windows VM profiles require Homebrew QEMU and matching EDK2 firmware. Some Windows 11 media need TPM 2.0 or Secure Boot not provided here. For an installed ARM64 Windows guest, attach the included diagnostics disc from More and run <code>Graphics.cmd</code>. This does not install an accelerated driver.</p>
 </section>

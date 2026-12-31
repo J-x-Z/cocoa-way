@@ -181,6 +181,7 @@ fn session_stats(dx12: bool) -> crate::game_session::local_app::Stats {
     crate::game_session::local_app::Stats {
         dx12,
         continuous: true,
+        local_saves: false,
         gpu_frames: 2,
         presented_frames: 1,
         pointer_protocols_advertised: true,
@@ -563,6 +564,11 @@ fn local_app_keeps_only_explicit_files_and_literal_arguments() {
     }
     let mut app = SelectedApp::open(exe.clone()).unwrap();
     assert!(app.unchanged() && app.assets().len() == 0 && app.argv.is_empty());
+    assert!(!app.local_saves);
+    app.local_saves = true;
+    let replay = app.review(LocalMode::X86).reopen().unwrap();
+    assert!(!replay.local_saves);
+    app.local_saves = false;
     symlink(root.join("maps"), root.join("alias")).unwrap();
     for bad in [exe.clone(), root.join("alias/level 1.dat"), root.join("maps/../config.ini"),
         root.join("maps"), root.with_extension("other").join("config.ini")]
@@ -835,9 +841,8 @@ fn prepare(folder: &Path, id: ProfileId) -> io::Result<[u64; 2]> {
     ])
 }
 
-#[test]
-fn stopped_resources_require_a_clean_reaped_row() {
-    let (_dir, index, draft, limits) = fixture();
+fn resources_fixture() -> (tempfile::TempDir, Owner, Entry) {
+    let (dir, index, draft, limits) = fixture();
     let vm = library::create(&index, draft, &limits, prepare).unwrap();
     let mut owner = Owner {
         helper: Helper(index.with_extension("missing-helper")),
@@ -850,6 +855,12 @@ fn stopped_resources_require_a_clean_reaped_row() {
         view: View { limits: Some(limits), ..View::default() },
     };
     owner.scan_catalog().unwrap();
+    (dir, owner, vm)
+}
+
+#[test]
+fn stopped_resources_require_a_clean_reaped_row() {
+    let (_dir, mut owner, vm) = resources_fixture();
     let row = &mut owner.view.rows[0];
     assert!(row.can_edit_resources());
     for state in [State::Starting, State::Running, State::Paused, State::Stopping, State::Failed] {
@@ -857,10 +868,62 @@ fn stopped_resources_require_a_clean_reaped_row() {
         assert!(!row.can_edit_resources());
     }
     row.state = State::Stopped;
+    row.issue = Some("inspection failed".into());
+    assert!(!row.can_edit_resources());
+    row.issue = None;
     row.busy = true;
     assert!(!row.can_edit_resources());
     row.busy = false;
     row.generation = Some(1);
+    assert!(!row.can_edit_resources());
+    let request = Request::SetResources(vm, Resources { cpus: 4, memory_mib: 4096 });
+    let error = owner.action(request, |_| {}).unwrap_err();
+    assert_eq!(error.to_string(), "The machine state changed. Reload and try again.");
+}
+
+#[test]
+fn stopped_resources_recover_after_a_verified_failure() {
+    let (_dir, mut owner, vm) = resources_fixture();
+    owner.installer_failure = Some((vm.clone(), "launch failed".into()));
+    owner.scan_catalog().unwrap();
+    let row = &mut owner.view.rows[0];
+    assert_eq!(row.state, State::Failed);
+    assert!(row.attention_required() && row.can_edit_resources());
+    row.generation = Some(1);
+    assert!(!row.can_edit_resources());
+    row.generation = None;
+    row.shutdown_requested = true;
+    assert!(!row.can_edit_resources());
+    row.shutdown_requested = false;
+    row.owned = false;
+    assert!(!row.can_edit_resources());
+
+    let lease = File::open(vm.bundle.join("MachineID.bin")).unwrap();
+    lease.try_lock().unwrap();
+    row.inspect_after_exit();
+    assert!(row.owned && row.busy && !row.can_edit_resources());
+    lease.unlock().unwrap();
+    row.inspect_after_exit();
+    assert!(row.can_edit_resources());
+    assert_eq!(row.issue.as_deref(), Some("launch failed"));
+    let values = Resources { cpus: 4, memory_mib: 4096 };
+    Library::set_resources(&owner.index, &row.entry, values, owner.view.limits.as_ref().unwrap()).unwrap();
+    owner.scan_catalog().unwrap();
+    let updated = &owner.view.rows[0];
+    assert_eq!((updated.entry.spec.cpus, updated.entry.spec.memory_mib), (4, 4096));
+    assert_eq!(updated.state, State::Stopped);
+    assert!(!updated.active());
+}
+
+#[test]
+fn stopped_resources_discard_stale_inspection_after_exit() {
+    let (_dir, mut owner, vm) = resources_fixture();
+    let row = &mut owner.view.rows[0];
+    row.state = State::Failed;
+    row.issue = Some("disconnected".into());
+    fs::write(vm.bundle.join("MachineID.bin"), "changed").unwrap();
+    row.inspect_after_exit();
+    assert!(!row.owned && row.allocated.is_none() && !row.can_install);
     assert!(!row.can_edit_resources());
     let request = Request::SetResources(vm, Resources { cpus: 4, memory_mib: 4096 });
     let error = owner.action(request, |_| {}).unwrap_err();
@@ -944,7 +1007,8 @@ fn stopped_resources_interruption_only_recognizes_the_two_exact_images() {
     let mut next = vm.clone();
     next.spec.cpus = 4;
     fs::write(&machine, serde_json::to_vec(&next.spec).unwrap()).unwrap();
-    assert!(load().inspect().is_err()); // not a valid partial commit
+    let partial = load();
+    assert!(partial.inspect().is_err() && !partial.editable_resources());
     next.spec.memory_mib = 4096;
     fs::write(&machine, serde_json::to_vec(&next.spec).unwrap()).unwrap();
     assert_eq!(load(), next);
@@ -2612,6 +2676,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         local_app_error: Some("private Windows app failure".into()),
         local_apps: [None, None],
         local_modes: Default::default(),
+        local_save_slots: Default::default(),
         dx12_opaque_root: false,
         x86: None,
         heaven: None,

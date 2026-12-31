@@ -116,6 +116,7 @@ mod tests {
             input: make(0),
             mapped: (1..=SLOTS).map(make).collect(),
             sha256: String::new(),
+            save_key: None,
             bytes: 1,
         };
         let rx = payload.controller_input().unwrap();

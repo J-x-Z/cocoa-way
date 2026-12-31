@@ -23,6 +23,7 @@ typedef struct {
     int mapped[CW_MAPPED_LIMIT];
     size_t mappedCount;
     const char *digest;
+    const char *saveNonce;
     pid_t parent;
     BOOL spawned, reaped, forced, panel;
 } Session;

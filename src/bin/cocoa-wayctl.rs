@@ -62,6 +62,7 @@ fn print_response(response: &ControlResponse) {
 
 struct AppLaunch<'a> {
     continuous: bool,
+    local_saves: bool,
     dx12: bool,
     exe: PathBuf,
     assets: Vec<PathBuf>,
@@ -70,9 +71,11 @@ struct AppLaunch<'a> {
 }
 
 fn application_args(args: &[String]) -> Result<AppLaunch<'_>, String> {
-    let usage = "Expected app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]";
+    let usage = "Expected app-run [--session [--local-saves]] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]";
     let continuous = args.first().is_some_and(|arg| arg == "--session");
     let args = &args[usize::from(continuous)..];
+    let local_saves = continuous && args.first().is_some_and(|arg| arg == "--local-saves");
+    let args = &args[usize::from(local_saves)..];
     let [api, exe, tail @ ..] = args else {
         return Err(usage.into());
     };
@@ -102,7 +105,7 @@ fn application_args(args: &[String]) -> Result<AppLaunch<'_>, String> {
         }
         rest = &rest[2..];
     }
-    Ok(AppLaunch { continuous, dx12, exe: PathBuf::from(exe), assets, folders, argv: rest })
+    Ok(AppLaunch { continuous, local_saves, dx12, exe: PathBuf::from(exe), assets, folders, argv: rest })
 }
 
 // app-run is a single foreground command. Forward Ctrl-C only while its
@@ -158,8 +161,14 @@ fn run() -> Result<ControlResponse, String> {
             let data = game_session::windows_payload::assets::select(
                 &app.exe, app.assets, &app.folders, usize::MAX, || true,
             ).map_err(|e| e.to_string())?;
-            game_session::GameSession::start_local_mode(
-                app.dx12, app.continuous, &app.exe, &data.files, app.argv, |name, meta| data.matches(name, meta),
+            let start = if app.local_saves {
+                game_session::GameSession::start_local_mode_with_saves
+            } else {
+                game_session::GameSession::start_local_mode
+            };
+            start(
+                app.dx12, app.continuous, &app.exe, &data.files, app.argv,
+                |name: &std::path::Path, meta: &std::fs::Metadata| data.matches(name, meta),
             )
         }.map_err(|e| e.to_string())?;
         let bytes = collect_app(&session, out);
@@ -364,7 +373,7 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
 fn print_help() {
     println!(
         "cocoa-wayctl [--json] [--socket PATH] [--limit N] COMMAND [ARGS...]\n\n\
-         Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching local APFS runtime without copying files)\n  app-preview (check matching runtimes and temporary storage; no launch or download)\n  app-run [--session] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Standalone x86 (32-bit) EXEs require --session dx11 and session.x86_dx11. Data only, 512 MiB total including EXE, no DLLs.\n  Trusted standalone x64 .exe and selected data (8 GiB total, 2047 additional files; 512 MiB after up to 64 read-only data snapshots). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline, temporary Linux VM with Proton; no saved changes. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
+         Local Windows app preview (optional, Apple silicon):\n  app-library use DIRECTORY | app-library reset (select a matching local APFS runtime without copying files)\n  app-preview (check matching runtimes and temporary storage; no launch or download)\n  app-run [--session [--local-saves]] dx11|dx12 EXE [--asset RELATIVE_FILE | --asset-dir SUBFOLDER]... [-- ARG...]\n  app-run --catalog heaven-4.0 INSTALL_DIRECTORY (original Windows Basic files, separate WoW64 runtime)\n  Standalone x86 (32-bit) EXEs require --session dx11 and session.x86_dx11. Data only, 512 MiB total including EXE, no DLLs.\n  Trusted standalone x64 .exe and selected data (8 GiB total, 2047 additional files; 512 MiB after up to 64 read-only data snapshots). Optional official x64 SDL beside the EXE: --asset SDL2.dll (2.32.10) or --asset SDL3.dll (3.4.22). No other DLLs. --asset-dir includes visible files recursively from a data subfolder beside the .exe. No host folder is mounted. Offline Linux VM with Proton. Temporary unless --session --local-saves is selected. This restores and keeps supported game saves inside the local runtime library after a clean exit, not a Windows installation or a full Wine prefix. Preview: silent, up to 78 seconds. --session: audio output, View > Enter Full Screen, optional Gamepad > Connect Gamepad in the focused window; run until exit or Ctrl-C; disk and startup limits still apply.\n\n\
          Optional local game preview (macOS arm64):\n  game-preview (offline entry check)\n  game-run sopwith play|qa [portable|q2|gamepad] (boots a diskless guest; portable by default; Escape ends play; qa uses synthetic input)\n  In gamepad play, focus the window: P cycles controllers, Return selects, 0 returns to keyboard only.\n  game-run sopwith play|qa windows (private Windows ARM copy; manual console start and shutdown even in qa)\n  game-run sopwith play windows-ready (prewarm the game window; interactive Windows console only)\n  game-run sopwith play|qa windows-direct (local console approval required even in scripted qa)\n  game-run sopwith qa windows --owner-console (developer TTY; inspect frame before each fixed QA action)\n  game-run sopwith qa proton (x64 D3D12 via Proton 11 in a temporary Linux guest; automatic 301-frame check)\n  game-run scene12 play linux-x64-umu (local x64 D3D12 workload via Proton 11 in a temporary offline Linux guest)\n  game-run librequake play|qa (temporary Linux guest; WASD, mouse, Space; quit via the game menu; qa uses a separate scripted viewer)\n  game-run librequake play|qa x64 (FTE for Windows via Proton 11, FEX and DXVK in a temporary offline Linux guest; click and move inside the game, F8 captures the mouse, Esc releases it, F10 quits)\n  game-run librequake qa audio (muted 48 kHz focus/transport check; separate local kit, no playback or capture)\n  game-run librequake qa x64-sustain (dedicated offline 92-step movement and frame pacing check)\n  game-run librequake qa x64-audio (x64 game and muted PCM lane; QA only, no playback or capture)\n\n\
          Offline commands (no VM startup or installation):\n  machine-plan [PROFILE] (install media, GUI-only read-only data ISO and device limits)\n  guest-desktops [DESKTOP [MODE [LAYOUT]]]\n  app-plan [FORMAT ARCH]\n  app-inspect FILE (local header only, up to 64 KiB)\n  app-inspect --directx FILE (local x64 or x86 PE import hint, no launch)\n  transport-plan [TARGET [PRESENTATION [PROVIDER]]] (omit arguments for options; vm lists Weston, PTY, Waypipe and HVF/Metal recipes only, never runs them)\n  acceleration-plan [WORKLOAD [MODE]] (game-pacing: offline host comparison, no game launch)\n  acceleration-check graphics|systems|surface|queue DIR (local content only)\n  acceleration-check graphics-d9 BUNDLE_DIR (D9 manifest and graphics SDK only)\n\n\
          Commands:\n  status\n  debug-snapshot\n  performance\n  clipboard\n  applications\n  sessions (compatibility alias)\n  running\n  displays\n  machines\n  images\n  volumes\n  runtimes\n  tasks\n  environment\n  features\n  diagnostics [APPLICATION]\n  logs APPLICATION\n  open-panel [applications|displays|machines|windows-apps|diagnostics]\n  check APPLICATION\n  launch APPLICATION\n  stop APPLICATION\n  display-create [NAME]\n  display-close NAME\n\n\
@@ -692,8 +701,15 @@ fn local_app_options_are_separate_from_guest_argv() {
     assert_eq!(app.argv, ["--help", "--json", "one two", "--asset-dir"]);
     let session = ["--session", "dx11", "test.exe", "--", "--session"].map(String::from);
     let app = application_args(&session).unwrap();
-    assert!(app.continuous && !app.dx12);
+    assert!(app.continuous && !app.local_saves && !app.dx12);
     assert_eq!(app.argv, ["--session"]);
+    let save = ["--session", "--local-saves", "dx12", "a.exe", "--", "--local-saves"].map(String::from);
+    let app = application_args(&save).unwrap();
+    assert!(app.continuous && app.local_saves && app.dx12);
+    assert_eq!(app.argv, ["--local-saves"]);
+    assert!(application_args(&save[1..]).is_err());
+    assert!(!application_args(&save[2..]).unwrap().local_saves);
+    assert!(application_args(&["--session", "--local-saves", "--local-saves", "dx11", "a.exe"].map(String::from)).is_err());
     assert!(application_args(&session[..1]).is_err());
     assert!(application_args(&["dx12", "test.exe", "--session"].map(String::from)).is_err());
     for args in [&["dx11"][..], &["dx12", "a.exe", "--asset-dir"], &["dx12", "a.exe", "--asset"],
@@ -717,6 +733,7 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
         let app = runtime_guide::app_preview(
             game_preview::library::Entries {
                 preview: [true, false], session: [false, true], dx12_opaque_root: true, x86: true, heaven: true,
+                save_slots: [false, true, true],
             },
             true, Some(Err(error)),
         );

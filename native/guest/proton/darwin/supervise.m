@@ -263,7 +263,9 @@ int supervise(Session *s, NSString *rt, NSString *dir, BOOL provider) {
     NSString *temp = [NSString stringWithFormat:@"TMPDIR=%@/tmp/", dir];
     char *env[] = {"LC_ALL=C", "PATH=/usr/bin:/bin", (char *)CW_PATH(home), (char *)CW_PATH(fixed),
                    (char *)CW_PATH(temp), (char *)CW_PATH(dyld), NULL};
-    char *args[] = {(char *)CW_PATH(exe), provider ? "provider" : "interactive", NULL};
+    BOOL saves = !provider && s->saveNonce;
+    char *args[] = {(char *)CW_PATH(exe), provider ? "provider" : "interactive",
+                    saves ? "--local-saves-v1" : NULL, saves ? (char *)s->saveNonce : NULL, NULL};
     int out = logfile(dir, provider ? @"provider.log" : @"events.log");
     int serial = logfile(dir, provider ? @"provider.serial" : @"serial.log");
     int lease = fcntl(s->lease, F_DUPFD_CLOEXEC, 10);

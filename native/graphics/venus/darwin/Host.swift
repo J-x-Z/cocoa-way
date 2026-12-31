@@ -76,7 +76,9 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
                 .appendingPathComponent("state/runs").path,
               cw_supervised(kit.path) == 1 else { throw HostFault.path }
         let mode = Array(CommandLine.arguments.dropFirst())
-        guard mode == ["provider"] || mode == ["interactive"] else { throw HostFault.path }
+        let saves = mode.count == 3 && mode[0] == "interactive" && mode[1] == "--local-saves-v1"
+            && mode[2].range(of: #"^[0-9a-f]{32}\z"#, options: .regularExpression) != nil
+        guard mode == ["provider"] || mode == ["interactive"] || saves else { throw HostFault.path }
         let profile = VenusGraphicsProfile.game
         if mode == ["provider"] {
             let gpu = try VenusVZProvider(profile: profile)
@@ -93,7 +95,7 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
             return
         }
 
-        // The only writable disk is the launcher's clone, in this run directory.
+        // The system disk is always the launcher's disposable clone.
         let root = rootURL
         let build = root.appendingPathComponent(".build/" + ns)
         let image = build.appendingPathComponent("root.ext4")
@@ -136,6 +138,26 @@ final class Observer: NSObject, VZVirtualMachineDelegate {
         config.bootLoader = loader
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:
             try VZDiskImageStorageDeviceAttachment(url: image, readOnly: false, cachingMode: .automatic, synchronizationMode: .full))]
+        if saves {
+            // Only a bounded, per-run exchange. No persistent file or writable
+            // host directory is ever mapped into the guest.
+            let state = kit.deletingLastPathComponent().appendingPathComponent("state")
+            let path = state.appendingPathComponent(".save-\(mode[2]).raw")
+            try owned(state, directory: true)
+            try owned(path, directory: false)
+            var info = stat()
+            guard lstat(path.path, &info) == 0, info.st_mode & 0o7777 == 0o600,
+                  info.st_size == 8 << 20, info.st_dev == receipt.clone_identity.device
+                else { throw HostFault.path }
+            let file = try FileHandle(forReadingFrom: path)
+            defer { try? file.close() }
+            guard try file.read(upToCount: 36) == Data(("CWI1" + mode[2]).utf8) else { throw HostFault.path }
+            let exchange = VZVirtioBlockDeviceConfiguration(attachment:
+                try VZDiskImageStorageDeviceAttachment(url: path, readOnly: false, cachingMode: .automatic, synchronizationMode: .full))
+            exchange.blockDeviceIdentifier = "cw-saves-v1"
+            config.storageDevices.append(exchange)
+            loader.commandLine += " cw.saves=v1"
+        }
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         let share = VZVirtioFileSystemDeviceConfiguration(tag: "g0host")
         share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: runtime.appendingPathComponent("guest-inputs"), readOnly: true))

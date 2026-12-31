@@ -450,7 +450,7 @@ chinese_catalog! {
     "Free space needed: {size} GiB (disk + 1 GiB)." => "创建时至少需要 {size} GiB 可用空间（磁盘容量 + 1 GiB）。",
     "Check the name and resource limits." => "请检查虚拟机名称和资源配置。",
     "Quit Cocoa-Way?" => "退出 Cocoa-Way？",
-    "Quitting stops the preview and all virtual machines, including paused ones. Local app preview changes are discarded. Other unsaved changes may be lost." => "退出将停止预览和所有虚拟机，包括已暂停的虚拟机。本地应用预览中的更改不会保留，其他未保存的更改也可能丢失。",
+    "Quitting stops the preview and all virtual machines, including paused ones. To keep local saves, exit the game first. Unsaved changes may be lost." => "退出将停止预览和所有虚拟机，包括已暂停的虚拟机。若需保留本地存档，请先在游戏中正常退出。未保存的更改可能丢失。",
     "All virtual machines will stop, including paused machines. Unsaved changes may be lost." => "所有虚拟机都将停止，包括已暂停的虚拟机。未保存的更改可能会丢失。",
     "Virtualization helper missing. Install the complete Cocoa-Way app." => "缺少虚拟化辅助程序。请安装完整的 Cocoa-Way 应用。",
     "Virtual machines require macOS 13 or later." => "虚拟机需要 macOS 13 或更高版本。",

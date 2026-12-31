@@ -583,7 +583,7 @@ fn confirm_quit_preview(mtm: MainThreadMarker) -> bool {
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(&tr("Quit Cocoa-Way?")));
         alert.setInformativeText(&NSString::from_str(&tr(
-            "Quitting stops the preview and all virtual machines, including paused ones. Local app preview changes are discarded. Other unsaved changes may be lost.",
+            "Quitting stops the preview and all virtual machines, including paused ones. To keep local saves, exit the game first. Unsaved changes may be lost.",
         )));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
         alert.addButtonWithTitle(&NSString::from_str(&tr("Quit Cocoa-Way")));

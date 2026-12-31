@@ -188,9 +188,24 @@ impl Row {
         self.generation.is_some()
     }
     pub fn can_edit_resources(&self) -> bool {
-        self.state == State::Stopped && !self.active() && !self.busy
-            && !self.attention_required() && self.owned && self.allocated.is_some()
-            && self.entry.editable_resources()
+        // On a verified, idle Failed row the issue belongs to the last run.
+        // An inspection failure never carries an allocation or ownership.
+        !self.active() && !self.busy && !self.shutdown_requested
+            && self.owned && self.allocated.is_some() && self.entry.editable_resources()
+            && matches!((self.state, &self.issue), (State::Stopped, None) | (State::Failed, Some(_)))
+    }
+
+    fn inspect_after_exit(&mut self) {
+        // Never reuse the pre-boot inspection when the bundle disappeared or changed.
+        let inspection = self.entry.inspect();
+        let info = inspection.as_ref().ok();
+        self.allocated = info.map(|i| i.allocated);
+        self.owned = info.is_some_and(|i| i.owned);
+        self.busy = info.is_some_and(|i| i.busy);
+        self.can_install = info.is_some_and(|i| i.can_install);
+        if let Err(error) = inspection {
+            self.issue.get_or_insert_with(|| error.to_string());
+        }
     }
     fn can_choose_boot(&self) -> bool {
         // Failed is an idle recovery state only after the child has been reaped.
@@ -262,6 +277,14 @@ pub(crate) struct LocalMode {
 
 impl LocalMode {
     pub(crate) const X86: Self = Self { dx12: false, continuous: true, x86: true };
+
+    pub(crate) fn supports_saves(self, slots: [bool; 3]) -> bool {
+        self.continuous && if self.x86 {
+            !self.dx12 && slots[2]
+        } else {
+            slots[usize::from(self.dx12)]
+        }
+    }
 
     fn installed(self) -> bool {
         use crate::game_preview::{AppRoute, library};
@@ -366,6 +389,7 @@ pub(crate) struct View {
     // Each API has two independent kits and one last result, never the selection.
     pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
     pub local_modes: [LocalModes; 2],
+    pub local_save_slots: [bool; 3],
     pub dx12_opaque_root: bool,
     pub x86: Option<Preview<crate::game_session::local_app::Stats>>,
     pub heaven: Option<Preview<crate::game_session::local_app::Stats>>,
@@ -439,6 +463,7 @@ impl View {
         if replaced || selected != self.app_library_selected || id != self.app_library_id {
             self.local_apps = [None, None];
             self.local_modes = Default::default();
+            self.local_save_slots = Default::default();
             self.dx12_opaque_root = false;
             self.local_app_error = None;
             self.x86 = None;
@@ -758,6 +783,7 @@ impl View {
                 {
                     state = Preview::Finished(stats).summary();
                 }
+                state["local_saves_available"] = json!(mode.supports_saves(self.local_save_slots));
                 state
             };
             for (index, modes) in self.local_modes.iter().enumerate() {
@@ -954,6 +980,7 @@ impl Owner {
         let selection = library::selection();
         let entries = library::Entries::scan(selection.root.as_deref());
         self.view.update_app_library(&selection, replaced);
+        self.view.local_save_slots = entries.save_slots;
         self.view.dx12_opaque_root = entries.dx12_opaque_root;
         self.view.set_x86(entries.x86);
         self.view.set_heaven(entries.heaven);
@@ -1333,6 +1360,9 @@ impl Owner {
                     return Err(invalid("The machine state changed. Reload and try again."));
                 }
                 let limits = self.helper.probe()?;
+                if crate::lifecycle_producers::GLOBAL.closing() {
+                    return Err(invalid("The machine state changed. Reload and try again."));
+                }
                 Library::set_resources(&self.index, &entry, resources, &limits)?;
             }
             Request::Forget(entry) => {
@@ -1417,6 +1447,8 @@ impl Owner {
             None => {
                 let mut s = self.sessions.remove(&id).unwrap();
                 let result = s.child.finish(Instant::now() + Duration::from_secs(3));
+                // On timeout Process::drop still has to terminate and reap the helper.
+                drop(s.child);
                 let failure = if s.state == State::Stopped && result.is_ok() {
                     None
                 } else {
@@ -1446,11 +1478,7 @@ impl Owner {
                     row.install_percent = None;
                     row.saved_installer_failed = failure.is_some() && s.starting_installer;
                     row.issue = failure;
-                    if let Ok(info) = row.entry.inspect() {
-                        row.allocated = Some(info.allocated);
-                        row.can_install = info.can_install;
-                        row.busy = info.busy;
-                    }
+                    row.inspect_after_exit();
                 }
             }
         }
@@ -1675,11 +1703,14 @@ pub(crate) const HEAVEN_MISMATCH: &str =
 // The launcher also returns arbitrary I/O errors. Only publish fixed UI text
 // for an exact known diagnostic, never a substring or the original error.
 fn app_start_failure(error: &io::Error) -> &'static str {
+    use crate::game_session::local_app::{SAVES_UNAVAILABLE, SAVES_UNREADABLE};
     if error.kind() == io::ErrorKind::WouldBlock {
         return "The game preview is already running.";
     }
     match error.to_string().as_str() {
         "Missing or invalid local Proton preview runtime." => LOCAL_APP_UNAVAILABLE,
+        SAVES_UNAVAILABLE => SAVES_UNAVAILABLE,
+        SAVES_UNREADABLE => SAVES_UNREADABLE,
         "Missing or invalid 32-bit DX11 runtime. Select a matching library built with --include-wow64." => {
             LOCAL_APP_X86_UNAVAILABLE
         }
@@ -1721,7 +1752,10 @@ fn app_start_failure(error: &io::Error) -> &'static str {
 }
 
 fn app_failure(error: &io::Error) -> &'static str {
+    use crate::game_session::local_app::{SAVES_EMPTY, SAVES_FAILED};
     match error.to_string().as_str() {
+        SAVES_EMPTY => SAVES_EMPTY,
+        SAVES_FAILED => SAVES_FAILED,
         crate::game_session::local_app::SPACE_REQUIRED => {
             "Not enough free space on the app preview volume."
         }
@@ -1949,6 +1983,8 @@ impl LocalSelection {
 #[derive(Clone)]
 pub(crate) struct SelectedApp {
     exe: Arc<PickedFile>,
+    // A replay of the picker is a new decision. Never put this in AppReview.
+    pub(crate) local_saves: bool,
     // Keep the EXE open, not thousands of data descriptors. Check these stamps
     // both on reopen before launch and against the packer's own descriptors.
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
@@ -2054,6 +2090,7 @@ impl SelectedApp {
         }
         Some(Self {
             exe: Arc::new(PickedFile::open(path)?),
+            local_saves: false,
             assets: Default::default(),
             godot_pack: None,
             argv: Vec::new(),
@@ -2289,7 +2326,7 @@ impl SelectedApp {
             return Err(invalid(LOCAL_APP_SELECTION));
         }
         let assets: Vec<_> = self.assets.keys().cloned().collect();
-        GameSession::prepare_local_mode(
+        let prepared = GameSession::prepare_local_mode(
             mode.dx12,
             mode.continuous,
             mode.x86,
@@ -2299,8 +2336,13 @@ impl SelectedApp {
             |name, meta| self.matches_source(name, meta),
             active,
             report,
-        )
-        .map_err(|error| invalid(app_start_failure(&error)))
+        );
+        let prepared = if self.local_saves {
+            prepared.and_then(|app| app.with_local_saves())
+        } else {
+            prepared
+        };
+        prepared.map_err(|error| invalid(app_start_failure(&error)))
     }
 
     fn unchanged_while(&self, active: impl Fn() -> bool) -> bool {

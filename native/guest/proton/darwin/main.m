@@ -113,10 +113,13 @@ static int launch(Session *s, NSString *kit, NSString *dir, NSDictionary *manife
         end[@"host_status"] = @(status);
         end[@"owned_child_reaped"] = CW_BOOL(s->reaped);
         if (s->reaped) @autoreleasepool {
+            NSString *serial = readLog(CW_JOIN(dir, @"serial.log"));
             NSDictionary *proof = CWEvidence(readLog(CW_JOIN(dir, @"events.log")),
-                                            readLog(CW_JOIN(dir, @"serial.log")), guestHashes(manifest));
+                                            serial, guestHashes(manifest));
             [end addEntriesFromDictionary:proof];
             result = status ? 5 : [proof[@"evidence_valid"] boolValue] ? 0 : 6;
+            if (result && s->saveNonce && [serial containsString:@"CW_APP_FAIL local save transfer"])
+                end[@"local_save_failure"] = @YES;
         } else result = 5;
     }
     if (clone.st_ino) {
@@ -185,7 +188,12 @@ static int session(Session *s, NSString *kit, NSDictionary *begin, NSMutableDict
 int main(int argc, char **argv) {
     @autoreleasepool {
         umask(0077);
-        BOOL run = argc == 4 && !strcmp(argv[1], "run") && !strcmp(argv[2], "--" READY_PROFILE);
+        BOOL saves = NO;
+#if !CW_I386 || CW_I386_GENERAL
+        saves = argc == 6 && !strcmp(argv[4], "--local-saves-v1") &&
+            strlen(argv[5]) == 32 && strspn(argv[5], "0123456789abcdef") == 32;
+#endif
+        BOOL run = (argc == 4 || saves) && !strcmp(argv[1], "run") && !strcmp(argv[2], "--" READY_PROFILE);
         BOOL check = (argc == 2 || (argc == 3 && !strcmp(argv[2], "--full"))) && !strcmp(argv[1], "--check");
         BOOL status = argc==2 && !strcmp(argv[1], "status");
         if (!run && !check && !status) return 2;
@@ -205,6 +213,7 @@ int main(int argc, char **argv) {
         }
         if (nullfd != STDIN_FILENO) close(nullfd);
         Session s = {.payload=payload, .digest=run ? argv[3] : NULL, .lease=-1, .base=-1, .parent=getppid()};
+        if (saves) s.saveNonce = argv[5];
         NSString *kit = kitDirectory(&s);
         const char *panel = run ? getenv("CW_PANEL_STAGES") : NULL;
         s.panel = panel && !strcmp(panel, "1");

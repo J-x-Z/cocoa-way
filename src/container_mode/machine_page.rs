@@ -609,6 +609,9 @@ impl Cards<'_> {
             stats.gpu_frames
         );
         self.label(body, &counts, TextStyle::Caption);
+        if stats.local_saves {
+            self.label(body, app_text("Local saves verified", "已验证本地存档"), TextStyle::Caption);
+        }
         if let Some(rate) = stats.observed_cadence {
             self.label(body, &session_cadence(rate), TextStyle::Caption);
         }
@@ -1872,16 +1875,16 @@ fn x86_limits() -> &'static str {
 fn session_note(preview: bool, session: bool) -> &'static str {
     match (preview, session) {
         (false, true) => app_text(
-            "Long session in an offline Linux VM. Audio output and optional gamepad. Changes are discarded on exit.",
-            "离线 Linux 虚拟机长会话，支持音频输出和可选手柄，退出不保存。",
+            "Offline Linux session with audio and optional gamepad. Temporary by default.",
+            "离线 Linux 长会话，支持音频和可选手柄。默认不保留更改。",
         ),
         (true, false) => app_text(
             "Silent preview in an offline Linux VM, up to 78 seconds. Changes are discarded on exit.",
             "离线 Linux 虚拟机静音预览，最长约 78 秒，退出不保存。",
         ),
         _ => app_text(
-            "Offline Linux VM, not Windows. Changes are discarded on exit.\nPreview: silent, up to 78 s. Long session: audio output and optional gamepad.",
-            "离线 Linux 虚拟机，非原生 Windows，退出不保存。\n短预览静音，最长约 78 秒。长会话支持音频输出和可选手柄。",
+            "Offline Linux VM, not Windows. Temporary by default.\nPreview: silent, up to 78 s. Long session: audio output and optional gamepad.",
+            "离线 Linux 虚拟机，非原生 Windows，默认不保留更改。\n短预览静音，最长约 78 秒。长会话支持音频和可选手柄。",
         ),
     }
 }
@@ -2010,21 +2013,35 @@ fn app_import_note<'a>(
     note
 }
 
-fn app_mode_items(modes: &[machines::LocalMode], manual: bool) -> Vec<(Option<machines::LocalMode>, String)> {
-    let mut items = Vec::with_capacity(modes.len() + 1);
+fn app_mode_items(
+    modes: &[machines::LocalMode], manual: bool, slots: [bool; 3],
+) -> Vec<(Option<machines::LocalMode>, String, bool)> {
+    let mut items = Vec::with_capacity(2 * modes.len() + 1);
     if manual {
-        items.push((None, app_text("Choose a mode…", "选择运行模式…").to_owned()));
+        items.push((None, app_text("Choose a mode…", "选择运行模式…").to_owned(), false));
     }
     for &mode in modes {
         let api = app_api(mode);
-        items.push((Some(mode), format!("{api} · {}", app_mode_name(mode.continuous))));
+        items.push((Some(mode), format!("{api} · {}", app_mode_name(mode.continuous)), false));
+    }
+    // Keep detected and remembered indices on the original, temporary choices.
+    for &mode in modes {
+        if mode.supports_saves(slots) {
+            let label = app_text("Long session with local saves", "长会话 · 本地存档");
+            items.push((Some(mode), format!("{} · {label}", app_api(mode)), true));
+        }
     }
     items
 }
 
 fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
+    use crate::game_session::local_app::{SAVES_UNAVAILABLE, SAVES_UNREADABLE, SAVES_FAILED, SAVES_EMPTY};
     if crate::i18n::current_language() == Language::SimplifiedChinese {
         match error {
+            SAVES_UNAVAILABLE => return "当前运行库不支持本地存档。请更换运行库或选择普通长会话。".into(),
+            SAVES_UNREADABLE => return "无法读取存档，请检查运行库中的 Local Saves 及备份，或选择普通长会话。".into(),
+            SAVES_FAILED => return "存档导出失败，原存档已保留。请检查运行库中的 Local Saves。".into(),
+            SAVES_EMPTY => return "未找到受支持的存档文件，已有存档未更改。".into(),
             machines::LOCAL_APP_SELECTION => return "请选择本地 x64 或 x86 .exe 和普通数据文件。不能使用链接，选择后请勿更改文件。".into(),
             machines::LOCAL_APP_DATA => return "请选择 .exe 所在目录内的数据文件或非空子目录，最多 2,047 个不同文件。名称仅限 ASCII，不能包含链接、程序或替换用运行库。".into(),
             machines::LOCAL_APP_SIZE => return "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。".into(),
@@ -2276,6 +2293,7 @@ fn confirm_local_app(
     imports: ImportHints,
     modes: &[machines::LocalMode],
     dx12_opaque_root: bool,
+    save_slots: [bool; 3],
     available: impl Fn() -> bool,
     mtm: MainThreadMarker,
 ) -> Option<(machines::LocalMode, bool)> {
@@ -2289,8 +2307,14 @@ fn confirm_local_app(
         modes.iter().any(|m| m.continuous),
     );
     let intro = format!("{:?}\n{hint}", app.exe().file_name()?);
-    let items = app_mode_items(modes, preferred.is_none());
-    let labels: Vec<_> = items.iter().map(|(_, text)| text.as_str()).collect();
+    let items = app_mode_items(modes, preferred.is_none(), save_slots);
+    let labels: Vec<_> = items.iter().map(|(_, text, _)| text.as_str()).collect();
+    let save_note = if items.iter().any(|item| item.2) {
+        app_text("\nLocal saves: restore supported files and keep them in this library on clean exit (up to 8 MiB).",
+                 "\n选择本地存档时，从当前运行库恢复支持的文件，在正常退出后保存（最多 8 MiB）。")
+    } else {
+        ""
+    };
     let mut selected = preferred.unwrap_or(0);
     let mut needs_mode = false;
     let (mut args, mut selected_pack) = app.review_arguments();
@@ -2301,7 +2325,7 @@ fn confirm_local_app(
     while available() {
         let note = app_import_note(imports, app.assets().map(PathBuf::as_path), dx12_opaque_root);
         let gap = if note.is_empty() { "\n\n" } else { "\n" };
-        let details = format!("{intro}{note}{gap}{limits}");
+        let details = format!("{intro}{note}{gap}{limits}{save_note}");
         let count = app.assets().len();
         let list_height = if count > 4 { 120. } else { 62. };
         let fields = if count == 0 { 86. } else { 118. + list_height };
@@ -2419,7 +2443,10 @@ fn confirm_local_app(
         }
         match reply {
             1001 => match app.approve_arguments(&args, choice, mode?) {
-                Ok(()) => return mode.filter(|_| available()).map(|m| (m, keep)),
+                Ok(()) => {
+                    app.local_saves = items.get(selected)?.2;
+                    return mode.filter(|_| available()).map(|m| (m, keep));
+                }
                 Err(error) => show_error_alert(&machine_error(error)),
             },
             1002 => {
@@ -2534,10 +2561,10 @@ fn choose_heaven() {
 fn choose_local_app(reuse: bool) {
     // Every modal loop can deliver shutdown, navigation and worker events.
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let (installed, has_x86, dx12_opaque_root) = {
-        let view = machines::snapshot();
-        (view.local_modes, view.x86.is_some(), view.local_modes[1].session && view.dx12_opaque_root)
-    };
+    let view = machines::snapshot();
+    let (installed, has_x86, save_slots) = (view.local_modes, view.x86.is_some(), view.local_save_slots);
+    let library_id = view.app_library_id;
+    let dx12_opaque_root = view.local_modes[1].session && view.dx12_opaque_root;
     let x64 = app_modes(installed);
     if x64.is_empty() && !has_x86 {
         return;
@@ -2548,6 +2575,8 @@ fn choose_local_app(reuse: bool) {
             && panel_is_visible()
             && *SELECTED_NAV.lock().unwrap() == NAV_WINDOWS_APPS
             && current.local_modes == installed
+            && current.app_library_id == library_id
+            && current.local_save_slots == save_slots
             && current.x86.is_some() == has_x86
             && (!has_x86 || current.can_pick_app(machines::LocalMode::X86))
             && x64.iter().all(|&mode| current.can_pick_app(mode))
@@ -2590,7 +2619,7 @@ fn choose_local_app(reuse: bool) {
                 return None;
             }
             let (mode, keep) = confirm_local_app(
-                app, previous_mode, imports, modes, dx12_opaque_root, available, mtm,
+                app, previous_mode, imports, modes, dx12_opaque_root, save_slots, available, mtm,
             )?;
             LAST_APP.with(|last| last.replace(keep.then(|| app.review(mode))));
             Some(mode)
@@ -3252,8 +3281,10 @@ mod setup_tests {
             assert_eq!(modes, &[LocalMode::X86]);
             assert_eq!(app_mode_hint(imports.graphics, modes).0, Some(0));
             assert_eq!(app_mode_hint(Graphics::Dx12, modes).0, None);
-            let items = app_mode_items(modes, false);
+            let items = app_mode_items(modes, false, [true, true, false]);
             assert_eq!(items.len(), 1);
+            let opt_in = app_mode_items(modes, false, [false, false, true]);
+            assert!(!opt_in[0].2 && opt_in[1].2);
             assert!(items[0].1.contains(X86_API));
         }
         assert_eq!(modes_for_exe(&x64, false, imports), Err(machines::LOCAL_APP_X86_UNAVAILABLE));
@@ -3284,13 +3315,17 @@ mod setup_tests {
         ]);
         assert_eq!(app_mode_hint(Graphics::Dx11, &modes).0, Some(0));
         assert_eq!(app_mode_hint(Graphics::Dx12, &modes).0, Some(1));
-        assert_eq!(app_mode_items(&modes, false)[1].0, Some(modes[1]));
+        let choices = app_mode_items(&modes, false, [true; 3]);
+        assert_eq!(choices[1].0, Some(modes[1]));
+        assert!(choices[..modes.len()].iter().all(|item| !item.2));
+        assert_eq!(choices.len(), modes.len() + 2);
+        assert!(choices[modes.len()..].iter().all(|item| item.0.unwrap().continuous && item.2));
 
         let only = app_modes([LocalModes::default(), session]);
         for hint in [Graphics::Both, Graphics::Unknown, Graphics::Dx11] {
             assert!(app_mode_hint(hint, &only).0.is_none());
         }
-        let manual = app_mode_items(&only, true);
+        let manual = app_mode_items(&only, true, [false; 3]);
         assert_eq!(manual[0].0, None);
         assert_eq!(manual[1].0, Some(only[0]));
         assert!(app_modes([LocalModes::default(); 2]).is_empty());

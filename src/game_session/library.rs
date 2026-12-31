@@ -55,9 +55,16 @@ fn save(path: &Path, selected: Option<&Path>) -> io::Result<()> {
 // The installation and the runtime can reside on different volumes. Keep
 // the original root for receipt verification even if the on-disk preference changes.
 pub(super) struct Lease {
-    pub(super) root: PathBuf,
+    pub(super) root: LeasedRoot,
     _settings: config_file::ConfigLock,
     _runtime: Option<PreviewLease>,
+}
+
+// A pending export is owned by the same library lease as its receipt.
+// Dropping the session without validating the receipt never publishes it.
+pub(super) struct LeasedRoot {
+    pub(super) path: PathBuf,
+    pub(super) saves: Option<local_app::saves::Transfer>,
 }
 
 impl Lease {
@@ -68,7 +75,7 @@ impl Lease {
             .then(|| PreviewLease::acquire(&root))
             .transpose()?;
         Ok(Self {
-            root,
+            root: LeasedRoot { path: root, saves: None },
             _settings,
             _runtime,
         })

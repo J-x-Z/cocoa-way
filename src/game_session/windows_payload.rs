@@ -83,6 +83,7 @@ pub(crate) struct Package {
     pub(crate) input: File,
     pub(crate) sha256: String,
     pub(crate) bytes: u64,
+    pub(super) save_key: Option<[u8; 32]>,
     mapped: Vec<File>,
 }
 
@@ -511,6 +512,26 @@ struct Item<'a> {
     sha256: String,
 }
 
+// The wire digest includes argv and the graphics backend. Neither should
+// select a new save slot. Bind all frozen files, including projected assets,
+// so that different games using the same launcher cannot share a profile.
+fn save_key(parent: &Path, layout: &Layout<'_>, items: &[Item<'_>]) -> Option<[u8; 32]> {
+    let leaf = match layout {
+        Layout::X64 { leaf, .. } | Layout::X86 { leaf } => leaf,
+        Layout::Catalog(_) => return None,
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"Cocoa-Way local saves v1\0");
+    hash.update(std::path::absolute(parent.join(leaf)).ok()?.as_os_str().as_bytes());
+    for item in items {
+        hash.update([0]);
+        hash.update(item.name.as_bytes());
+        hash.update([0]);
+        hash.update(item.sha256.as_bytes());
+    }
+    Some(hash.finalize().into())
+}
+
 fn manifest(
     layout: &Layout<'_>,
     argv: &[String],
@@ -870,7 +891,7 @@ fn pack_files(
     let old = root.metadata()?;
     let now = current.metadata()?;
     require(old.dev() == now.dev() && old.ino() == now.ino(), CHANGED)?;
-    for item in items {
+    for item in &items {
         checkpoint(&active)?;
         let (_, meta) = source(&current, &layout, item.name)?;
         require(unchanged(&item.meta, &meta), CHANGED)?;
@@ -880,6 +901,7 @@ fn pack_files(
         input,
         sha256,
         bytes,
+        save_key: save_key(parent, &layout, &items),
         mapped: snapshots,
     })
 }
@@ -1130,6 +1152,33 @@ mod tests {
         }
         pe[156] = 2;
         pe
+    }
+
+    #[test]
+    fn local_save_key_binds_frozen_inputs_not_arguments_or_backend() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
+        let root = dir.path();
+        let scratch = root.join("scratch");
+        fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        let a = root.join("App.exe");
+        let b = root.join("Other.exe");
+        fs::write(&a, pe_image(false)).unwrap();
+        fs::write(&b, pe_image(false)).unwrap();
+        fs::write(root.join("data.bin"), b"one").unwrap();
+        let key = |exe: &Path, dx12, args: &[String]| {
+            pack(&scratch, dx12, false, exe, &["data.bin".into()], args, |_, _| true, || true, |_| {})
+                .unwrap().save_key.unwrap()
+        };
+        let k = key(&a, false, &[]);
+        assert_eq!(k, key(&a, true, &["--windowed".into()]));
+        assert_ne!(k, key(&b, false, &[]));
+        fs::write(root.join("data.bin"), b"two").unwrap();
+        assert_ne!(k, key(&a, false, &[]));
+        fs::write(root.join("data.bin"), b"one").unwrap();
+        let mut updated = pe_image(false);
+        updated[511] ^= 1;
+        fs::write(&a, updated).unwrap();
+        assert_ne!(k, key(&a, false, &[]));
     }
 
     #[test]

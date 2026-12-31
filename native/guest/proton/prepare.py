@@ -372,6 +372,12 @@ class Components:
             extra.update(target="i386")
             if not standalone:
                 extra.update(catalog="heaven-4.0", catalog_digest=guest_wow64.INVENTORY)
+        # Only a freshly built, paired host can accept the save device.
+        # Historical prebuilt engines and catalog benchmarks stay temporary.
+        if "g2-host" in self.engines and (not wow or standalone):
+            require("CWI1" in scripts["payload.py"] and "cw.saves=v1" in scripts["umu.sh"],
+                    "local save guest protocol missing")
+            extra["save_exchange"] = "CWI1/CWO1"
         for name, pin in addons.items():
             self.stage(ready / "addons" / name, pin)
         for name, text in scripts.items():

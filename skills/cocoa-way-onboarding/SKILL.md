@@ -76,8 +76,15 @@ before the user separator. Do not duplicate it or override a required driver.
 Embedded packs do not need a pack option.
 Both modes run FEX and Proton in a temporary offline Linux VM, not Windows.
 Up to 8 GiB total; up to 64 large data files may use read-only snapshots.
-The rest, including the EXE and SDL, must fit in 512 MiB. There are no
-persistent saves. If required, the owner
+The rest, including the EXE and SDL, must fit in 512 MiB. Sessions are
+temporary by default. Check the matching `session.local_saves` flag
+(`x64_dx11`, `x64_dx12`, or `x86_dx11`). Only if supported, the owner
+can choose **Long session with local saves** or put `--local-saves` after
+`--session` for this run. Use the same runtime library, EXE path and selected
+files. Quit normally from inside the game. Supported files are kept in
+**Local Saves** (512 entries, 8 MiB including metadata), not a persistent
+Windows install, game account, or Wine prefix. A remembered selection never
+enables saving. MCP cannot read the files or grant approval. If required, the owner
 can select the adjacent official x64 SDL2.dll or SDL3.dll individually
 (e.g. `--asset SDL3.dll`). Match version, size and SHA-256 in
 `official_x64_sdl`; no other DLLs or nested libraries. Never replace

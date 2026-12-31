@@ -106,6 +106,15 @@ pub(crate) fn app_preview(
                     "companion_dlls":false, "compatibility_verified":false,
                     "launch":(suggest && entries.x86).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
         "max_seconds":null, "startup_limit_seconds":140, "persistent_disk":false,
+        "local_saves":{
+            "enabled_by_default":false, "mcp_can_enable":false, "mcp_can_read":false,
+            "x64_dx11":session11 && entries.save_slots[0],
+            "x64_dx12":session12 && entries.save_slots[1],
+            "x86_dx11":entries.x86 && entries.save_slots[2],
+            "exchange_bytes":8388608, "max_files":512,
+            "locations":["Saved Games","Documents/My Games","AppData/LocalLow","AppData/Roaming/Godot/app_userdata"],
+            "scope":"For matching standalone sessions only. The owner selects Long session with local saves or adds --local-saves after --session for this run. Only supported files are restored and saved on clean exit. Keep the same library, EXE path and selected content. Not a full Wine prefix, Steam login or game installation."
+        },
         "audio":any_session, "microphone":false,
         "view":{
             "pinned_entry":any_session, "automatic_fullscreen":false,
@@ -165,7 +174,7 @@ pub(crate) fn app_preview(
         "max_data_files":2047, "max_total_bytes":8589934592_u64,
         "panel_stop":"Stop also cancels file preparation in Windows Apps, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,
-        "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
+        "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in or automatic downloads. Sessions are temporary by default; check session.local_saves.",
         "session":session,
         "next":next
     });

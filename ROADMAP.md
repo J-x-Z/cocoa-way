@@ -211,7 +211,11 @@ selecting another directory is not permission to run an arbitrary helper.
   choose x64 DX12 and the pack option marked **+ DX12** to also request
   `--rendering-driver d3d12` before any game arguments. The pack header
   cannot tell us which drivers a custom export includes.
-  The guest is offline and session changes are discarded. Use the
+  The guest is offline and temporary by default. Where the matching session
+  supports it, choose **Long session with local saves** or specify
+  `--session --local-saves` before the graphics API to restore supported
+  files and keep them on clean exit. This does not persist the guest disk.
+  Reuse the same library, EXE path and file contents for the same slot. Use the
   bundled `cocoa-wayctl --json app-preview` to check the local runtime and
   storage. `cocoa_way_app_preview` provides read-only guidance, not execution.
 * For an **installed** Windows ARM64 VM, build the [diagnostics CD](scripts/build-windows-tools.py)
