@@ -251,7 +251,9 @@ impl<Owner: Copy + Eq, Surface: Clone + Eq> PointerInput<Owner, Surface> {
     }
 
     pub fn take_buttons(&mut self) -> Vec<u32> {
-        core::mem::take(&mut self.held_buttons).into_iter().collect()
+        core::mem::take(&mut self.held_buttons)
+            .into_iter()
+            .collect()
     }
 }
 

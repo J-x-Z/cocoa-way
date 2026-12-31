@@ -11,7 +11,8 @@ use super::{Boot, Entry, Provider, Request, Row, State};
 use crate::config_file::invalid;
 
 pub(super) const NO_CLIPBOARD: &str = "This VM helper does not support manual clipboard.";
-pub(super) const NO_PLAYBACK: &str = "This VM helper does not support audio output for app windows.";
+pub(super) const NO_PLAYBACK: &str =
+    "This VM helper does not support audio output for app windows.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,8 +59,13 @@ impl Snapshot {
     fn allows(&self, action: ViewerAction) -> bool {
         match action {
             ViewerAction::Accept => self.phase == ViewerPhase::Offered && self.choices.is_none(),
-            ViewerAction::Pick(index) => self.phase == ViewerPhase::Offered
-                && self.choices.as_ref().is_some_and(|names| usize::from(index) < names.len()),
+            ViewerAction::Pick(index) => {
+                self.phase == ViewerPhase::Offered
+                    && self
+                        .choices
+                        .as_ref()
+                        .is_some_and(|names| usize::from(index) < names.len())
+            }
             ViewerAction::Skip => self.phase == ViewerPhase::Offered,
             ViewerAction::Rearm => self.phase == ViewerPhase::Released && self.round < u64::MAX,
         }
@@ -121,13 +127,18 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Opti
 }
 
 fn valid_choices(names: &[String]) -> bool {
-    (1..=8).contains(&names.len()) && names.iter().enumerate().all(|(i, name)| {
-        let bytes = name.as_bytes();
-        (1..=48).contains(&bytes.len())
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
-            && !names[..i].iter().any(|other| name.eq_ignore_ascii_case(other))
-    })
+    (1..=8).contains(&names.len())
+        && names.iter().enumerate().all(|(i, name)| {
+            let bytes = name.as_bytes();
+            (1..=48).contains(&bytes.len())
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[1..]
+                    .iter()
+                    .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+                && !names[..i]
+                    .iter()
+                    .any(|other| name.eq_ignore_ascii_case(other))
+        })
 }
 
 // Deserialize diagnostics independently of the approval protocol. Malformed
@@ -140,12 +151,36 @@ pub(super) struct Counters {
 impl Counters {
     pub(super) fn summary(self, phase: ViewerPhase) -> Option<serde_json::Value> {
         use serde_json::json;
-        let [1, done, updates, held, uploads, staged, meta, pixels, sent, accepted, rejected,
-             n, median, p95, p99] = self.viewer_counters else { return None };
-        if !matches!((done, phase), (0, ViewerPhase::Accepted) | (1, ViewerPhase::Released))
-            || held.checked_add(uploads)? > updates || (uploads == 0 && staged != 0)
-            || accepted.checked_add(rejected)? > sent || n > accepted.min(256)
-            || (n == 0 && p99 != 0) || median > p95 || p95 > p99
+        let [
+            1,
+            done,
+            updates,
+            held,
+            uploads,
+            staged,
+            meta,
+            pixels,
+            sent,
+            accepted,
+            rejected,
+            n,
+            median,
+            p95,
+            p99,
+        ] = self.viewer_counters
+        else {
+            return None;
+        };
+        if !matches!(
+            (done, phase),
+            (0, ViewerPhase::Accepted) | (1, ViewerPhase::Released)
+        ) || held.checked_add(uploads)? > updates
+            || (uploads == 0 && staged != 0)
+            || accepted.checked_add(rejected)? > sent
+            || n > accepted.min(256)
+            || (n == 0 && p99 != 0)
+            || median > p95
+            || p95 > p99
         {
             return None;
         }
@@ -280,7 +315,12 @@ impl Viewer {
             return false;
         }
         self.choices_enabled = enabled;
-        if !enabled && self.current.as_ref().is_some_and(|r| r.snapshot.choices.is_some()) {
+        if !enabled
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|r| r.snapshot.choices.is_some())
+        {
             self.current = None;
         }
         enabled
@@ -313,7 +353,10 @@ impl Viewer {
             if let Some(ticket) = &report.offer {
                 // The same ticket cannot change order or switch to/from legacy start.
                 if (snapshot.choices.is_some() && !self.choices_enabled)
-                    || self.offered.as_ref().is_some_and(|(old, bound)| old == ticket && bound != snapshot)
+                    || self
+                        .offered
+                        .as_ref()
+                        .is_some_and(|(old, bound)| old == ticket && bound != snapshot)
                 {
                     self.current = None;
                     return;
@@ -354,9 +397,10 @@ impl Viewer {
             (ViewerAction::Accept, Some(ticket)) => {
                 (format!("viewer-start {ticket}"), ViewerPhase::Accepted)
             }
-            (ViewerAction::Pick(index), Some(ticket)) => {
-                (format!("viewer-pick {ticket} {index}"), ViewerPhase::Accepted)
-            }
+            (ViewerAction::Pick(index), Some(ticket)) => (
+                format!("viewer-pick {ticket} {index}"),
+                ViewerPhase::Accepted,
+            ),
             (ViewerAction::Skip, Some(ticket)) => {
                 (format!("viewer-skip {ticket}"), ViewerPhase::Draining)
             }

@@ -91,7 +91,8 @@ fn digest(value: &Value) -> bool {
 
 fn hex_digest(s: &str) -> bool {
     s.len() == 64
-        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(crate) fn validate(qa: bool, bytes: &[u8]) -> io::Result<WindowsReceipt> {

@@ -522,7 +522,12 @@ fn save_key(parent: &Path, layout: &Layout<'_>, items: &[Item<'_>]) -> Option<[u
     };
     let mut hash = Sha256::new();
     hash.update(b"Cocoa-Way local saves v1\0");
-    hash.update(std::path::absolute(parent.join(leaf)).ok()?.as_os_str().as_bytes());
+    hash.update(
+        std::path::absolute(parent.join(leaf))
+            .ok()?
+            .as_os_str()
+            .as_bytes(),
+    );
     for item in items {
         hash.update([0]);
         hash.update(item.name.as_bytes());
@@ -1156,7 +1161,8 @@ mod tests {
 
     #[test]
     fn local_save_key_binds_frozen_inputs_not_arguments_or_backend() {
-        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
         let root = dir.path();
         let scratch = root.join("scratch");
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
@@ -1166,8 +1172,20 @@ mod tests {
         fs::write(&b, pe_image(false)).unwrap();
         fs::write(root.join("data.bin"), b"one").unwrap();
         let key = |exe: &Path, dx12, args: &[String]| {
-            pack(&scratch, dx12, false, exe, &["data.bin".into()], args, |_, _| true, || true, |_| {})
-                .unwrap().save_key.unwrap()
+            pack(
+                &scratch,
+                dx12,
+                false,
+                exe,
+                &["data.bin".into()],
+                args,
+                |_, _| true,
+                || true,
+                |_| {},
+            )
+            .unwrap()
+            .save_key
+            .unwrap()
         };
         let k = key(&a, false, &[]);
         assert_eq!(k, key(&a, true, &["--windowed".into()]));

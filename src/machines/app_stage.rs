@@ -57,7 +57,9 @@ pub(super) fn collect(input: impl Read, mut report: impl FnMut(AppStage)) -> io:
         if input.read_until(b'\n', &mut bytes)? == 0 {
             return Ok(bytes);
         }
-        if lines == 1 && let Some(step) = AppStage::decode(&bytes[start..]) {
+        if lines == 1
+            && let Some(step) = AppStage::decode(&bytes[start..])
+        {
             if last.is_some_and(|prev| step <= prev) {
                 return Err(io::Error::other("Invalid progress order"));
             }
@@ -103,7 +105,10 @@ mod tests {
             "begin\nend\n{\"cw_phase\":14}\n",
             "begin\n{\"cw_phase\":14}",
         ] {
-            assert_eq!(collect(raw.as_bytes(), |_| unreachable!()).unwrap(), raw.as_bytes());
+            assert_eq!(
+                collect(raw.as_bytes(), |_| unreachable!()).unwrap(),
+                raw.as_bytes()
+            );
         }
         let reversed = b"begin\n{\"cw_phase\":13}\n{\"cw_phase\":2}\nend\n";
         assert!(collect(&reversed[..], |_| {}).is_err());

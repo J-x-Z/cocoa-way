@@ -67,22 +67,46 @@ pub(crate) fn app_preview(
     let storage = storage.filter(|_| matched);
     let suggest = matched && !matches!(storage, Some(Err(_)));
     let (readiness, space, advice) = match storage {
-        Some(Ok(())) => ("ready_for_validation", "sufficient",
-            "Storage check passed. Launch will recheck space and validate the runtime and selected files."),
-        Some(Err(std::io::ErrorKind::StorageFull)) => ("low_space", "low",
-            "Matching runtime found. Free space on its drive for the temporary session, then rerun cocoa-wayctl app-preview."),
-        Some(Err(_)) => ("storage_unavailable", "unavailable",
-            "Matching runtime found. Check that the local APFS folder is writable and rerun cocoa-wayctl app-preview."),
-        None if matched => ("entry_matched", "not_checked",
-            "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example."),
-        None if selected => ("selected_unavailable", "not_checked",
-            "Selected app runtime unavailable or incompatible. Reconnect its drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
-        None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
-            "Local Windows apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
-        None if paired.is_some() => ("paired_unavailable", "not_checked",
-            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on local APFS storage, or select it in Windows Apps."),
-        None => ("no_entry", "not_checked",
-            "No matching offline Proton runtime. Select a prepared runtime folder on local APFS storage in Windows Apps or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
+        Some(Ok(())) => (
+            "ready_for_validation",
+            "sufficient",
+            "Storage check passed. Launch will recheck space and validate the runtime and selected files.",
+        ),
+        Some(Err(std::io::ErrorKind::StorageFull)) => (
+            "low_space",
+            "low",
+            "Matching runtime found. Free space on its drive for the temporary session, then rerun cocoa-wayctl app-preview.",
+        ),
+        Some(Err(_)) => (
+            "storage_unavailable",
+            "unavailable",
+            "Matching runtime found. Check that the local APFS folder is writable and rerun cocoa-wayctl app-preview.",
+        ),
+        None if matched => (
+            "entry_matched",
+            "not_checked",
+            "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example.",
+        ),
+        None if selected => (
+            "selected_unavailable",
+            "not_checked",
+            "Selected app runtime unavailable or incompatible. Reconnect its drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started.",
+        ),
+        None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => (
+            "unsupported_host",
+            "not_checked",
+            "Local Windows apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac.",
+        ),
+        None if paired.is_some() => (
+            "paired_unavailable",
+            "not_checked",
+            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on local APFS storage, or select it in Windows Apps.",
+        ),
+        None => (
+            "no_entry",
+            "not_checked",
+            "No matching offline Proton runtime. Select a prepared runtime folder on local APFS storage in Windows Apps or with cocoa-wayctl app-library use DIRECTORY. No automatic download.",
+        ),
     };
     let mut next = advice.to_owned();
     if suggest && x64 {

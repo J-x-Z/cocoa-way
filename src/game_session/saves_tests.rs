@@ -16,7 +16,8 @@ fn record(name: &str, bytes: &[u8]) -> Vec<u8> {
 fn export(t: &Transfer, body: &[u8]) {
     let file = &t.exchange.file;
     file.write_all_at(body, HEADER as u64).unwrap();
-    file.write_all_at(&header(b"CWO1", t.nonce.as_bytes(), body), 0).unwrap();
+    file.write_all_at(&header(b"CWO1", t.nonce.as_bytes(), body), 0)
+        .unwrap();
 }
 
 #[test]
@@ -28,7 +29,10 @@ fn local_save_roundtrip_through_guest_profile_and_clean_exit_only() {
         let fresh = tempfile::tempdir_in(base).unwrap();
         // Exercise the actual guest codec without Wine, a VM or a block device.
         let result = std::process::Command::new("python3")
-            .args(["-IBS", "-c", r#"
+            .args([
+                "-IBS",
+                "-c",
+                r#"
 import os, shutil, sys
 sys.path.insert(0, 'native/guest/proton')
 import guest_sources
@@ -53,11 +57,15 @@ with open(path, 'r+b', buffering=0) as disk:
         f.write(after)
     ns['save_exchange'](root, disk.fileno(), 'capture')
 os.close(root)
-"#])
+"#,
+            ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .arg(base.join("state").join(&t.exchange.name))
-            .arg(fresh.path()).arg(before).arg(after)
-            .status().unwrap();
+            .arg(fresh.path())
+            .arg(before)
+            .arg(after)
+            .status()
+            .unwrap();
         assert!(result.success());
     };
     let first = open();
@@ -68,21 +76,33 @@ os.close(root)
     let mut interrupted = open();
     play(&interrupted, "first", "unconfirmed");
     interrupted.revoke();
-    assert_eq!(interrupted.commit().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(
+        interrupted.commit().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
     drop(interrupted);
     let next = open();
     play(&next, "first", "second");
     next.commit().unwrap();
     let name = "Saved Games/Example/slot.sav";
-    assert_eq!(snapshot(&next.slot, CURRENT, &next.key).unwrap().unwrap(), record(name, b"second"));
-    assert_eq!(snapshot(&next.slot, PREVIOUS, &next.key).unwrap().unwrap(), record(name, b"first"));
+    assert_eq!(
+        snapshot(&next.slot, CURRENT, &next.key).unwrap().unwrap(),
+        record(name, b"second")
+    );
+    assert_eq!(
+        snapshot(&next.slot, PREVIOUS, &next.key).unwrap().unwrap(),
+        record(name, b"first")
+    );
     drop(next);
     assert_eq!(std::fs::read_dir(base.join("state")).unwrap().count(), 0);
     let slot = base.join("Local Saves").join("01".repeat(32));
     std::fs::rename(slot.join(CURRENT), slot.join("aside.cws")).unwrap();
     assert!(Transfer::prepare(base, base, [1; 32]).is_err());
     std::fs::rename(slot.join(PREVIOUS), slot.join(CURRENT)).unwrap();
-    assert_eq!(open().original.as_deref(), Some(record(name, b"first").as_slice()));
+    assert_eq!(
+        open().original.as_deref(),
+        Some(record(name, b"first").as_slice())
+    );
     let other = Transfer::prepare(base, base, [2; 32]).unwrap();
     assert!(other.original.is_none());
 }
@@ -105,7 +125,10 @@ fn local_save_rejects_incomplete_empty_or_untrusted_exports_without_rotation() {
     next.exchange.file.write_all_at(&[0; 32], 4).unwrap();
     assert!(next.commit().is_err());
     export(&next, &data);
-    next.exchange.file.write_all_at(&[0xff], HEADER as u64).unwrap();
+    next.exchange
+        .file
+        .write_all_at(&[0xff], HEADER as u64)
+        .unwrap();
     assert!(next.commit().is_err());
     for invalid in [
         record("Saved Games/../etc/escape.sav", b"1"),
@@ -114,13 +137,16 @@ fn local_save_rejects_incomplete_empty_or_untrusted_exports_without_rotation() {
         record("AppData/LocalLow/Steam/login.dat", b"1"),
         record("Saved Games/game.sav", b"MZ"),
         [data.clone(), data.clone()].concat(),
-        data[..data.len()-1].to_vec(),
+        data[..data.len() - 1].to_vec(),
         vec![0; 5],
     ] {
         export(&next, &invalid);
         assert!(next.commit().is_err());
     }
-    assert_eq!(snapshot(&next.slot, CURRENT, &next.key).unwrap(), Some(data));
+    assert_eq!(
+        snapshot(&next.slot, CURRENT, &next.key).unwrap(),
+        Some(data)
+    );
     assert!(snapshot(&next.slot, PREVIOUS, &next.key).unwrap().is_none());
     drop(next);
     let slot = base.join("Local Saves").join("03".repeat(32));

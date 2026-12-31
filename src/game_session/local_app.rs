@@ -13,8 +13,8 @@ use std::process::{ChildStdout, Command, Stdio};
 pub(super) mod saves;
 #[allow(unused_imports)] // Panel and CLI map these without exposing filenames.
 pub(crate) use saves::{
-    UNAVAILABLE as SAVES_UNAVAILABLE, UNREADABLE as SAVES_UNREADABLE,
-    NOT_SAVED as SAVES_FAILED, EMPTY as SAVES_EMPTY,
+    EMPTY as SAVES_EMPTY, NOT_SAVED as SAVES_FAILED, UNAVAILABLE as SAVES_UNAVAILABLE,
+    UNREADABLE as SAVES_UNREADABLE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -56,20 +56,31 @@ impl SharedFrames {
         let frame_contexts = field("frame_contexts")?;
         let shared_frames = field("shared_frames")?;
         let shared_frame_bytes = field("shared_frame_bytes")?;
-        let surfaces = end["presentation"]["surface_frames"].as_u64().ok_or_else(invalid)?;
+        let surfaces = end["presentation"]["surface_frames"]
+            .as_u64()
+            .ok_or_else(invalid)?;
         // Match receipt.m: bound the full slot count before excluding the header.
         const SLOT_BYTES: u64 = 9 << 20;
-        if frame_contexts != 1 || surfaces == u64::MAX || unique > surfaces
-            || shared_frames > surfaces || shared_frames > u64::MAX / SLOT_BYTES
+        if frame_contexts != 1
+            || surfaces == u64::MAX
+            || unique > surfaces
+            || shared_frames > surfaces
+            || shared_frames > u64::MAX / SLOT_BYTES
         {
             return Err(invalid());
         }
         let low = shared_frames.checked_mul(16 << 10).ok_or_else(invalid)?;
-        let high = shared_frames.checked_mul(SLOT_BYTES - 16).ok_or_else(invalid)?;
+        let high = shared_frames
+            .checked_mul(SLOT_BYTES - 16)
+            .ok_or_else(invalid)?;
         if !(low..=high).contains(&shared_frame_bytes) {
             return Err(invalid());
         }
-        Ok(Some(Self { frame_contexts, shared_frames, shared_frame_bytes }))
+        Ok(Some(Self {
+            frame_contexts,
+            shared_frames,
+            shared_frame_bytes,
+        }))
     }
 }
 
@@ -88,15 +99,18 @@ fn observed_cadence(video: &serde_json::Value, unique: u64) -> Option<super::cad
     if video["rx_to_presented_samples"] != unique || video["rx_to_presented_truncated"] != false {
         return None;
     }
-    super::cadence::Rate::from_intervals(unique, cocoa_way_core::cadence::Intervals {
-        span: video["cadence_span_ns"].as_u64()?,
-        p50: video["cadence_p50_ns"].as_u64()?,
-        p95: video["cadence_p95_ns"].as_u64()?,
-        p99: video["cadence_p99_ns"].as_u64()?,
-        longest: video["cadence_longest_ns"].as_u64()?,
-        slow_1: video["cadence_slow_1_ns"].as_u64()?,
-        slow_01: video["cadence_slow_01_ns"].as_u64()?,
-    })
+    super::cadence::Rate::from_intervals(
+        unique,
+        cocoa_way_core::cadence::Intervals {
+            span: video["cadence_span_ns"].as_u64()?,
+            p50: video["cadence_p50_ns"].as_u64()?,
+            p95: video["cadence_p95_ns"].as_u64()?,
+            p99: video["cadence_p99_ns"].as_u64()?,
+            longest: video["cadence_longest_ns"].as_u64()?,
+            slow_1: video["cadence_slow_1_ns"].as_u64()?,
+            slow_01: video["cadence_slow_01_ns"].as_u64()?,
+        },
+    )
 }
 
 impl Presentation {
@@ -106,9 +120,18 @@ impl Presentation {
         let p50_ns = video["rx_to_presented_p50_ns"].as_u64()?;
         let p95_ns = video["rx_to_presented_p95_ns"].as_u64()?;
         let p99_ns = video["rx_to_presented_p99_ns"].as_u64()?;
-        (samples > 0 && samples == unique.min(65_536) && truncated == (unique > samples)
-            && p50_ns <= p95_ns && p95_ns <= p99_ns)
-            .then_some(Self { samples, truncated, p50_ns, p95_ns, p99_ns })
+        (samples > 0
+            && samples == unique.min(65_536)
+            && truncated == (unique > samples)
+            && p50_ns <= p95_ns
+            && p95_ns <= p99_ns)
+            .then_some(Self {
+                samples,
+                truncated,
+                p50_ns,
+                p95_ns,
+                p99_ns,
+            })
     }
 }
 
@@ -137,7 +160,9 @@ impl Playback {
     fn read(value: &serde_json::Value) -> Option<Self> {
         let p: Self = serde_json::from_value(value.clone()).ok()?;
         let received = p.queued_frames.checked_add(p.busy_frames)?;
-        (p.unavailable <= 1 && p.transport_error <= 1 && p.streams <= p.packets
+        (p.unavailable <= 1
+            && p.transport_error <= 1
+            && p.streams <= p.packets
             && (p.streams == 0) == (p.packets == 0)
             && p.callback_frames <= p.queued_frames
             && received <= p.packets.checked_mul(480)?
@@ -157,8 +182,7 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-pub(crate) const VOLUME_BUSY: &str =
-    "Disk use grew by at least 16 MiB during startup checks. Pause other writes to this volume and retry.";
+pub(crate) const VOLUME_BUSY: &str = "Disk use grew by at least 16 MiB during startup checks. Pause other writes to this volume and retry.";
 pub(crate) const PROBE_TIMED_OUT: &str =
     "The Vulkan startup check timed out. Retry when the Mac is less busy.";
 pub(crate) const PROBE_STOPPED: &str =
@@ -166,12 +190,9 @@ pub(crate) const PROBE_STOPPED: &str =
 
 pub(crate) const LOADER_EXIT: &str =
     "The app exited before graphics startup (code 53). Check for missing Windows dependencies.";
-pub(crate) const EARLY_EXIT: &str =
-    "The app exited before the selected DirectX path was detected. Check the graphics mode and data files.";
-pub(crate) const RUNTIME_EXIT: &str =
-    "The app stopped with an error after loading the graphics runtime. Check its launch options and required files.";
-pub(crate) const UNSUPPORTED_COMPOSITION: &str =
-    "This app requested a DirectComposition swap chain that this graphics runtime cannot display. Try another graphics mode.";
+pub(crate) const EARLY_EXIT: &str = "The app exited before the selected DirectX path was detected. Check the graphics mode and data files.";
+pub(crate) const RUNTIME_EXIT: &str = "The app stopped with an error after loading the graphics runtime. Check its launch options and required files.";
+pub(crate) const UNSUPPORTED_COMPOSITION: &str = "This app requested a DirectComposition swap chain that this graphics runtime cannot display. Try another graphics mode.";
 
 fn swapchain_hint(end: &serde_json::Value) -> &'static str {
     if end["window_log_verified"] == true && end["cw_app_failure"] == "composition" {
@@ -207,8 +228,12 @@ fn preflight_failure(end: &serde_json::Value) -> &'static str {
     // The supervisor measures volume-wide growth, not just the guest's writes.
     match end["provider_status"].as_u64() {
         Some(124) => PROBE_TIMED_OUT,
-        Some(125) if end.get("volume_free_min_bytes").is_none()
-            && end["whole_volume_growth_peak"].as_u64().is_some_and(|b| b >= 16 << 20) => {
+        Some(125)
+            if end.get("volume_free_min_bytes").is_none()
+                && end["whole_volume_growth_peak"]
+                    .as_u64()
+                    .is_some_and(|b| b >= 16 << 20) =>
+        {
             VOLUME_BUSY
         }
         Some(125) => PROBE_STOPPED,
@@ -292,16 +317,26 @@ impl PreparedLocal {
     // Only the current review may opt in. No setting, catalog entry or
     // remembered selection can turn a temporary launch into a saved one.
     pub(crate) fn with_local_saves(mut self) -> io::Result<Self> {
-        let key = self.package.save_key.ok_or_else(|| io::Error::other(saves::UNAVAILABLE))?;
+        let key = self
+            .package
+            .save_key
+            .ok_or_else(|| io::Error::other(saves::UNAVAILABLE))?;
         let root = &mut self.runtime.root;
-        if root.saves.is_some() || !matches!(self.route, Route::Session | Route::X86)
+        if root.saves.is_some()
+            || !matches!(self.route, Route::Session | Route::X86)
             || !crate::game_preview::library::local_saves_available(
-                &root.path, self.dx12, self.route == Route::X86,
+                &root.path,
+                self.dx12,
+                self.route == Route::X86,
             )
         {
             return Err(io::Error::other(saves::UNAVAILABLE));
         }
-        let ready = self.command.get_current_dir().and_then(Path::parent).ok_or_else(invalid)?;
+        let ready = self
+            .command
+            .get_current_dir()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
         storage(ready, 3 * saves::DEVICE_SIZE)?;
         let transfer = saves::Transfer::prepare(&root.path, ready, key)
             .map_err(|_| io::Error::other(saves::UNREADABLE))?;
@@ -336,8 +371,18 @@ impl GameSession {
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
     ) -> io::Result<(Self, ChildStdout)> {
         let x86 = windows_payload::is_x86_exe(exe)?;
-        Self::prepare_local_mode(dx12, continuous, x86, exe, assets, argv, selected, || true, |_| {})?
-            .start(false)
+        Self::prepare_local_mode(
+            dx12,
+            continuous,
+            x86,
+            exe,
+            assets,
+            argv,
+            selected,
+            || true,
+            |_| {},
+        )?
+        .start(false)
     }
 
     #[allow(dead_code)] // Explicit foreground CLI option, never a remembered default.
@@ -350,9 +395,19 @@ impl GameSession {
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
     ) -> io::Result<(Self, ChildStdout)> {
         let x86 = windows_payload::is_x86_exe(exe)?;
-        Self::prepare_local_mode(dx12, continuous, x86, exe, assets, argv, selected, || true, |_| {})?
-            .with_local_saves()?
-            .start(false)
+        Self::prepare_local_mode(
+            dx12,
+            continuous,
+            x86,
+            exe,
+            assets,
+            argv,
+            selected,
+            || true,
+            |_| {},
+        )?
+        .with_local_saves()?
+        .start(false)
     }
 
     pub(crate) fn prepare_local_mode(
@@ -368,7 +423,9 @@ impl GameSession {
     ) -> io::Result<PreparedLocal> {
         let route = if x86 {
             if dx12 || !continuous {
-                return Err(io::Error::other("32-bit EXEs require app-run --session dx11."));
+                return Err(io::Error::other(
+                    "32-bit EXEs require app-run --session dx11.",
+                ));
             }
             Route::X86
         } else if continuous {
@@ -377,7 +434,9 @@ impl GameSession {
             Route::Preview
         };
         Self::prepare_package(dx12, route, &active, |root| {
-            windows_payload::pack(root, dx12, x86, exe, assets, argv, selected, &active, report)
+            windows_payload::pack(
+                root, dx12, x86, exe, assets, argv, selected, &active, report,
+            )
         })
     }
 
@@ -389,24 +448,42 @@ impl GameSession {
     ) -> io::Result<PreparedLocal> {
         let book = match key {
             "heaven-4.0" => include_str!("../../native/guest/proton/catalog/heaven-4.0.json"),
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown application catalog entry.")),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Unknown application catalog entry.",
+                ));
+            }
         };
         // The interactive Basic scene needs its resource root and project
         // bootstrap. No scoring, automation or edition-specific options.
         let argv = [
-            "-project_name", "Heaven",
-            "-data_path", "../",
-            "-engine_config", "../data/heaven_4.0.cfg",
-            "-system_script", "heaven/unigine.cpp",
-            "-sound_app", "openal",
-            "-extern_define", "RELEASE,QUALITY_HIGH,TESSELLATION_DISABLED",
-            "-video_app", "direct3d11",
-            "-video_mode", "-1",
-            "-video_width", "1920",
-            "-video_height", "1080",
-            "-video_fullscreen", "1",
-            "-video_multisample", "1",
-        ].map(String::from);
+            "-project_name",
+            "Heaven",
+            "-data_path",
+            "../",
+            "-engine_config",
+            "../data/heaven_4.0.cfg",
+            "-system_script",
+            "heaven/unigine.cpp",
+            "-sound_app",
+            "openal",
+            "-extern_define",
+            "RELEASE,QUALITY_HIGH,TESSELLATION_DISABLED",
+            "-video_app",
+            "direct3d11",
+            "-video_mode",
+            "-1",
+            "-video_width",
+            "1920",
+            "-video_height",
+            "1080",
+            "-video_fullscreen",
+            "1",
+            "-video_multisample",
+            "1",
+        ]
+        .map(String::from);
         Self::prepare_package(false, Route::Wow64, &active, |root| {
             windows_payload::pack_catalog(root, install, book, &argv, &active, report)
         })
@@ -432,8 +509,7 @@ impl GameSession {
         let kit = runner.parent().ok_or_else(invalid)?;
         let root = kit.parent().ok_or_else(invalid)?;
         launch_storage(root)?;
-        let package = pack(root)
-            .map_err(io::Error::other)?;
+        let package = pack(root).map_err(io::Error::other)?;
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -560,8 +636,7 @@ pub(super) fn finish(
         return Err(invalid());
     }
     let run = end["run"].as_str().ok_or_else(invalid)?;
-    let runner = route.runner(&library.path, dx12)
-        .ok_or_else(invalid)?;
+    let runner = route.runner(&library.path, dx12).ok_or_else(invalid)?;
     let root = runner.parent().and_then(Path::parent).ok_or_else(invalid)?;
     fte::persisted(root, run, bytes)?;
     if end["runtime_reclaimed"] != true
@@ -601,8 +676,16 @@ pub(super) fn finish(
     }
     if continuous {
         match end["host_status"].as_u64() {
-            Some(124) => return Err(io::Error::other("The local session timed out during startup or shutdown.")),
-            Some(125) => return Err(io::Error::other("The session exceeded a runtime limit or lost its host connection.")),
+            Some(124) => {
+                return Err(io::Error::other(
+                    "The local session timed out during startup or shutdown.",
+                ));
+            }
+            Some(125) => {
+                return Err(io::Error::other(
+                    "The session exceeded a runtime limit or lost its host connection.",
+                ));
+            }
             _ => {}
         }
         if end["window_owned"] != true {
@@ -704,7 +787,11 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
         gpu_frames,
         presented_frames,
         shared: SharedFrames::read(end, unique)?,
-        playback: if continuous { Playback::read(&end["playback"]) } else { None },
+        playback: if continuous {
+            Playback::read(&end["playback"])
+        } else {
+            None
+        },
         rx_to_presented: Presentation::read(video, unique),
         observed_cadence: observed_cadence(video, unique),
         pointer_protocols_advertised: end["pointer_protocols_advertised"]
@@ -723,10 +810,24 @@ mod tests {
 
     #[test]
     fn local_app_graphics_errors_never_echo_native_or_guest_data() {
-        assert_eq!(graphics_failure(&json!({"graphics_failure":"allocation"})), Some(GRAPHICS_ALLOCATION));
-        assert_eq!(graphics_failure(&json!({"graphics_failure":"timeout"})), Some(GRAPHICS_TIMEOUT));
-        assert_eq!(graphics_failure(&json!({"graphics_failure":"submission"})), Some(GRAPHICS_LOST));
-        for field in [json!("timeout detail"), json!(60), json!(["submission"]), json!(null)] {
+        assert_eq!(
+            graphics_failure(&json!({"graphics_failure":"allocation"})),
+            Some(GRAPHICS_ALLOCATION)
+        );
+        assert_eq!(
+            graphics_failure(&json!({"graphics_failure":"timeout"})),
+            Some(GRAPHICS_TIMEOUT)
+        );
+        assert_eq!(
+            graphics_failure(&json!({"graphics_failure":"submission"})),
+            Some(GRAPHICS_LOST)
+        );
+        for field in [
+            json!("timeout detail"),
+            json!(60),
+            json!(["submission"]),
+            json!(null),
+        ] {
             assert_eq!(graphics_failure(&json!({"graphics_failure":field})), None);
         }
         assert_eq!(graphics_failure(&json!({})), None);
@@ -745,9 +846,18 @@ mod tests {
 
     #[test]
     fn local_app_exit_hints_never_echo_guest_text() {
-        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"early53"})), LOADER_EXIT);
-        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"early"})), EARLY_EXIT);
-        assert_eq!(app_exit_hint(&json!({"cw_app_failure":"runtime"})), RUNTIME_EXIT);
+        assert_eq!(
+            app_exit_hint(&json!({"cw_app_failure":"early53"})),
+            LOADER_EXIT
+        );
+        assert_eq!(
+            app_exit_hint(&json!({"cw_app_failure":"early"})),
+            EARLY_EXIT
+        );
+        assert_eq!(
+            app_exit_hint(&json!({"cw_app_failure":"runtime"})),
+            RUNTIME_EXIT
+        );
         let legacy = app_exit_hint(&json!({}));
         for value in [json!("early53 private"), json!(53), json!(["runtime"])] {
             assert_eq!(app_exit_hint(&json!({"cw_app_failure":value})), legacy);
@@ -777,9 +887,15 @@ mod tests {
         assert!(check_session_space(&end).is_ok());
         assert_eq!(preflight_failure(&end), PROBE_STOPPED);
         end["whole_volume_growth_peak"] = json!(2_u64 << 30);
-        assert_ne!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
+        assert_ne!(
+            check_session_space(&end).unwrap_err().to_string(),
+            SPACE_REQUIRED
+        );
         end["volume_free_min_bytes"] = json!(RUNTIME_FLOOR);
-        assert_eq!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
+        assert_eq!(
+            check_session_space(&end).unwrap_err().to_string(),
+            SPACE_REQUIRED
+        );
     }
 
     #[test]
@@ -791,7 +907,10 @@ mod tests {
         end["provider_status"] = json!(124);
         assert_eq!(preflight_failure(&end), PROBE_TIMED_OUT);
         end["provider_status"] = json!(1);
-        assert_eq!(preflight_failure(&end), "The local Vulkan provider did not pass preflight.");
+        assert_eq!(
+            preflight_failure(&end),
+            "The local Vulkan provider did not pass preflight."
+        );
     }
 
     #[test]
@@ -915,8 +1034,10 @@ mod tests {
         }
         proof["shared_frame_bytes"] = json!(65536);
         for (key, bad) in [
-            ("frame_contexts", json!(2)), ("shared_frames", json!(3)),
-            ("shared_frames", json!(-1)), ("shared_frame_bytes", json!(65536.0)),
+            ("frame_contexts", json!(2)),
+            ("shared_frames", json!(3)),
+            ("shared_frames", json!(-1)),
+            ("shared_frame_bytes", json!(65536.0)),
         ] {
             let mut changed = proof.clone();
             changed[key] = bad;

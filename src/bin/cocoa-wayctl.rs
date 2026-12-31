@@ -6,20 +6,20 @@ mod acceleration;
 mod app_runtime;
 #[path = "../config_file.rs"]
 mod config_file;
-#[path = "../game_preview.rs"]
-mod game_preview;
-#[path = "../game_session.rs"]
-mod game_session;
-#[path = "../game_session/owner_qa.rs"]
-mod owner_qa;
 #[cfg(feature = "desktop-seat-lab")]
 #[path = "../desktop_seat.rs"]
 mod desktop_seat;
 #[cfg(feature = "desktop-seat-lab")]
 #[path = "../desktop_seat_pin.rs"]
 mod desktop_seat_pin;
+#[path = "../game_preview.rs"]
+mod game_preview;
+#[path = "../game_session.rs"]
+mod game_session;
 #[path = "../guest_desktop.rs"]
 mod guest_desktop;
+#[path = "../game_session/owner_qa.rs"]
+mod owner_qa;
 #[path = "../runtime_guide.rs"]
 mod runtime_guide;
 #[path = "../acceleration/check.rs"]
@@ -49,7 +49,10 @@ fn main() {
 }
 
 fn print_response(response: &ControlResponse) {
-    let json = if std::env::args().take_while(|s| s != "--").any(|argument| argument == "--json") {
+    let json = if std::env::args()
+        .take_while(|s| s != "--")
+        .any(|argument| argument == "--json")
+    {
         serde_json::to_string(response)
     } else {
         serde_json::to_string_pretty(response)
@@ -105,21 +108,36 @@ fn application_args(args: &[String]) -> Result<AppLaunch<'_>, String> {
         }
         rest = &rest[2..];
     }
-    Ok(AppLaunch { continuous, local_saves, dx12, exe: PathBuf::from(exe), assets, folders, argv: rest })
+    Ok(AppLaunch {
+        continuous,
+        local_saves,
+        dx12,
+        exe: PathBuf::from(exe),
+        assets,
+        folders,
+        argv: rest,
+    })
 }
 
 // app-run is a single foreground command. Forward Ctrl-C only while its
 // supervisor is unreaped, and wait for the controller's cleanup receipt.
-fn collect_app(session: &game_session::GameSession, out: std::process::ChildStdout) -> std::io::Result<Vec<u8>> {
+fn collect_app(
+    session: &game_session::GameSession,
+    out: std::process::ChildStdout,
+) -> std::io::Result<Vec<u8>> {
     use std::sync::atomic::{AtomicI32, Ordering};
     static FOREGROUND: AtomicI32 = AtomicI32::new(0);
     extern "C" fn interrupt(_: libc::c_int) {
         let pid = FOREGROUND.load(Ordering::Relaxed);
         if pid > 0 {
-            unsafe { libc::kill(pid, libc::SIGINT); }
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
+            }
         }
     }
-    let pid = session.local_pid().ok_or_else(|| std::io::Error::other("Missing local supervisor."))?;
+    let pid = session
+        .local_pid()
+        .ok_or_else(|| std::io::Error::other("Missing local supervisor."))?;
     FOREGROUND.store(pid, Ordering::Relaxed);
     // SIGINT remains unblocked. In this single-threaded CLI, wait() cannot
     // race the handler; the child has its own handler for cleanup.
@@ -130,7 +148,9 @@ fn collect_app(session: &game_session::GameSession, out: std::process::ChildStdo
     }
     let bytes = game_session::GameSession::collect(out);
     FOREGROUND.store(0, Ordering::Relaxed);
-    unsafe { libc::signal(libc::SIGINT, old); }
+    unsafe {
+        libc::signal(libc::SIGINT, old);
+    }
     bytes
 }
 
@@ -145,9 +165,12 @@ fn run() -> Result<ControlResponse, String> {
             _ => return Err("Expected app-library use DIRECTORY or app-library reset".into()),
         };
         game_session::library::select(folder).map_err(|e| e.to_string())?;
-        return Ok(ControlResponse::success("app-library", serde_json::json!({
-            "external_selection":folder.is_some(),"vm_started":false,"files_copied":false
-        })));
+        return Ok(ControlResponse::success(
+            "app-library",
+            serde_json::json!({
+                "external_selection":folder.is_some(),"vm_started":false,"files_copied":false
+            }),
+        ));
     }
     if local_args.first().is_some_and(|arg| arg == "app-run") {
         let (session, out) = if local_args.get(1).is_some_and(|a| a == "--catalog") {
@@ -159,23 +182,36 @@ fn run() -> Result<ControlResponse, String> {
         } else {
             let app = application_args(&local_args[1..])?;
             let data = game_session::windows_payload::assets::select(
-                &app.exe, app.assets, &app.folders, usize::MAX, || true,
-            ).map_err(|e| e.to_string())?;
+                &app.exe,
+                app.assets,
+                &app.folders,
+                usize::MAX,
+                || true,
+            )
+            .map_err(|e| e.to_string())?;
             let start = if app.local_saves {
                 game_session::GameSession::start_local_mode_with_saves
             } else {
                 game_session::GameSession::start_local_mode
             };
             start(
-                app.dx12, app.continuous, &app.exe, &data.files, app.argv,
+                app.dx12,
+                app.continuous,
+                &app.exe,
+                &data.files,
+                app.argv,
                 |name: &std::path::Path, meta: &std::fs::Metadata| data.matches(name, meta),
             )
-        }.map_err(|e| e.to_string())?;
+        }
+        .map_err(|e| e.to_string())?;
         let bytes = collect_app(&session, out);
         let result = session.finish(bytes).map_err(|e| {
             // Only the verified cleanup receipt is a stop. A broken pipe,
             // interrupted read or missing receipt remains a launch error.
-            if let Some(stop) = e.get_ref().and_then(|v| v.downcast_ref::<game_session::local_app::Stopped>()) {
+            if let Some(stop) = e
+                .get_ref()
+                .and_then(|v| v.downcast_ref::<game_session::local_app::Stopped>())
+            {
                 let mut response = ControlResponse::failure("app-run", stop.to_string());
                 response.data = serde_json::json!({"stopped": true, "exit_code": stop.0});
                 print_response(&response);
@@ -183,7 +219,10 @@ fn run() -> Result<ControlResponse, String> {
             }
             e.to_string()
         })?;
-        return Ok(ControlResponse::success("app-run", serde_json::to_value(result).map_err(|e| e.to_string())?));
+        return Ok(ControlResponse::success(
+            "app-run",
+            serde_json::to_value(result).map_err(|e| e.to_string())?,
+        ));
     }
     if arguments
         .iter()
@@ -259,18 +298,25 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
             use game_preview::library;
             let library::Selection { root, selected } = library::selection();
             let entries = library::Entries::scan(root.as_deref());
-            let storage = root.as_deref().filter(|_| entries.any())
+            let storage = root
+                .as_deref()
+                .filter(|_| entries.any())
                 .map(|dir| game_session::local_app::launch_storage(dir).map_err(|e| e.kind()));
             runtime_guide::app_preview(entries, selected, storage)
         }
         ("game-preview", []) => runtime_guide::game_preview(
-            &game_preview::available(), game_preview::LibreKits::available(),
+            &game_preview::available(),
+            game_preview::LibreKits::available(),
             runtime_guide::windows_qa::WindowsKits::available(),
             game_preview::ProtonKit::available(),
             game_preview::scene12_runner().is_some(),
         ),
-        ("game-run", [name, mode, kit, flag]) if name == "sopwith" && mode == "qa"
-            && kit == "windows" && flag == "--owner-console" => {
+        ("game-run", [name, mode, kit, flag])
+            if name == "sopwith"
+                && mode == "qa"
+                && kit == "windows"
+                && flag == "--owner-console" =>
+        {
             owner_qa::run().map_err(|e| e.to_string())?
         }
         ("game-run", [name, mode, rest @ ..]) if matches!(mode.as_str(), "play" | "qa") => {
@@ -307,20 +353,31 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
                 }
                 _ => return Err("Expected sopwith play|qa [kit], librequake play|qa [x64], librequake qa audio|x64-audio|x64-sustain, or scene12 play linux-x64-umu.".into()),
             };
-            let (session, out) = GameSession::start(game, mode == "qa").map_err(|e| e.to_string())?;
+            let (session, out) =
+                GameSession::start(game, mode == "qa").map_err(|e| e.to_string())?;
             if game == Game::WindowsReady {
-                eprintln!("Use the Windows console to start D:\\QA.CMD. Wait for the game window before playing. Shut down the temporary guest after the game.");
+                eprintln!(
+                    "Use the Windows console to start D:\\QA.CMD. Wait for the game window before playing. Shut down the temporary guest after the game."
+                );
             } else if game == Game::WindowsSopwith {
-                eprintln!("In the guest console: Win+R, Type D:\\QA.CMD, Enter. After the game closes dismiss the pause, then Win+R, Type shutdown, Enter.");
+                eprintln!(
+                    "In the guest console: Win+R, Type D:\\QA.CMD, Enter. After the game closes dismiss the pause, then Win+R, Type shutdown, Enter."
+                );
             } else if game == Game::WindowsScanout {
-                eprintln!("Wait for the desktop. In the guest console run D:\\QA.CMD and approve this worker once. Shut down Windows from the console afterwards.");
+                eprintln!(
+                    "Wait for the desktop. In the guest console run D:\\QA.CMD and approve this worker once. Shut down Windows from the console afterwards."
+                );
                 if mode == "play" {
                     eprintln!("Click inside the game window to play.");
                 } else {
-                    eprintln!("QA uses scripted input. Leave the game window visible without interacting.");
+                    eprintln!(
+                        "QA uses scripted input. Leave the game window visible without interacting."
+                    );
                 }
             }
-            let checked = session.finish(GameSession::collect(out)).map_err(|e| e.to_string())?;
+            let checked = session
+                .finish(GameSession::collect(out))
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(checked).map_err(|e| e.to_string())?
         }
         ("acceleration-plan", _) if args.len() <= 2 => acceleration::plan(
@@ -337,7 +394,9 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
         ("app-plan", []) => runtime_guide::catalog(),
         ("app-plan", [format, arch]) => runtime_guide::plan(format, arch)?,
         ("app-inspect", [path]) if path != "--directx" => app_runtime::inspect(path.as_ref())?,
-        ("app-inspect", [flag, path]) if flag == "--directx" => app_runtime::directx(path.as_ref())?,
+        ("app-inspect", [flag, path]) if flag == "--directx" => {
+            app_runtime::directx(path.as_ref())?
+        }
         #[cfg(feature = "desktop-seat-lab")]
         ("desktop-seat", [intent]) if intent == "info" => desktop_seat::guide(),
         #[cfg(feature = "desktop-seat-lab")]
@@ -360,7 +419,8 @@ fn local(command: &str, args: &[String]) -> Result<Option<serde_json::Value>, St
         )?,
         (
             "machine-plan" | "app-plan" | "app-inspect" | "guest-desktops" | "acceleration-plan"
-            | "acceleration-check" | "transport-plan" | "game-preview" | "game-run" | "app-preview" | "app-run",
+            | "acceleration-check" | "transport-plan" | "game-preview" | "game-run" | "app-preview"
+            | "app-run",
             _,
         ) => {
             return Err("Invalid local command arguments; run cocoa-wayctl --help".into());
@@ -415,7 +475,10 @@ fn transport_plan_validates_locally_and_never_promotes_the_vm_lab() {
     assert_eq!(cursor["separate_raw_deltas"], false);
     assert_eq!(cursor["paired_motion"]["bytes"], 40);
     assert_eq!(cursor["paired_motion"]["default"], false);
-    assert_eq!(vm["comparison"]["viewer_kit"]["panel_window"], "./cocoa-way-bridge app --window-state /absolute/program");
+    assert_eq!(
+        vm["comparison"]["viewer_kit"]["panel_window"],
+        "./cocoa-way-bridge app --window-state /absolute/program"
+    );
     assert_eq!(cursor["update_bytes"], 48);
     assert_eq!(cursor["bound_update_bytes"], 56);
     assert!(
@@ -473,7 +536,9 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     );
     assert_eq!(
         lab["firefox"]["resources"],
-        format!("{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2 --viewer-resources")
+        format!(
+            "{boot} --firefox --viewer --viewer-pointer --abba --viewer-on-demand --preview-drawables 2 --viewer-resources"
+        )
     );
     assert_eq!(
         lab["firefox"]["regions"],
@@ -497,35 +562,86 @@ fn transport_plan_recipes_keep_boot_and_display_options_separate() {
     assert_eq!(lab["viewer_kit"]["clipboard_default"], false);
     assert_eq!(lab["viewer_kit"]["catalog_default"], false);
     assert_eq!(lab["viewer_kit"]["manual_start_default"], false);
-    assert_eq!(lab["viewer_kit"]["panel_build"], "python3 -B scripts/build-surface-kit.py --panel");
-    assert_eq!(lab["viewer_kit"]["panel_guest"], "./cocoa-way-bridge app /absolute/program");
-    assert_eq!(lab["viewer_kit"]["panel_decorations"]["mode"], "server_side");
+    assert_eq!(
+        lab["viewer_kit"]["panel_build"],
+        "python3 -B scripts/build-surface-kit.py --panel"
+    );
+    assert_eq!(
+        lab["viewer_kit"]["panel_guest"],
+        "./cocoa-way-bridge app /absolute/program"
+    );
+    assert_eq!(
+        lab["viewer_kit"]["panel_decorations"]["mode"],
+        "server_side"
+    );
     let choices = &lab["viewer_kit"]["panel_choices"];
     assert_eq!(choices["mcp_launch"], false);
-    assert!(choices["require"].as_str().unwrap().contains("limits.viewer_choices"));
+    assert!(
+        choices["require"]
+            .as_str()
+            .unwrap()
+            .contains("limits.viewer_choices")
+    );
     let clip = &lab["viewer_kit"]["panel_clipboard"];
     assert_eq!(clip["default"], false);
-    assert_eq!(clip["check"], "./cocoa-way-bridge check --clipboard /absolute/program");
-    assert!(clip["check_scope"].as_str().unwrap().contains("panel_clipboard_check"));
-    assert_eq!(clip["guest"], "./cocoa-way-bridge app --clipboard /absolute/program");
+    assert_eq!(
+        clip["check"],
+        "./cocoa-way-bridge check --clipboard /absolute/program"
+    );
+    assert!(
+        clip["check_scope"]
+            .as_str()
+            .unwrap()
+            .contains("panel_clipboard_check")
+    );
+    assert_eq!(
+        clip["guest"],
+        "./cocoa-way-bridge app --clipboard /absolute/program"
+    );
     let sound = &lab["viewer_kit"]["panel_playback"];
     assert_eq!(sound["default"], false);
     assert_eq!(sound["microphone"], false);
-    assert!(sound["diagnose"].as_str().unwrap().contains("CONFIG_SND_VIRTIO"));
-    assert_eq!(lab["viewer_kit"]["panel_check"], "./cocoa-way-bridge check /absolute/program");
+    assert!(
+        sound["diagnose"]
+            .as_str()
+            .unwrap()
+            .contains("CONFIG_SND_VIRTIO")
+    );
+    assert_eq!(
+        lab["viewer_kit"]["panel_check"],
+        "./cocoa-way-bridge check /absolute/program"
+    );
     let keyboard = &lab["viewer_kit"]["panel_keyboard"];
     assert_eq!(keyboard["default"], "us");
-    assert_eq!(keyboard["capabilities"], "./cocoa-way-bridge --capabilities");
-    assert_eq!(keyboard["check"], "./cocoa-way-bridge check --layout LAYOUT /absolute/program");
-    assert_eq!(keyboard["app"], "./cocoa-way-bridge app --layout LAYOUT /absolute/program");
-    assert!(lab["viewer_kit"]["panel_metrics"]["source"]
-        .as_str().unwrap().contains("cocoa-wayctl --json machines"));
+    assert_eq!(
+        keyboard["capabilities"],
+        "./cocoa-way-bridge --capabilities"
+    );
+    assert_eq!(
+        keyboard["check"],
+        "./cocoa-way-bridge check --layout LAYOUT /absolute/program"
+    );
+    assert_eq!(
+        keyboard["app"],
+        "./cocoa-way-bridge app --layout LAYOUT /absolute/program"
+    );
+    assert!(
+        lab["viewer_kit"]["panel_metrics"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("cocoa-wayctl --json machines")
+    );
     let disk = &lab["viewer_kit"]["panel_media"];
     assert_eq!(disk["volume"], "COCOA_WAY");
     assert_eq!(disk["read_only"], true);
     assert_eq!(disk["host_share"], false);
     assert_eq!(disk["automatic_install"], false);
-    assert!(lab["viewer_kit"]["panel_custom_keyboard"].as_str().unwrap().contains("--manual-start"));
+    assert!(
+        lab["viewer_kit"]["panel_custom_keyboard"]
+            .as_str()
+            .unwrap()
+            .contains("--manual-start")
+    );
     assert_eq!(lab["viewer_kit"]["audio_default"], false);
     assert_eq!(
         lab["gtk"]["playback"],
@@ -661,7 +777,11 @@ fn acceleration_plan_pins_game_pacing_separately() {
 #[cfg(all(test, not(feature = "desktop-seat-lab")))]
 #[test]
 fn desktop_seat_has_no_default_local_handler() {
-    for args in [vec!["info"], vec!["inspect", "dir"], vec!["verify-pin", "dir", "bad"]] {
+    for args in [
+        vec!["info"],
+        vec!["inspect", "dir"],
+        vec!["verify-pin", "dir", "bad"],
+    ] {
         let args: Vec<_> = args.into_iter().map(String::from).collect();
         assert!(local("desktop-seat", &args).unwrap().is_none());
     }
@@ -673,14 +793,29 @@ fn desktop_seat_requires_explicit_local_info() {
     let info = local("desktop-seat", &["info".into()]).unwrap().unwrap();
     assert_eq!(info, desktop_seat::guide());
     assert_eq!(info["status"], "guide_only");
-    assert_eq!(info["preflight"], serde_json::json!({"available":null,"checked":false}));
+    assert_eq!(
+        info["preflight"],
+        serde_json::json!({"available":null,"checked":false})
+    );
     assert!(info["launch"].is_null());
     assert_eq!(info["manual"]["ticket_scope"], "window_only");
     for args in [
-        vec![], vec!["boot"], vec!["run"], vec!["check"], vec!["qa"], vec!["info", "extra"],
-        vec!["--run", "pin"], vec!["login"], vec!["preview"], vec!["info", "--owner-fd", "3"],
-        vec!["inspect"], vec!["inspect", ""], vec!["inspect", "dir", "extra"],
-        vec!["verify-pin"], vec!["verify-pin", "dir"], vec!["verify-pin", "dir", "bad"],
+        vec![],
+        vec!["boot"],
+        vec!["run"],
+        vec!["check"],
+        vec!["qa"],
+        vec!["info", "extra"],
+        vec!["--run", "pin"],
+        vec!["login"],
+        vec!["preview"],
+        vec!["info", "--owner-fd", "3"],
+        vec!["inspect"],
+        vec!["inspect", ""],
+        vec!["inspect", "dir", "extra"],
+        vec!["verify-pin"],
+        vec!["verify-pin", "dir"],
+        vec!["verify-pin", "dir", "bad"],
     ] {
         let args: Vec<_> = args.into_iter().map(String::from).collect();
         assert!(local("desktop-seat", &args).is_err());
@@ -690,9 +825,20 @@ fn desktop_seat_requires_explicit_local_info() {
 #[cfg(test)]
 #[test]
 fn local_app_options_are_separate_from_guest_argv() {
-    let args = ["dx12", "file name.exe", "--asset", "media/a.dat", "--asset-dir", "my maps",
-                "--", "--help", "--json", "one two", "--asset-dir"]
-        .map(String::from);
+    let args = [
+        "dx12",
+        "file name.exe",
+        "--asset",
+        "media/a.dat",
+        "--asset-dir",
+        "my maps",
+        "--",
+        "--help",
+        "--json",
+        "one two",
+        "--asset-dir",
+    ]
+    .map(String::from);
     let app = application_args(&args).unwrap();
     assert!(app.dx12 && !app.continuous);
     assert_eq!(app.exe, PathBuf::from("file name.exe"));
@@ -703,18 +849,43 @@ fn local_app_options_are_separate_from_guest_argv() {
     let app = application_args(&session).unwrap();
     assert!(app.continuous && !app.local_saves && !app.dx12);
     assert_eq!(app.argv, ["--session"]);
-    let save = ["--session", "--local-saves", "dx12", "a.exe", "--", "--local-saves"].map(String::from);
+    let save = [
+        "--session",
+        "--local-saves",
+        "dx12",
+        "a.exe",
+        "--",
+        "--local-saves",
+    ]
+    .map(String::from);
     let app = application_args(&save).unwrap();
     assert!(app.continuous && app.local_saves && app.dx12);
     assert_eq!(app.argv, ["--local-saves"]);
     assert!(application_args(&save[1..]).is_err());
     assert!(!application_args(&save[2..]).unwrap().local_saves);
-    assert!(application_args(&["--session", "--local-saves", "--local-saves", "dx11", "a.exe"].map(String::from)).is_err());
+    assert!(
+        application_args(
+            &[
+                "--session",
+                "--local-saves",
+                "--local-saves",
+                "dx11",
+                "a.exe"
+            ]
+            .map(String::from)
+        )
+        .is_err()
+    );
     assert!(application_args(&session[..1]).is_err());
     assert!(application_args(&["dx12", "test.exe", "--session"].map(String::from)).is_err());
-    for args in [&["dx11"][..], &["dx12", "a.exe", "--asset-dir"], &["dx12", "a.exe", "--asset"],
-                 &["dx11", "a.exe", "--socket", "test"],
-                 &["dx12", "--json"], &["dx9", "a.exe"]] {
+    for args in [
+        &["dx11"][..],
+        &["dx12", "a.exe", "--asset-dir"],
+        &["dx12", "a.exe", "--asset"],
+        &["dx11", "a.exe", "--socket", "test"],
+        &["dx12", "--json"],
+        &["dx9", "a.exe"],
+    ] {
         assert!(application_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err());
     }
     assert!(local("app-run", &["dx11".into(), "a.exe".into()]).is_err());
@@ -732,27 +903,50 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
     ] {
         let app = runtime_guide::app_preview(
             game_preview::library::Entries {
-                preview: [true, false], session: [false, true], dx12_opaque_root: true, x86: true, heaven: true,
+                preview: [true, false],
+                session: [false, true],
+                dx12_opaque_root: true,
+                x86: true,
+                heaven: true,
                 save_slots: [false, true, true],
             },
-            true, Some(Err(error)),
+            true,
+            Some(Err(error)),
         );
         assert_eq!(app["library"]["readiness"], state);
         assert_eq!(app["library"]["matching_entries"], true);
-        assert_eq!(app["session"]["dx12"]["direct_composition_single_opaque_root"], true);
-        assert!(app["dx12"].get("direct_composition_single_opaque_root").is_none());
+        assert_eq!(
+            app["session"]["dx12"]["direct_composition_single_opaque_root"],
+            true
+        );
+        assert!(
+            app["dx12"]
+                .get("direct_composition_single_opaque_root")
+                .is_none()
+        );
         for route in [
-            &app["dx11"], &app["session"]["dx12"], &app["session"]["x86_dx11"],
+            &app["dx11"],
+            &app["session"]["dx12"],
+            &app["session"]["x86_dx11"],
             &app["catalog"]["heaven-4.0"],
         ] {
             assert_eq!(route["pinned_entry"], true);
             assert!(route["launch"].is_null());
         }
-        assert!(app["next"].as_str().unwrap().contains("cocoa-wayctl app-preview"));
+        assert!(
+            app["next"]
+                .as_str()
+                .unwrap()
+                .contains("cocoa-wayctl app-preview")
+        );
     }
     let book = runtime_guide::app_preview(
-        game_preview::library::Entries { heaven: true, ..Default::default() },
-        false, Some(Ok(())),
+        game_preview::library::Entries {
+            heaven: true,
+            ..Default::default()
+        },
+        false,
+        Some(Ok(())),
     );
     assert_eq!(book["library"]["readiness"], "ready_for_validation");
     assert_eq!(book["library"]["storage"], "sufficient");
@@ -763,10 +957,7 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
     assert!(book["session"]["x86_dx11"]["launch"].is_null());
     assert!(book["dx11"]["launch"].is_null());
 
-    let absent = runtime_guide::app_preview(
-        Default::default(),
-        false, None,
-    );
+    let absent = runtime_guide::app_preview(Default::default(), false, None);
     let expected = if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "unsupported_host"
     } else if game_preview::library::paired_dir().is_some() {
@@ -776,7 +967,10 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
     };
     assert_eq!(absent["library"]["readiness"], expected);
     assert_eq!(absent["library"]["storage"], "not_checked");
-    assert_eq!(absent["session"]["dx12"]["direct_composition_single_opaque_root"], false);
+    assert_eq!(
+        absent["session"]["dx12"]["direct_composition_single_opaque_root"],
+        false
+    );
 }
 
 #[cfg(test)]
@@ -784,37 +978,108 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
 fn local_guides_validate_arity_before_any_socket_request() {
     assert!(local("machines", &[]).unwrap().is_none());
     let linux = local("machine-plan", &["linux".into()]).unwrap().unwrap();
-    assert_eq!(linux["profiles"][0]["network_policy"]["choices"], serde_json::json!(["nat","offline"]));
+    assert_eq!(
+        linux["profiles"][0]["network_policy"]["choices"],
+        serde_json::json!(["nat", "offline"])
+    );
     assert!(local("app-inspect", &[]).is_err());
     assert!(local("app-inspect", &["--directx".into()]).is_err());
-    let tcg = local("machine-plan", &["windows-tcg".into()]).unwrap().unwrap();
+    let tcg = local("machine-plan", &["windows-tcg".into()])
+        .unwrap()
+        .unwrap();
     assert_eq!(tcg["profiles"][0]["data_iso"]["mcp_can_attach"], false);
-    assert_eq!(tcg["profiles"][0]["installer_once"]["requires_local_confirmation"], true);
-    assert!(local("machine-plan", &["windows-tcg".into(), "installer.iso".into()]).is_err());
+    assert_eq!(
+        tcg["profiles"][0]["installer_once"]["requires_local_confirmation"],
+        true
+    );
+    assert!(
+        local(
+            "machine-plan",
+            &["windows-tcg".into(), "installer.iso".into()]
+        )
+        .is_err()
+    );
     assert!(local("machine-plan", &["bad".into()]).is_err());
-    assert_eq!(local("game-preview", &[]).unwrap().unwrap()["vm_started"], false);
-    for args in [vec![], vec!["sopwith".into()], vec!["other".into(), "qa".into()],
-                 vec!["scene12".into(), "play".into()],
-                 vec!["scene12".into(), "qa".into(), "linux-x64-umu".into()],
-                 vec!["scene12".into(), "play".into(), "/tmp/kit".into()],
-                 vec!["scene12".into(), "play".into(), "linux-x64-umu".into(), "extra".into()],
-                 vec!["librequake".into(), "qa".into(), "portable".into()],
-                 vec!["librequake".into(), "play".into(), "audio".into()],
-                 vec!["librequake".into(), "qa".into(), "audio".into(), "audio".into()],
-                 vec!["librequake".into(), "qa".into(), "x64".into(), "--interactive".into()],
-                 vec!["librequake".into(), "play".into(), "x64".into(), "qa".into()],
-                 vec!["librequake".into(), "play".into(), "/tmp/kit".into()],
-                 vec!["librequake".into(), "start".into()],
-                 vec!["librequake".into(), "play".into(), "x64-audio".into()],
-                 vec!["librequake".into(), "play".into(), "x64-sustain".into()],
-                 vec!["librequake".into(), "qa".into(), "x64-audio".into(), "/tmp".into()],
-                 vec!["librequake".into(), "qa".into(), "x64-sustain".into(), "/tmp".into()],
-                 vec!["sopwith".into(), "unknown".into()],
-                 vec!["sopwith".into(), "play".into(), "windows".into(), "--owner-console".into()],
-                 vec!["sopwith".into(), "qa".into(), "q2".into(), "--owner-console".into()],
-                 vec!["sopwith".into(), "qa".into(), "/tmp/kit".into()],
-                 vec!["sopwith".into(), "play".into(), "gamepad".into(), "q2".into()],
-                 vec!["sopwith".into(), "qa".into(), "q2".into(), "portable".into()]] {
+    assert_eq!(
+        local("game-preview", &[]).unwrap().unwrap()["vm_started"],
+        false
+    );
+    for args in [
+        vec![],
+        vec!["sopwith".into()],
+        vec!["other".into(), "qa".into()],
+        vec!["scene12".into(), "play".into()],
+        vec!["scene12".into(), "qa".into(), "linux-x64-umu".into()],
+        vec!["scene12".into(), "play".into(), "/tmp/kit".into()],
+        vec![
+            "scene12".into(),
+            "play".into(),
+            "linux-x64-umu".into(),
+            "extra".into(),
+        ],
+        vec!["librequake".into(), "qa".into(), "portable".into()],
+        vec!["librequake".into(), "play".into(), "audio".into()],
+        vec![
+            "librequake".into(),
+            "qa".into(),
+            "audio".into(),
+            "audio".into(),
+        ],
+        vec![
+            "librequake".into(),
+            "qa".into(),
+            "x64".into(),
+            "--interactive".into(),
+        ],
+        vec![
+            "librequake".into(),
+            "play".into(),
+            "x64".into(),
+            "qa".into(),
+        ],
+        vec!["librequake".into(), "play".into(), "/tmp/kit".into()],
+        vec!["librequake".into(), "start".into()],
+        vec!["librequake".into(), "play".into(), "x64-audio".into()],
+        vec!["librequake".into(), "play".into(), "x64-sustain".into()],
+        vec![
+            "librequake".into(),
+            "qa".into(),
+            "x64-audio".into(),
+            "/tmp".into(),
+        ],
+        vec![
+            "librequake".into(),
+            "qa".into(),
+            "x64-sustain".into(),
+            "/tmp".into(),
+        ],
+        vec!["sopwith".into(), "unknown".into()],
+        vec![
+            "sopwith".into(),
+            "play".into(),
+            "windows".into(),
+            "--owner-console".into(),
+        ],
+        vec![
+            "sopwith".into(),
+            "qa".into(),
+            "q2".into(),
+            "--owner-console".into(),
+        ],
+        vec!["sopwith".into(), "qa".into(), "/tmp/kit".into()],
+        vec![
+            "sopwith".into(),
+            "play".into(),
+            "gamepad".into(),
+            "q2".into(),
+        ],
+        vec![
+            "sopwith".into(),
+            "qa".into(),
+            "q2".into(),
+            "portable".into(),
+        ],
+    ] {
         assert!(local("game-run", &args).is_err());
     }
     assert!(local("app-plan", &["pe".into()]).is_err());

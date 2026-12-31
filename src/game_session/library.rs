@@ -8,8 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const INVALID: &str =
-    "Choose a compatible Cocoa-Way app runtime folder on local APFS storage.";
+const INVALID: &str = "Choose a compatible Cocoa-Way app runtime folder on local APFS storage.";
 const OFFLINE: &str = "The selected app runtime is offline or invalid. Reconnect it, select another folder or reset it.";
 
 pub(crate) fn select(folder: Option<&Path>) -> io::Result<()> {
@@ -70,12 +69,17 @@ pub(super) struct LeasedRoot {
 impl Lease {
     pub(super) fn acquire(bin: &Path) -> io::Result<Self> {
         let _settings = config_file::ConfigLock::acquire(&library::setting()?)?;
-        let root = library::selection().root.ok_or_else(|| io::Error::other(OFFLINE))?;
+        let root = library::selection()
+            .root
+            .ok_or_else(|| io::Error::other(OFFLINE))?;
         let _runtime = (root != bin)
             .then(|| PreviewLease::acquire(&root))
             .transpose()?;
         Ok(Self {
-            root: LeasedRoot { path: root, saves: None },
+            root: LeasedRoot {
+                path: root,
+                saves: None,
+            },
             _settings,
             _runtime,
         })

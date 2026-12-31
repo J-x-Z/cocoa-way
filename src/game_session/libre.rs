@@ -117,7 +117,8 @@ pub(super) fn failure(qa: bool, bytes: &[u8], code: i32) -> io::Error {
         "LibreQuake did not confirm entry into the level."
     } else if end["presentation_valid"] == false {
         let p = &end["presentation"];
-        if p["presented_nonzero"] == 0 && p["mtl_submitted"].as_u64().is_some_and(|n| n > 0)
+        if p["presented_nonzero"] == 0
+            && p["mtl_submitted"].as_u64().is_some_and(|n| n > 0)
             && p["mtl_submitted"] == p["presented_missing"]
         {
             NO_DISPLAY_TIMES
@@ -143,7 +144,9 @@ pub(super) fn validate_audio(bytes: &[u8]) -> io::Result<LibreReceipt> {
     let (begin, end) = bound(true, bytes, crate::game_preview::AUDIO_MANIFEST)?;
     let mut receipt = check_game(true, &begin, &end)?;
     receipt.audio_qa = Some(focus_audio::check(&end["audio"]).ok_or_else(|| {
-        io::Error::other("The muted audio stream did not confirm continuous playback timing and focus recovery.")
+        io::Error::other(
+            "The muted audio stream did not confirm continuous playback timing and focus recovery.",
+        )
     })?);
     Ok(receipt)
 }
@@ -385,10 +388,14 @@ mod tests {
         assert!(checks(&first, &last).is_ok());
         assert!(run(true, &first, &last).is_err());
         for (field, value) in [
-            ("/audio/sink/underruns", json!(1)), ("/audio/source/digest", json!(7)),
-            ("/audio/host_zero/nonzero", json!(1)), ("/audio/playback", json!(true)),
-            ("/audio/capture", json!(true)), ("/audio/attribution/segments/0/resume_slot", json!(897)),
-            ("/audio/attribution/game_frames", json!(u64::MAX)), ("/seat_verified", json!(false)),
+            ("/audio/sink/underruns", json!(1)),
+            ("/audio/source/digest", json!(7)),
+            ("/audio/host_zero/nonzero", json!(1)),
+            ("/audio/playback", json!(true)),
+            ("/audio/capture", json!(true)),
+            ("/audio/attribution/segments/0/resume_slot", json!(897)),
+            ("/audio/attribution/game_frames", json!(u64::MAX)),
+            ("/seat_verified", json!(false)),
         ] {
             let mut broken = last.clone();
             *broken.pointer_mut(field).unwrap() = value;
@@ -402,8 +409,10 @@ mod tests {
         last["clean_session"] = json!(false);
         last["status"] = json!(6);
         last["presentation_valid"] = json!(false);
-        last["presentation"] = json!({"mtl_submitted":8, "presented_nonzero":0,"presented_missing":8});
-        let reason = |row: &Value| failure(false, format!("{first}\n{row}\n").as_bytes(), 6).to_string();
+        last["presentation"] =
+            json!({"mtl_submitted":8, "presented_nonzero":0,"presented_missing":8});
+        let reason =
+            |row: &Value| failure(false, format!("{first}\n{row}\n").as_bytes(), 6).to_string();
         assert_eq!(reason(&last), NO_DISPLAY_TIMES);
         assert!(run(false, &first, &last).is_err());
         last["presentation"]["presented_missing"] = json!(7);

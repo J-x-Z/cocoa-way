@@ -314,7 +314,9 @@ fn show_preview_guide(mtm: MainThreadMarker) {
             }
         }
         let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(&tr("Could not open the Developer Preview Guide")));
+        alert.setMessageText(&NSString::from_str(&tr(
+            "Could not open the Developer Preview Guide",
+        )));
         alert.setInformativeText(&NSString::from_str(&tr(
             "Check that Developer Preview.html is in the app's Contents/Resources folder.",
         )));
@@ -1188,7 +1190,13 @@ mod tests {
             preview_guide_path(&app.join("MacOS/cocoa-way")),
             Some(app.join("Resources/Developer Preview.html"))
         );
-        assert_eq!(preview_guide_path(Path::new("/tmp/target/debug/cocoa-way")), None);
-        assert_eq!(preview_guide_path(Path::new("/tmp/Contents/MacOS/cocoa-way")), None);
+        assert_eq!(
+            preview_guide_path(Path::new("/tmp/target/debug/cocoa-way")),
+            None
+        );
+        assert_eq!(
+            preview_guide_path(Path::new("/tmp/Contents/MacOS/cocoa-way")),
+            None
+        );
     }
 }

@@ -13,16 +13,22 @@ const HEADER: usize = 72;
 const MAX_BODY: usize = DEVICE_SIZE as usize - HEADER;
 const CURRENT: &str = "current.cws";
 const PREVIOUS: &str = "previous.cws";
-const FLAGS: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC).union(OFlags::NONBLOCK);
-pub(crate) const UNAVAILABLE: &str =
-    "Local saves require a compatible standalone app session runtime. Review the runtime or choose Temporary.";
-pub(crate) const UNREADABLE: &str =
-    "Cannot open this app's local saves. Check the library's Local Saves folder and its backup, or choose Temporary.";
-pub(crate) const NOT_SAVED: &str = "Local save transfer failed. Check Local Saves; the previous data was not discarded.";
-pub(crate) const EMPTY: &str = "No supported save files were returned. Existing local saves were kept.";
+const FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+pub(crate) const UNAVAILABLE: &str = "Local saves require a compatible standalone app session runtime. Review the runtime or choose Temporary.";
+pub(crate) const UNREADABLE: &str = "Cannot open this app's local saves. Check the library's Local Saves folder and its backup, or choose Temporary.";
+pub(crate) const NOT_SAVED: &str =
+    "Local save transfer failed. Check Local Saves; the previous data was not discarded.";
+pub(crate) const EMPTY: &str =
+    "No supported save files were returned. Existing local saves were kept.";
 
 fn check(ok: bool) -> io::Result<()> {
-    if ok { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) }
+    if ok {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
 }
 
 fn private_dir(parent: &File, name: &str) -> io::Result<File> {
@@ -30,17 +36,29 @@ fn private_dir(parent: &File, name: &str) -> io::Result<File> {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    let dir = File::from(fs::openat(parent, name, FLAGS | OFlags::DIRECTORY, Mode::empty())?);
+    let dir = File::from(fs::openat(
+        parent,
+        name,
+        FLAGS | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?);
     let m = dir.metadata()?;
-    check(m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700
-        && m.dev() == parent.metadata()?.dev())?;
+    check(
+        m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o700
+            && m.dev() == parent.metadata()?.dev(),
+    )?;
     Ok(dir)
 }
 
 fn private_file(file: &File) -> io::Result<u64> {
     let m = file.metadata()?;
-    check(m.is_file() && m.nlink() == 1 && m.mode() & 0o7777 == 0o600
-        && m.uid() == unsafe { libc::geteuid() })?;
+    check(
+        m.is_file()
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600
+            && m.uid() == unsafe { libc::geteuid() },
+    )?;
     Ok(m.len())
 }
 
@@ -60,11 +78,15 @@ fn read_body(file: &File, magic: &[u8; 4], binding: &[u8]) -> io::Result<Vec<u8>
     let mut h = [0; HEADER];
     file.read_exact_at(&mut h, 0)?;
     let len = u32::from_le_bytes(h[36..40].try_into().unwrap()) as usize;
-    check(len <= MAX_BODY && size == if magic == b"CWO1" {
-        DEVICE_SIZE
-    } else {
-        (HEADER + len) as u64
-    })?;
+    check(
+        len <= MAX_BODY
+            && size
+                == if magic == b"CWO1" {
+                    DEVICE_SIZE
+                } else {
+                    (HEADER + len) as u64
+                },
+    )?;
     let mut body = vec![0; len];
     file.read_exact_at(&mut body, HEADER as u64)?;
     check(h == header(magic, binding, &body))?;
@@ -74,22 +96,62 @@ fn read_body(file: &File, magic: &[u8; 4], binding: &[u8]) -> io::Result<Vec<u8>
 
 fn allowed(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
-    if parts.len() > 12 || parts.iter().any(|p| {
-        p.is_empty() || p.len() > 128 || p.starts_with('.') || p.ends_with(['.', ' '])
-            || p.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
-            || p.chars().any(char::is_control)
-            || matches!(p.to_ascii_lowercase().as_str(), "steam" | "valve" | "steamapps" | "userdata" | "temp" | "cache" | "logs")
-    }) {
+    if parts.len() > 12
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || p.len() > 128
+                || p.starts_with('.')
+                || p.ends_with(['.', ' '])
+                || p.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+                || p.chars().any(char::is_control)
+                || matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "steam" | "valve" | "steamapps" | "userdata" | "temp" | "cache" | "logs"
+                )
+        })
+    {
         return false;
     }
-    let in_scope = matches!(parts.as_slice(),
-        ["Saved Games", _, ..] | ["Documents", "My Games", _, ..]
-        | ["AppData", "LocalLow", _, ..]
-        | ["AppData", "Roaming", "Godot", "app_userdata", _, ..]
-        | ["AppData", "Local", _, "Saved", "SaveGames" | "Config", _, ..]);
-    in_scope && path.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(),
-        "sav" | "save" | "dat" | "json" | "ini" | "cfg" | "bin" | "xml" | "res" | "tres"
-        | "rpgsave" | "rmmzsave" | "bak" | "slot" | "profile" | "settings" | "prefs" | "config"))
+    let in_scope = matches!(
+        parts.as_slice(),
+        ["Saved Games", _, ..]
+            | ["Documents", "My Games", _, ..]
+            | ["AppData", "LocalLow", _, ..]
+            | ["AppData", "Roaming", "Godot", "app_userdata", _, ..]
+            | [
+                "AppData",
+                "Local",
+                _,
+                "Saved",
+                "SaveGames" | "Config",
+                _,
+                ..
+            ]
+    );
+    in_scope
+        && path.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "sav"
+                    | "save"
+                    | "dat"
+                    | "json"
+                    | "ini"
+                    | "cfg"
+                    | "bin"
+                    | "xml"
+                    | "res"
+                    | "tres"
+                    | "rpgsave"
+                    | "rmmzsave"
+                    | "bak"
+                    | "slot"
+                    | "profile"
+                    | "settings"
+                    | "prefs"
+                    | "config"
+            )
+        })
 }
 
 fn validate(mut data: &[u8]) -> io::Result<()> {
@@ -103,11 +165,18 @@ fn validate(mut data: &[u8]) -> io::Result<()> {
         let name = std::str::from_utf8(&data[..n]).map_err(|_| io::ErrorKind::InvalidData)?;
         check(allowed(name) && names.insert(name.to_lowercase()))?;
         let bytes = &data[n..n + size];
-        check(!bytes.starts_with(b"MZ") && !bytes.starts_with(b"\x7fELF") && !bytes.starts_with(b"#!"))?;
+        check(
+            !bytes.starts_with(b"MZ")
+                && !bytes.starts_with(b"\x7fELF")
+                && !bytes.starts_with(b"#!"),
+        )?;
         data = &data[n + size..];
     }
     for name in &names {
-        check(name.match_indices('/').all(|(i, _)| !names.contains(&name[..i])))?;
+        check(
+            name.match_indices('/')
+                .all(|(i, _)| !names.contains(&name[..i])),
+        )?;
     }
     Ok(())
 }
@@ -130,15 +199,21 @@ struct Pending {
 
 impl Pending {
     fn new(dir: File, name: String) -> io::Result<Self> {
-        let file = File::from(fs::openat(&dir, name.as_str(), FLAGS | OFlags::CREATE | OFlags::EXCL
-            | OFlags::RDWR, Mode::RUSR | Mode::WUSR)?);
+        let file = File::from(fs::openat(
+            &dir,
+            name.as_str(),
+            FLAGS | OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         let pending = Self { dir, name, file };
         check(private_file(&pending.file)? == 0)?;
         Ok(pending)
     }
 
     fn still_owned(&self) -> bool {
-        let Ok(m) = self.file.metadata() else { return false };
+        let Ok(m) = self.file.metadata() else {
+            return false;
+        };
         fs::statat(&self.dir, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|s| s.st_dev as u64 == m.dev() && s.st_ino as u64 == m.ino())
     }
@@ -183,13 +258,23 @@ impl Transfer {
         let mut random = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce = format!("{:032x}", u128::from_be_bytes(random));
-        let mut exchange = Pending::new(private_dir(&ready, "state")?, format!(".save-{nonce}.raw"))?;
+        let mut exchange =
+            Pending::new(private_dir(&ready, "state")?, format!(".save-{nonce}.raw"))?;
         let body = original.as_deref().unwrap_or_default();
         exchange.file.set_len(DEVICE_SIZE)?;
-        exchange.file.write_all(&header(b"CWI1", nonce.as_bytes(), body))?;
+        exchange
+            .file
+            .write_all(&header(b"CWI1", nonce.as_bytes(), body))?;
         exchange.file.write_all(body)?;
         exchange.file.sync_all()?;
-        Ok(Self { slot, key, nonce, exchange, original, revoked: false })
+        Ok(Self {
+            slot,
+            key,
+            nonce,
+            exchange,
+            original,
+            revoked: false,
+        })
     }
 
     pub(super) fn nonce(&self) -> &str {
@@ -223,7 +308,10 @@ impl Transfer {
     }
 
     fn replace(&self, body: &[u8]) -> io::Result<()> {
-        check(self.exchange.still_owned() && snapshot(&self.slot, CURRENT, &self.key)? == self.original)?;
+        check(
+            self.exchange.still_owned()
+                && snapshot(&self.slot, CURRENT, &self.key)? == self.original,
+        )?;
         if let Some(old) = &self.original {
             if old == body {
                 return Ok(());

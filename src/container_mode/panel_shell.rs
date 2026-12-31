@@ -662,11 +662,15 @@ impl WidePage {
                     "Ready"
                 } else {
                     "Unavailable"
-                }).into_owned()
+                })
+                .into_owned()
             };
             let grid = summary_grid(
                 [
-                    ("Host architecture", crate::machines::architecture().to_owned()),
+                    (
+                        "Host architecture",
+                        crate::machines::architecture().to_owned(),
+                    ),
                     ("DX11 · x64", availability(view.local_modes[0])),
                     ("DX12 · x64", availability(view.local_modes[1])),
                 ],

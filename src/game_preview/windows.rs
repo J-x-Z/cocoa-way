@@ -88,7 +88,12 @@ pub(crate) fn entry() -> Option<(PathBuf, String)> {
 pub(crate) const SCANOUT_SHA: &str =
     "3599f7624f024f76fe422ce8aee5b46c207662703438a85278b0dd557cd462a2";
 const DIRECT: &[(&str, u64, &str, bool)] = &[
-    ("r9desk/target/window-v2/launch.py", 10035, SCANOUT_SHA, false),
+    (
+        "r9desk/target/window-v2/launch.py",
+        10035,
+        SCANOUT_SHA,
+        false,
+    ),
     (
         "r9console/next/target/kit-f4edd163632ddf54/WindowsConsole",
         417616,
@@ -112,7 +117,11 @@ const DIRECT: &[(&str, u64, &str, bool)] = &[
 /// The console and helper identify the direct kit independently of the Q2 preview.
 /// Disk, VM, and worker checks are deferred to the explicitly launched supervisor.
 pub(crate) fn scanout() -> Option<PathBuf> {
-    if !cfg!(all(debug_assertions, target_arch = "aarch64", target_os = "macos")) {
+    if !cfg!(all(
+        debug_assertions,
+        target_arch = "aarch64",
+        target_os = "macos"
+    )) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
@@ -145,7 +154,11 @@ pub(crate) const READY_BINDING: &str =
     "811bf611b8507456c694f2273f1527b558f0dadbed51ea2ac661929d792547b1";
 
 pub(crate) fn ready() -> Option<PathBuf> {
-    if !cfg!(all(debug_assertions, target_arch = "aarch64", target_os = "macos")) {
+    if !cfg!(all(
+        debug_assertions,
+        target_arch = "aarch64",
+        target_os = "macos"
+    )) {
         return None;
     }
     let folder = transport(&std::env::current_exe().ok()?)?.join("v11c-window");
@@ -173,7 +186,7 @@ fn ready_at(folder: &Path, launch: (u64, &str), binding: &str) -> Option<PathBuf
     (m.mode() & 0o7777 == 0o400
         && (1..=65536).contains(&m.len())
         && pinned(&manifest, m.len(), binding, false))
-        .then_some(entry)
+    .then_some(entry)
 }
 
 fn transport(exe: &Path) -> Option<PathBuf> {
@@ -182,7 +195,11 @@ fn transport(exe: &Path) -> Option<PathBuf> {
     if bin.file_name()? != "debug" || target.file_name()? != "target" {
         return None;
     }
-    Some(target.parent()?.join("experiments/windows-graphics/vgpu-core/win-transport"))
+    Some(
+        target
+            .parent()?
+            .join("experiments/windows-graphics/vgpu-core/win-transport"),
+    )
 }
 
 fn locate(exe: &Path) -> Option<(PathBuf, String)> {

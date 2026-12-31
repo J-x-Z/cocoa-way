@@ -77,7 +77,9 @@ pub(crate) struct LibreKits {
 
 impl LibreKits {
     pub fn available() -> Self {
-        let [fte_play, fte_qa] = FteKit::installed().unwrap_or_default().map(|x| x.map(|v| v.0));
+        let [fte_play, fte_qa] = FteKit::installed()
+            .unwrap_or_default()
+            .map(|x| x.map(|v| v.0));
         Self {
             play: libre_runner(false).is_some(),
             qa: libre_runner(true).is_some(),
@@ -142,7 +144,11 @@ pub(crate) const AUDIO_MANIFEST: &str =
 // inventory. Match its exact layout without opening or hashing 8 GiB during
 // discovery. The runner still verifies the full binding before cloning.
 fn audio_base(kit: &Path) -> Option<PathBuf> {
-    Some(kit.ancestors().nth(5)?.join("target/echo2-seat/LibreQuakeLive/kit/runtime/base.ext4"))
+    Some(
+        kit.ancestors()
+            .nth(5)?
+            .join("target/echo2-seat/LibreQuakeLive/kit/runtime/base.ext4"),
+    )
 }
 
 pub(crate) fn libre_audio_runner() -> std::io::Result<PathBuf> {
@@ -152,18 +158,28 @@ pub(crate) fn libre_audio_runner() -> std::io::Result<PathBuf> {
         return Err(unavailable());
     }
     let bin = std::env::current_exe()?;
-    let kit = bin.parent().ok_or_else(unavailable)?.join("AudioQA/LibreQuakeLive/kit");
+    let kit = bin
+        .parent()
+        .ok_or_else(unavailable)?
+        .join("AudioQA/LibreQuakeLive/kit");
     let runner = pinned_entry(
         kit.clone(),
         "cw-libre",
-        (128800, "c2abac5c938d91f40628ec04dbe2f40147fbc7963696464aa8954ab3df42e5ee"),
+        (
+            128800,
+            "c2abac5c938d91f40628ec04dbe2f40147fbc7963696464aa8954ab3df42e5ee",
+        ),
         (9074, AUDIO_MANIFEST),
-    ).ok_or_else(unavailable)?;
+    )
+    .ok_or_else(unavailable)?;
     let base = audio_base(&kit).ok_or_else(unavailable)?;
     if fs::canonicalize(&base).ok().as_ref() != Some(&base)
         || !fs::symlink_metadata(&base).is_ok_and(|m| {
-            m.is_file() && m.mode() & 0o7777 == 0o400 && m.nlink() == 1
-                && m.uid() == unsafe { libc::geteuid() } && m.len() == 8 * 1024 * 1024 * 1024
+            m.is_file()
+                && m.mode() & 0o7777 == 0o400
+                && m.nlink() == 1
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.len() == 8 * 1024 * 1024 * 1024
         })
     {
         return Err(Error::other(
@@ -199,13 +215,25 @@ pub(crate) struct FtePin {
 pub(crate) fn fte_pin(qa: bool) -> FtePin {
     if qa {
         FtePin {
-            executable: (162224, "a5f4f59669de55c8f861c21c86baa8fb2eb5247e9d0c714856a87b188363bc15"),
-            manifest: (7538, "a4a825c56fbc1869f554664c7d12e445079c149f055342820c6a720a0ad41056"),
+            executable: (
+                162224,
+                "a5f4f59669de55c8f861c21c86baa8fb2eb5247e9d0c714856a87b188363bc15",
+            ),
+            manifest: (
+                7538,
+                "a4a825c56fbc1869f554664c7d12e445079c149f055342820c6a720a0ad41056",
+            ),
         }
     } else {
         FtePin {
-            executable: (145504, "42b3b65b79196ad4352804c7b77a058d5c0a1aea63af73f4d591552b4f808b91"),
-            manifest: (7542, "eca05cb8a9387be94e45d0684961ebbbac0e4624589fe55a797aa5b96284a1c8"),
+            executable: (
+                145504,
+                "42b3b65b79196ad4352804c7b77a058d5c0a1aea63af73f4d591552b4f808b91",
+            ),
+            manifest: (
+                7542,
+                "eca05cb8a9387be94e45d0684961ebbbac0e4624589fe55a797aa5b96284a1c8",
+            ),
         }
     }
 }
@@ -301,74 +329,170 @@ impl FteKit {
         Some(match (self, qa) {
             (Self::StreamCadence | Self::Sustain92, false) => return None,
             (Self::Sustain92, true) => FtePin {
-                executable: (196240, "ca84a5bee92e31ae27ea52bcd8f89b88e3e66e5b4b7d25622ab32234cfdf9c3e"),
-                manifest: (9466, "39fd42d18ac8aef8ff5a43286625e22c1949963f918c278ed5c3105b7a588111"),
+                executable: (
+                    196240,
+                    "ca84a5bee92e31ae27ea52bcd8f89b88e3e66e5b4b7d25622ab32234cfdf9c3e",
+                ),
+                manifest: (
+                    9466,
+                    "39fd42d18ac8aef8ff5a43286625e22c1949963f918c278ed5c3105b7a588111",
+                ),
             },
             (Self::StreamCadence, true) => FtePin {
-                executable: (212080, "3e2e3f3b8849a04fb82d8ed7be5727c6f7af2adf4146d2bf4283cc06597ef62f"),
-                manifest: (10470, "91e4b2245d6ded7962af14889816ba0fc2dfc319d499d9a373aa19f80a7134b4"),
+                executable: (
+                    212080,
+                    "3e2e3f3b8849a04fb82d8ed7be5727c6f7af2adf4146d2bf4283cc06597ef62f",
+                ),
+                manifest: (
+                    10470,
+                    "91e4b2245d6ded7962af14889816ba0fc2dfc319d499d9a373aa19f80a7134b4",
+                ),
             },
             (Self::ReadyJournal, _) => fte_pin(qa),
             // AetherVenus2 pins.json SHA-256: 6ebde4adf596750f30c34633950e73ad4d10e1f8c6d461df23307c5e922b2ac4.
             (Self::AetherVenus2, true) => FtePin {
-                executable: (179520, "ff3bf44771adb7e49cce03a8edbc69e5e5d371d7c5bbbc15c3dc0a43002a569d"),
-                manifest: (8471, "0f4e6edb7da0a5af4b0fae2f524efb2e4f36a0af006d35411b8d4feabd8c4bc7"),
+                executable: (
+                    179520,
+                    "ff3bf44771adb7e49cce03a8edbc69e5e5d371d7c5bbbc15c3dc0a43002a569d",
+                ),
+                manifest: (
+                    8471,
+                    "0f4e6edb7da0a5af4b0fae2f524efb2e4f36a0af006d35411b8d4feabd8c4bc7",
+                ),
             },
             (Self::AetherVenus2, false) => FtePin {
-                executable: (179216, "bbd90c3874f4a7433fcf53b0babc0f2bf36a558d4f2da8cbbdfb9002ce9f6011"),
-                manifest: (8475, "59758a99adae23cd9475a3fb2897ae7f6b45bc15c151ea791b72ca25d29c0ea6"),
+                executable: (
+                    179216,
+                    "bbd90c3874f4a7433fcf53b0babc0f2bf36a558d4f2da8cbbdfb9002ce9f6011",
+                ),
+                manifest: (
+                    8475,
+                    "59758a99adae23cd9475a3fb2897ae7f6b45bc15c151ea791b72ca25d29c0ea6",
+                ),
             },
             // FTEPayload3 pins.json SHA-256: c6a4057d0988ba41361b73cd6cd8714d72c6e35cab35864296bef1566c27cab7.
             (Self::FTEPayload3, true) => FtePin {
-                executable: (180536, "6638a55f689dd8662080a01d0084d7a86fd69cfabfd3a05247f0f6acdf46ced6"),
-                manifest: (53610, "cc771c21c88ce48c78a4963a5948c4db41b4d9ded1571cd86a671b8f7906d85a"),
+                executable: (
+                    180536,
+                    "6638a55f689dd8662080a01d0084d7a86fd69cfabfd3a05247f0f6acdf46ced6",
+                ),
+                manifest: (
+                    53610,
+                    "cc771c21c88ce48c78a4963a5948c4db41b4d9ded1571cd86a671b8f7906d85a",
+                ),
             },
             (Self::FTEPayload3, false) => FtePin {
-                executable: (180232, "952eef1d58a72f90d2a94e12082aae23be26303b990f28a8403dfde2da72c6dc"),
-                manifest: (53620, "8570c2b6006b2b64e3d910d53b737f503288ffc70bf6af7d8df04cf4f47f824e"),
+                executable: (
+                    180232,
+                    "952eef1d58a72f90d2a94e12082aae23be26303b990f28a8403dfde2da72c6dc",
+                ),
+                manifest: (
+                    53620,
+                    "8570c2b6006b2b64e3d910d53b737f503288ffc70bf6af7d8df04cf4f47f824e",
+                ),
             },
             // FTEPayload2 pins.json SHA-256: 26fdcc1c6beae44af72573899ffe10e4e35e66c47c13a69f43969194144895c1.
             (Self::FTEPayload2, true) => FtePin {
-                executable: (180504, "e3bbf3e4ccf855ca6cf2a0d237deb025a97e37bb0c80d2412b1762425d11d282"),
-                manifest: (53197, "f4901f957b40980d1758672d1b5ea3c32216965e9e1c22f9feb39fdba1f90d5e"),
+                executable: (
+                    180504,
+                    "e3bbf3e4ccf855ca6cf2a0d237deb025a97e37bb0c80d2412b1762425d11d282",
+                ),
+                manifest: (
+                    53197,
+                    "f4901f957b40980d1758672d1b5ea3c32216965e9e1c22f9feb39fdba1f90d5e",
+                ),
             },
             (Self::FTEPayload2, false) => FtePin {
-                executable: (180200, "f06dd69b558c63658fc9ad0a464c5e0c52f875ca0e42170c57367a6de9f5d469"),
-                manifest: (53207, "696e265b561644f1844537d9aedf24ebbcabf6dfe56fdcc20fbeb4ef910bf955"),
+                executable: (
+                    180200,
+                    "f06dd69b558c63658fc9ad0a464c5e0c52f875ca0e42170c57367a6de9f5d469",
+                ),
+                manifest: (
+                    53207,
+                    "696e265b561644f1844537d9aedf24ebbcabf6dfe56fdcc20fbeb4ef910bf955",
+                ),
             },
             // AetherVenus1 pins.json SHA-256: e3bd264580bff61f4f1174ce8690555781c540847a20ecc0c274494812897cad.
             (Self::AetherVenus1, true) => FtePin {
-                executable: (179520, "3f190d5a730ec5342d0e70630e5c314107ef8ef4a3316eff6ffad0bc68cbaf1a"),
-                manifest: (8471, "3a18fda15d5b551d87ef1aca3effa263f40471a3fe05212e53cb9a529a40dce6"),
+                executable: (
+                    179520,
+                    "3f190d5a730ec5342d0e70630e5c314107ef8ef4a3316eff6ffad0bc68cbaf1a",
+                ),
+                manifest: (
+                    8471,
+                    "3a18fda15d5b551d87ef1aca3effa263f40471a3fe05212e53cb9a529a40dce6",
+                ),
             },
             (Self::AetherVenus1, false) => FtePin {
-                executable: (179216, "1c49de3d14f08615b100aea79cddc151f5eb9be0460b1008f2d6b680dd959b34"),
-                manifest: (8475, "11c1afcb883e4b04f6c3f48d676c369fe73105f92b6848d85186ce9da65f4c75"),
+                executable: (
+                    179216,
+                    "1c49de3d14f08615b100aea79cddc151f5eb9be0460b1008f2d6b680dd959b34",
+                ),
+                manifest: (
+                    8475,
+                    "11c1afcb883e4b04f6c3f48d676c369fe73105f92b6848d85186ce9da65f4c75",
+                ),
             },
             // GameSpool24 pins.json SHA-256: 0359e17437d235839a52a6f7291234931f40a04578a792b900d98b92cc1d9152.
             (Self::GameSpool24, true) => FtePin {
-                executable: (179520, "c500e8223540e6af0084c9edd682ed378c9869a359af152b3a96f881f01048c8"),
-                manifest: (8384, "71fe5261b698bd3cd25eac80664c64a0dab5d728d4d3177a6524b7f750c16945"),
+                executable: (
+                    179520,
+                    "c500e8223540e6af0084c9edd682ed378c9869a359af152b3a96f881f01048c8",
+                ),
+                manifest: (
+                    8384,
+                    "71fe5261b698bd3cd25eac80664c64a0dab5d728d4d3177a6524b7f750c16945",
+                ),
             },
             (Self::GameSpool24, false) => FtePin {
-                executable: (179216, "c83933ec896efaa65f28fdd938e1e411258a759f538e8f28e65053ae77953534"),
-                manifest: (8388, "de3e6620c8f597bb0e65b499f50f947335ad3fc67503c7feb5c168d0c11c2c98"),
+                executable: (
+                    179216,
+                    "c83933ec896efaa65f28fdd938e1e411258a759f538e8f28e65053ae77953534",
+                ),
+                manifest: (
+                    8388,
+                    "de3e6620c8f597bb0e65b499f50f947335ad3fc67503c7feb5c168d0c11c2c98",
+                ),
             },
             (Self::GameCapacity24, true) => FtePin {
-                executable: (179184, "766c17ae5fc6a300c000eef3af796c03c3ed30e3abe89ca93e0bea2c23aa3bef"),
-                manifest: (8116, "bed0bfd5bec34e03da531911f2d44825cebf8e47dcdc21ee8b2a9b209bf4d1d6"),
+                executable: (
+                    179184,
+                    "766c17ae5fc6a300c000eef3af796c03c3ed30e3abe89ca93e0bea2c23aa3bef",
+                ),
+                manifest: (
+                    8116,
+                    "bed0bfd5bec34e03da531911f2d44825cebf8e47dcdc21ee8b2a9b209bf4d1d6",
+                ),
             },
             (Self::GameCapacity24, false) => FtePin {
-                executable: (162464, "cbce0ed2c64b0542270a8bc07ec843826d79fb14265ad2278588f7a86aae66e4"),
-                manifest: (8120, "b0aa52856949a776b9ea1d505d7f089d63815bb0fd7f64b28951abf6598c3b3b"),
+                executable: (
+                    162464,
+                    "cbce0ed2c64b0542270a8bc07ec843826d79fb14265ad2278588f7a86aae66e4",
+                ),
+                manifest: (
+                    8120,
+                    "b0aa52856949a776b9ea1d505d7f089d63815bb0fd7f64b28951abf6598c3b3b",
+                ),
             },
             (Self::Play358, true) => FtePin {
-                executable: (179152, "4a9ac74f4a9f85e4edc2e03a5cb60eeea2660ed56f50a933f61a9efb9cd666cc"),
-                manifest: (7876, "55f4bd679f5718e94a1dfce5d94c6670e950710020467d591a38c127b9854f29"),
+                executable: (
+                    179152,
+                    "4a9ac74f4a9f85e4edc2e03a5cb60eeea2660ed56f50a933f61a9efb9cd666cc",
+                ),
+                manifest: (
+                    7876,
+                    "55f4bd679f5718e94a1dfce5d94c6670e950710020467d591a38c127b9854f29",
+                ),
             },
             (Self::Play358, false) => FtePin {
-                executable: (162432, "fc602565efc39a0131208a221854b70e859db23ede65092c37ea3963a01021f2"),
-                manifest: (7880, "6ba6e843353f2391d479a18ae4df4e9c589b33ab21de58a8b4b29062174a8ab4"),
+                executable: (
+                    162432,
+                    "fc602565efc39a0131208a221854b70e859db23ede65092c37ea3963a01021f2",
+                ),
+                manifest: (
+                    7880,
+                    "6ba6e843353f2391d479a18ae4df4e9c589b33ab21de58a8b4b29062174a8ab4",
+                ),
             },
         })
     }
@@ -408,11 +532,14 @@ impl FteKit {
             Ok(metadata) if metadata.is_dir() => {}
             _ => return None,
         }
-        [Self::GameCapacity24, Self::Play358, Self::ReadyJournal].into_iter().find_map(|kit| {
-            let pin = kit.pin(qa)?;
-            let runner = pinned_entry(path.join("kit"), "cw-fte", pin.executable, pin.manifest)?;
-            Some(Some((kit, runner)))
-        })
+        [Self::GameCapacity24, Self::Play358, Self::ReadyJournal]
+            .into_iter()
+            .find_map(|kit| {
+                let pin = kit.pin(qa)?;
+                let runner =
+                    pinned_entry(path.join("kit"), "cw-fte", pin.executable, pin.manifest)?;
+                Some(Some((kit, runner)))
+            })
     }
 
     pub(crate) fn installed() -> Option<[Option<(Self, PathBuf)>; 2]> {
@@ -441,7 +568,9 @@ impl FteKit {
             ("FTEJournal", &[Self::GameSpool24]),
         ];
         for &(name, kits) in priority {
-            let Some(journal) = Self::journal_root(root, name)? else { continue };
+            let Some(journal) = Self::journal_root(root, name)? else {
+                continue;
+            };
             // A complete match is atomic: never mix releases or fall through
             // a broken higher-priority directory to an older runtime.
             return kits.iter().find_map(|&kit| {
@@ -470,13 +599,25 @@ const LOCAL_PROTON: &str = "LocalProton-86968bb823487a40";
 pub(crate) fn local_app_pin(dx12: bool) -> FtePin {
     if dx12 {
         FtePin {
-            executable: (148008, "eb6e47c746f116223305144d6882f63b904eef839f2da443295f94956c6bff0a"),
-            manifest: (15438, "8924d0a01aba02651860b1ab46cf3d91194e7842b6b690deb4781a1174c25efe"),
+            executable: (
+                148008,
+                "eb6e47c746f116223305144d6882f63b904eef839f2da443295f94956c6bff0a",
+            ),
+            manifest: (
+                15438,
+                "8924d0a01aba02651860b1ab46cf3d91194e7842b6b690deb4781a1174c25efe",
+            ),
         }
     } else {
         FtePin {
-            executable: (148008, "460d2c15a48cc79f29c9c036785affb23d6a9fdb92210d2763dbef47ae02891e"),
-            manifest: (14731, "37c7fb80eabb2d54b068c0a93c70b7f7005aade318fc865c70b0b79b51fe7c82"),
+            executable: (
+                148008,
+                "460d2c15a48cc79f29c9c036785affb23d6a9fdb92210d2763dbef47ae02891e",
+            ),
+            manifest: (
+                14731,
+                "37c7fb80eabb2d54b068c0a93c70b7f7005aade318fc865c70b0b79b51fe7c82",
+            ),
         }
     }
 }
@@ -489,13 +630,25 @@ pub(crate) fn local_session_pin(dx12: bool) -> FtePin {
     }
     if dx12 {
         FtePin {
-            executable: (148168, "80312db13a575385d2a500fcc42c8fdbfae7cf5461ac5412dad75c2e6ef3f87e"),
-            manifest: (16318, "fdb440384c6d491bcb12cfacc5f2c2f0fced059add65f6326467320c692ea964"),
+            executable: (
+                148168,
+                "80312db13a575385d2a500fcc42c8fdbfae7cf5461ac5412dad75c2e6ef3f87e",
+            ),
+            manifest: (
+                16318,
+                "fdb440384c6d491bcb12cfacc5f2c2f0fced059add65f6326467320c692ea964",
+            ),
         }
     } else {
         FtePin {
-            executable: (148168, "ed88c4976cdc6ff1ef6c7480b6dfd3d492c719df504ff9b219d6b814a19c8f43"),
-            manifest: (15611, "832e6e0f0cbb70080083df46a500deb0ed34300d1c03cf370fedb89946a81fa3"),
+            executable: (
+                148168,
+                "ed88c4976cdc6ff1ef6c7480b6dfd3d492c719df504ff9b219d6b814a19c8f43",
+            ),
+            manifest: (
+                15611,
+                "832e6e0f0cbb70080083df46a500deb0ed34300d1c03cf370fedb89946a81fa3",
+            ),
         }
     }
 }
@@ -507,8 +660,14 @@ pub(crate) fn wow64_pin() -> FtePin {
         return pin;
     }
     FtePin {
-        executable: (148168, "4abf26902578767c9f1412d2afb3d0d5d92f17407613fd56430e064450f943e8"),
-        manifest: (17160, "dc100751fc9f3ea4fcefd15212961d75bc498b8566d6e9bc3c8410ed7bca5477"),
+        executable: (
+            148168,
+            "4abf26902578767c9f1412d2afb3d0d5d92f17407613fd56430e064450f943e8",
+        ),
+        manifest: (
+            17160,
+            "dc100751fc9f3ea4fcefd15212961d75bc498b8566d6e9bc3c8410ed7bca5477",
+        ),
     }
 }
 
@@ -583,8 +742,11 @@ fn window_runner(entry: PathBuf) -> Option<PathBuf> {
     // The controller verifies both complete engine hashes under its lease.
     for (name, size) in [("g2-host", 961696), ("cocoa-way-viewer", 1915920)] {
         let m = fs::symlink_metadata(runtime.join(name)).ok()?;
-        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o500
-            || m.nlink() != 1 || m.len() != size
+        if !m.is_file()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o7777 != 0o500
+            || m.nlink() != 1
+            || m.len() != size
         {
             return None;
         }
@@ -598,7 +760,12 @@ fn app_assets(generation: &Path) -> Option<()> {
     let uid = unsafe { libc::geteuid() };
     let assets = generation.join("assets");
     let runtime = assets.join("runtime");
-    for dir in [generation.parent()?, &assets, &runtime, &runtime.join("provider")] {
+    for dir in [
+        generation.parent()?,
+        &assets,
+        &runtime,
+        &runtime.join("provider"),
+    ] {
         let m = fs::symlink_metadata(dir).ok()?;
         if !m.is_dir() || m.uid() != uid || m.mode() & 0o7777 != 0o700 {
             return None;
@@ -619,8 +786,11 @@ fn app_assets(generation: &Path) -> Option<()> {
         ("provider/libvulkan.dylib", 0o500),
     ] {
         let m = fs::symlink_metadata(runtime.join(name)).ok()?;
-        if !m.is_file() || m.uid() != uid || m.mode() & 0o7777 != mode
-            || m.nlink() != 1 || m.len() == 0
+        if !m.is_file()
+            || m.uid() != uid
+            || m.mode() & 0o7777 != mode
+            || m.nlink() != 1
+            || m.len() == 0
         {
             return None;
         }
@@ -651,12 +821,33 @@ fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<(PathBuf
             return None;
         }
     }
-    for name in ["cold.sh", "env.sh", "observe.sh", "payload.py", "primary.sh", "umu.sh", "winewayland.so"]
-        .into_iter()
-        .chain(dx12.then_some(["d3d12.dll", "d3d12core.dll"]).into_iter().flatten())
-        .chain((route != AppRoute::Preview).then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"]).into_iter().flatten())
-        .chain(matches!(route, AppRoute::Wow64 | AppRoute::X86).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
-    {
+    for name in [
+        "cold.sh",
+        "env.sh",
+        "observe.sh",
+        "payload.py",
+        "primary.sh",
+        "umu.sh",
+        "winewayland.so",
+    ]
+    .into_iter()
+    .chain(
+        dx12.then_some(["d3d12.dll", "d3d12core.dll"])
+            .into_iter()
+            .flatten(),
+    )
+    .chain(
+        (route != AppRoute::Preview)
+            .then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"])
+            .into_iter()
+            .flatten(),
+    )
+    .chain(
+        matches!(route, AppRoute::Wow64 | AppRoute::X86)
+            .then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"])
+            .into_iter()
+            .flatten(),
+    ) {
         addon_size(&addons.join(name))?;
     }
     Some((runner, manifest))
@@ -665,8 +856,14 @@ fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<(PathBuf
 // Scene12 borrows the same journal format, never FTE's app or its QA seat.
 pub(crate) fn scene12_pin() -> FtePin {
     FtePin {
-        executable: (180600, "ad5df0cafc46d923bb267fda9fea6de1e674a2432ee996a0346b8a4742a0c959"),
-        manifest: (64026, "dd3b753a20c8ef0c27ee3771355cb11f255a203be7d15ce2840eff3a964979ec"),
+        executable: (
+            180600,
+            "ad5df0cafc46d923bb267fda9fea6de1e674a2432ee996a0346b8a4742a0c959",
+        ),
+        manifest: (
+            64026,
+            "dd3b753a20c8ef0c27ee3771355cb11f255a203be7d15ce2840eff3a964979ec",
+        ),
     }
 }
 
@@ -674,7 +871,10 @@ pub(crate) fn scene12_runner() -> Option<PathBuf> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return None;
     }
-    let root = std::env::current_exe().ok()?.parent()?.join("Scene12Payload");
+    let root = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("Scene12Payload");
     journal_entry(&root, false, scene12_pin())
 }
 
@@ -686,12 +886,20 @@ fn local_media(runner: &Path, qa: bool) -> Option<()> {
     let media: [(&str, u64, u32); 3] = [
         ("donor/runtime/base.ext4", 8 << 30, 0o400),
         ("venus/runtime/g2-host", host_bytes, 0o500),
-        ("monitor/runtime/guest-inputs/.build/metal-vz-graphics-app-fte-ready-a1/cocoa-way-bridge",
-            7080776, 0o400),
+        (
+            "monitor/runtime/guest-inputs/.build/metal-vz-graphics-app-fte-ready-a1/cocoa-way-bridge",
+            7080776,
+            0o400,
+        ),
     ];
     let root = runner.parent()?.parent()?.join("inputs");
     let uid = unsafe { libc::geteuid() };
-    for dir in [&root, &root.join("donor"), &root.join("venus"), &root.join("monitor")] {
+    for dir in [
+        &root,
+        &root.join("donor"),
+        &root.join("venus"),
+        &root.join("monitor"),
+    ] {
         let m = fs::symlink_metadata(dir).ok()?;
         if !m.is_dir() || m.uid() != uid || m.mode() & 0o7777 != 0o700 {
             return None;
@@ -700,8 +908,12 @@ fn local_media(runner: &Path, qa: bool) -> Option<()> {
     for (path, size, mode) in media {
         let path = root.join(path);
         let m = fs::symlink_metadata(&path).ok()?;
-        if !m.is_file() || m.len() != size || m.nlink() != 1 || m.uid() != uid
-            || m.mode() & 0o7777 != mode || fs::canonicalize(&path).ok()? != path
+        if !m.is_file()
+            || m.len() != size
+            || m.nlink() != 1
+            || m.uid() != uid
+            || m.mode() & 0o7777 != mode
+            || fs::canonicalize(&path).ok()? != path
         {
             return None;
         }
@@ -715,7 +927,11 @@ fn journal_entry(root: &Path, qa: bool, pin: FtePin) -> Option<PathBuf> {
 
 // Discovery must parse exactly the bytes checked against the built-in pin.
 fn journal_files(root: &Path, qa: bool, pin: FtePin) -> Option<(PathBuf, Vec<u8>)> {
-    let kit = root.join(if qa { "QA/FTEReady/kit" } else { "FTEReady/kit" });
+    let kit = root.join(if qa {
+        "QA/FTEReady/kit"
+    } else {
+        "FTEReady/kit"
+    });
     if fs::canonicalize(&kit).ok()? != kit {
         return None;
     }
@@ -727,7 +943,10 @@ fn journal_files(root: &Path, qa: bool, pin: FtePin) -> Option<(PathBuf, Vec<u8>
     }
     // runtime/ is borrowed only while the supervisor holds its lease.
     for entry in fs::read_dir(&kit).ok()? {
-        if !matches!(entry.ok()?.file_name().to_str()?, "cw-fte" | "manifest.json") {
+        if !matches!(
+            entry.ok()?.file_name().to_str()?,
+            "cw-fte" | "manifest.json"
+        ) {
             return None;
         }
     }
@@ -853,24 +1072,54 @@ mod tests {
         let kit = Path::new("/lab/target/bin/AudioQA/LibreQuakeLive/kit");
         assert_eq!(
             audio_base(kit).as_deref(),
-            Some(Path::new("/lab/target/echo2-seat/LibreQuakeLive/kit/runtime/base.ext4"))
+            Some(Path::new(
+                "/lab/target/echo2-seat/LibreQuakeLive/kit/runtime/base.ext4"
+            ))
         );
         assert!(audio_base(Path::new("/kit")).is_none());
     }
 
     #[test]
     fn fte_never_pairs_mixed_releases_or_admits_an_incomplete_update() {
-        use FteKit::{AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24, Play358, ReadyJournal, StreamCadence};
+        use FteKit::{
+            AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24,
+            Play358, ReadyJournal, StreamCadence,
+        };
         assert!(StreamCadence.pin(false).is_none());
         assert!(StreamCadence.pin(true).is_some());
-        assert_eq!(FteKit::select(Some(StreamCadence), Some(StreamCadence)), None);
+        assert_eq!(
+            FteKit::select(Some(StreamCadence), Some(StreamCadence)),
+            None
+        );
         assert_eq!(FteKit::select(None, Some(StreamCadence)), None);
         assert!(FteKit::Sustain92.pin(false).is_none());
         assert!(FteKit::Sustain92.pin(true).is_some());
-        assert_eq!(FteKit::select(Some(FteKit::Sustain92), Some(FteKit::Sustain92)), None);
-        for kit in [AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameSpool24, GameCapacity24, Play358, ReadyJournal] {
+        assert_eq!(
+            FteKit::select(Some(FteKit::Sustain92), Some(FteKit::Sustain92)),
+            None
+        );
+        for kit in [
+            AetherVenus1,
+            AetherVenus2,
+            FTEPayload2,
+            FTEPayload3,
+            GameSpool24,
+            GameCapacity24,
+            Play358,
+            ReadyJournal,
+        ] {
             assert_eq!(FteKit::select(Some(kit), Some(kit)), Some(kit));
-            for other in [None, Some(AetherVenus2), Some(FTEPayload2), Some(FTEPayload3), Some(AetherVenus1), Some(ReadyJournal), Some(Play358), Some(GameCapacity24), Some(GameSpool24)] {
+            for other in [
+                None,
+                Some(AetherVenus2),
+                Some(FTEPayload2),
+                Some(FTEPayload3),
+                Some(AetherVenus1),
+                Some(ReadyJournal),
+                Some(Play358),
+                Some(GameCapacity24),
+                Some(GameSpool24),
+            ] {
                 if kit.requires_pair() && other != Some(kit) {
                     assert_eq!(FteKit::select(Some(kit), other), None);
                     assert_eq!(FteKit::select(other, Some(kit)), None);
@@ -891,18 +1140,36 @@ mod tests {
     fn journal_pins_reproduce_the_owner_pairs() {
         use serde_json::json;
         for (kit, expected) in [
-            (FteKit::GameSpool24, "0359e17437d235839a52a6f7291234931f40a04578a792b900d98b92cc1d9152"),
-            (FteKit::AetherVenus2, "6ebde4adf596750f30c34633950e73ad4d10e1f8c6d461df23307c5e922b2ac4"),
-            (FteKit::FTEPayload3, "c6a4057d0988ba41361b73cd6cd8714d72c6e35cab35864296bef1566c27cab7"),
-            (FteKit::FTEPayload2, "26fdcc1c6beae44af72573899ffe10e4e35e66c47c13a69f43969194144895c1"),
-            (FteKit::AetherVenus1, "e3bd264580bff61f4f1174ce8690555781c540847a20ecc0c274494812897cad"),
+            (
+                FteKit::GameSpool24,
+                "0359e17437d235839a52a6f7291234931f40a04578a792b900d98b92cc1d9152",
+            ),
+            (
+                FteKit::AetherVenus2,
+                "6ebde4adf596750f30c34633950e73ad4d10e1f8c6d461df23307c5e922b2ac4",
+            ),
+            (
+                FteKit::FTEPayload3,
+                "c6a4057d0988ba41361b73cd6cd8714d72c6e35cab35864296bef1566c27cab7",
+            ),
+            (
+                FteKit::FTEPayload2,
+                "26fdcc1c6beae44af72573899ffe10e4e35e66c47c13a69f43969194144895c1",
+            ),
+            (
+                FteKit::AetherVenus1,
+                "e3bd264580bff61f4f1174ce8690555781c540847a20ecc0c274494812897cad",
+            ),
         ] {
             let seat = |qa| {
                 let p = kit.pin(qa).unwrap();
                 json!({"executable":p.executable, "manifest":p.manifest})
             };
             let pins = json!({"interactive":seat(false), "qa":seat(true)});
-            assert_eq!(format!("{:x}", Sha256::digest(format!("{pins:#}\n").as_bytes())), expected);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(format!("{pins:#}\n").as_bytes())),
+                expected
+            );
         }
     }
 
@@ -935,14 +1202,27 @@ mod tests {
         assert!(FteKit::installed_at(&bin).is_none());
         fs::remove_file(&root).unwrap();
         fs::create_dir(&root).unwrap();
-        assert_eq!(FteKit::journal_root(&bin, "FTEJournal"), Some(Some(root.clone())));
+        assert_eq!(
+            FteKit::journal_root(&bin, "FTEJournal"),
+            Some(Some(root.clone()))
+        );
         assert!(FteKit::installed_at(&bin).is_none());
         let pin = || FtePin {
-            executable: (3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
-            manifest: (5, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+            executable: (
+                3,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            manifest: (
+                5,
+                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            ),
         };
         for qa in [false, true] {
-            let kit = root.join(if qa { "QA/FTEReady/kit" } else { "FTEReady/kit" });
+            let kit = root.join(if qa {
+                "QA/FTEReady/kit"
+            } else {
+                "FTEReady/kit"
+            });
             fs::create_dir_all(&kit).unwrap();
             for dir in kit.ancestors().take_while(|d| d.starts_with(&root)) {
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -954,7 +1234,10 @@ mod tests {
             assert!(journal_entry(&root, qa, pin()).is_none());
             fs::write(&manifest, b"hello").unwrap();
             fs::set_permissions(&manifest, fs::Permissions::from_mode(0o400)).unwrap();
-            assert_eq!(journal_files(&root, qa, pin()), Some((exe.clone(), b"hello".to_vec())));
+            assert_eq!(
+                journal_files(&root, qa, pin()),
+                Some((exe.clone(), b"hello".to_vec()))
+            );
             let mut wrong = pin();
             wrong.manifest.1 = wrong.executable.1;
             assert!(journal_entry(&root, qa, wrong).is_none());

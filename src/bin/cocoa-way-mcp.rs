@@ -5,8 +5,6 @@ use serde_json::{Value, json};
 
 #[path = "../acceleration.rs"]
 mod acceleration;
-#[path = "../game_preview.rs"]
-mod game_preview;
 #[path = "../control_client.rs"]
 mod control_client;
 #[allow(dead_code)]
@@ -15,6 +13,8 @@ mod control_protocol;
 #[cfg(feature = "desktop-seat-lab")]
 #[path = "../desktop_seat.rs"]
 mod desktop_seat;
+#[path = "../game_preview.rs"]
+mod game_preview;
 #[path = "../guest_desktop.rs"]
 mod guest_desktop;
 #[path = "../preview_identity.rs"]
@@ -486,10 +486,14 @@ fn tools(allow_control: bool) -> Vec<Value> {
                 if let Some(values) = goals.as_array_mut() {
                     values.push(json!("desktop-seat"));
                 }
-                tool["description"] = json!("Guide VM, Container and Waypipe setup. Goal desktop-seat gives offline developer guidance only.");
+                tool["description"] = json!(
+                    "Guide VM, Container and Waypipe setup. Goal desktop-seat gives offline developer guidance only."
+                );
             }
             Some("cocoa_way_guest_desktops") => {
-                tool["description"] = json!("Offline desktop recipes. Omit arguments for the catalog and developer window guide. No installation check, login or execution.");
+                tool["description"] = json!(
+                    "Offline desktop recipes. Omit arguments for the catalog and developer window guide. No installation check, login or execution."
+                );
             }
             _ => {}
         }
@@ -751,13 +755,15 @@ fn call_tool(params: &Value, socket: &Path, allow_control: bool) -> Result<Value
             use game_preview::library;
             let library::Selection { root, selected } = library::selection();
             return guided_result(runtime_guide::app_preview(
-                library::Entries::scan(root.as_deref()), selected,
+                library::Entries::scan(root.as_deref()),
+                selected,
                 None, // Entry discovery only; no volume probe in MCP.
             ));
         }
         "cocoa_way_game_preview" => {
             return guided_result(runtime_guide::game_preview(
-                &game_preview::available(), game_preview::LibreKits::available(),
+                &game_preview::available(),
+                game_preview::LibreKits::available(),
                 runtime_guide::windows_qa::WindowsKits::available(),
                 game_preview::ProtonKit::available(),
                 game_preview::scene12_runner().is_some(),
@@ -1314,24 +1320,52 @@ mod tests {
             {
                 assert_eq!(catalog, guest_desktop::catalog());
                 assert!(guide.is_err());
-                assert!(!serde_json::to_string(&tools(control)).unwrap().contains("desktop-seat"));
+                assert!(
+                    !serde_json::to_string(&tools(control))
+                        .unwrap()
+                        .contains("desktop-seat")
+                );
             }
             #[cfg(feature = "desktop-seat-lab")]
             {
                 let mut catalog = catalog;
-                let note = catalog.as_object_mut().unwrap().remove("developer_window").unwrap();
+                let note = catalog
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("developer_window")
+                    .unwrap();
                 assert_eq!(catalog, guest_desktop::catalog());
                 assert_eq!(note, guide.unwrap()["developer_window"]);
                 assert_eq!(note["execution"], "none");
-                assert_eq!(note["local_inspect"], "cocoa-wayctl desktop-seat inspect DIR");
+                assert_eq!(
+                    note["local_inspect"],
+                    "cocoa-wayctl desktop-seat inspect DIR"
+                );
                 assert_eq!(note["synthetic_qa"]["establishes_manual_acceptance"], false);
             }
             for mode in guest_desktop::MODES {
                 let args = json!({"desktop":"plyra-desktop", "mode":mode});
-                assert_eq!(query(tool, args).unwrap(), guest_desktop::plan("plyra-desktop", mode, "auto").unwrap());
+                assert_eq!(
+                    query(tool, args).unwrap(),
+                    guest_desktop::plan("plyra-desktop", mode, "auto").unwrap()
+                );
             }
-            assert!(query(tool, json!({"desktop":"plyra-desktop","mode":"desktop-seat"})).is_err());
-            for key in ["path", "pin", "verify-pin", "ticket", "run", "synthetic", "owner_fd"] {
+            assert!(
+                query(
+                    tool,
+                    json!({"desktop":"plyra-desktop","mode":"desktop-seat"})
+                )
+                .is_err()
+            );
+            for key in [
+                "path",
+                "pin",
+                "verify-pin",
+                "ticket",
+                "run",
+                "synthetic",
+                "owner_fd",
+            ] {
                 assert!(query(tool, json!({"desktop":"plyra-desktop", (key):"x"})).is_err());
                 assert!(query(setup, json!({"goal":"desktop-seat", (key):"x"})).is_err());
             }
@@ -1340,14 +1374,22 @@ mod tests {
 
     #[test]
     fn spool24_guide_requires_both_seats_and_cannot_select_or_run_them() {
-        use game_preview::FteKit::{AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24};
+        use game_preview::FteKit::{
+            AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24,
+        };
         let preview = |fte_play, fte_qa| {
             runtime_guide::game_preview(
                 &[],
-                game_preview::LibreKits { fte_play, fte_qa, ..Default::default() },
+                game_preview::LibreKits {
+                    fte_play,
+                    fte_qa,
+                    ..Default::default()
+                },
                 Default::default(),
-                None, false,
-            )["librequake"]["x64"].clone()
+                None,
+                false,
+            )["librequake"]["x64"]
+                .clone()
         };
         for kit in [AetherVenus2, FTEPayload2, FTEPayload3] {
             let paired = preview(Some(kit), Some(kit));
@@ -1374,7 +1416,12 @@ mod tests {
         assert_eq!(x64["kit"], "GameSpool24");
         assert_eq!(x64["launch"], "cocoa-wayctl game-run librequake play x64");
         assert_eq!(x64["qa"], "cocoa-wayctl game-run librequake qa x64");
-        for field in ["pinned_entry", "qa_entry", "requires_pair", "bounded_host_journal"] {
+        for field in [
+            "pinned_entry",
+            "qa_entry",
+            "requires_pair",
+            "bounded_host_journal",
+        ] {
             assert_eq!(x64[field], true);
         }
         for field in ["payload_verified", "vm_started", "mcp_can_launch"] {
@@ -1384,13 +1431,18 @@ mod tests {
         assert_eq!(preview(old, old)["bounded_host_journal"], false);
         for other in [None, old] {
             for blocked in [preview(journal, other), preview(other, journal)] {
-                assert!(blocked["kit"].is_null() && blocked["launch"].is_null() && blocked["qa"].is_null());
+                assert!(
+                    blocked["kit"].is_null()
+                        && blocked["launch"].is_null()
+                        && blocked["qa"].is_null()
+                );
                 assert_eq!(blocked["pinned_entry"], false);
                 assert_eq!(blocked["qa_entry"], false);
             }
         }
         for control in [false, true] {
-            let request = json!({"name":"cocoa_way_game_preview","arguments":{"kit":"GameSpool24"}});
+            let request =
+                json!({"name":"cocoa_way_game_preview","arguments":{"kit":"GameSpool24"}});
             assert!(call_tool(&request, Path::new("/absent/cw.sock"), control).is_err());
         }
     }
@@ -1413,52 +1465,96 @@ mod tests {
         assert_eq!(app["panel"]["local_approval_required"], true);
         assert_eq!(app["graphics_hint"]["auto_run"], false);
         let hints = &app["graphics_hint"]["import_hints"];
-        assert!(hints["dcomp"].as_str().unwrap().contains("session.dx12.direct_composition_single_opaque_root"));
+        assert!(
+            hints["dcomp"]
+                .as_str()
+                .unwrap()
+                .contains("session.dx12.direct_composition_single_opaque_root")
+        );
         assert!(hints["sdl"].as_str().unwrap().contains("official_x64_sdl"));
-        for key in ["vm_started", "network", "mcp_can_launch", "payload_verified", "persistent_disk"] {
+        for key in [
+            "vm_started",
+            "network",
+            "mcp_can_launch",
+            "payload_verified",
+            "persistent_disk",
+        ] {
             assert_eq!(app[key], false);
         }
-        for args in [json!({"path":"demo.exe"}), json!({"api":"dx12"}), json!({"launch":true}),
-                     json!({"asset_dir":"maps"}), json!({"check_storage":true})] {
+        for args in [
+            json!({"path":"demo.exe"}),
+            json!({"api":"dx12"}),
+            json!({"launch":true}),
+            json!({"asset_dir":"maps"}),
+            json!({"check_storage":true}),
+        ] {
             assert!(query("cocoa_way_app_preview", args).is_err());
         }
         let pe32 = runtime_guide::app_preview(
-            game_preview::library::Entries { x86: true, ..Default::default() }, false, None,
+            game_preview::library::Entries {
+                x86: true,
+                ..Default::default()
+            },
+            false,
+            None,
         );
         assert_eq!(pe32["session"]["x86_dx11"]["pinned_entry"], true);
-        assert_eq!(pe32["session"]["x86_dx11"]["launch"], "cocoa-wayctl app-run --session dx11 FILE.exe");
+        assert_eq!(
+            pe32["session"]["x86_dx11"]["launch"],
+            "cocoa-wayctl app-run --session dx11 FILE.exe"
+        );
         assert!(pe32["session"]["dx11"]["launch"].is_null());
         assert!(pe32["catalog"]["heaven-4.0"]["launch"].is_null());
         assert!(!pe32["next"].as_str().unwrap().contains("Heaven"));
         assert_eq!(pe32["mcp_can_launch"], false);
         let book = runtime_guide::app_preview(
-            game_preview::library::Entries { heaven: true, ..Default::default() },
-            false, None,
+            game_preview::library::Entries {
+                heaven: true,
+                ..Default::default()
+            },
+            false,
+            None,
         );
-        let offline = runtime_guide::app_preview(
-            Default::default(),
-            true, None,
-        );
+        let offline = runtime_guide::app_preview(Default::default(), true, None);
         assert_eq!(offline["library"]["readiness"], "selected_unavailable");
         assert_eq!(offline["library"]["user_selected"], true);
         assert_eq!(offline["library"]["matching_entries"], false);
         assert_eq!(offline["library"]["mcp_can_change"], false);
         assert!(offline["next"].as_str().unwrap().contains("Reconnect"));
         let heaven = &book["catalog"]["heaven-4.0"];
-        assert_eq!(heaven["launch"], "cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY");
+        assert_eq!(
+            heaven["launch"],
+            "cocoa-wayctl app-run --catalog heaven-4.0 INSTALL_DIRECTORY"
+        );
         assert_eq!(heaven["install_checked"], false);
         assert_eq!(heaven["performance_verified"], false);
         assert!(book["next"].as_str().unwrap().contains("Heaven"));
         assert!(book["session"]["dx11"]["launch"].is_null());
         let optional = runtime_guide::app_preview(
-            game_preview::library::Entries { preview: [true, false], session: [false, true], save_slots: [false, true, false], ..Default::default() },
-            false, None,
+            game_preview::library::Entries {
+                preview: [true, false],
+                session: [false, true],
+                save_slots: [false, true, false],
+                ..Default::default()
+            },
+            false,
+            None,
         );
         assert_eq!(optional["library"]["readiness"], "entry_matched");
         assert_eq!(optional["library"]["storage"], "not_checked");
-        assert!(optional["next"].as_str().unwrap().contains("cocoa-wayctl app-preview"));
+        assert!(
+            optional["next"]
+                .as_str()
+                .unwrap()
+                .contains("cocoa-wayctl app-preview")
+        );
         assert!(optional["catalog"]["heaven-4.0"]["launch"].is_null());
-        assert!(optional["next"].as_str().unwrap().contains("--asset-dir SUBFOLDER"));
+        assert!(
+            optional["next"]
+                .as_str()
+                .unwrap()
+                .contains("--asset-dir SUBFOLDER")
+        );
         assert_eq!(optional["max_data_files"], 2047);
         let sdl = &optional["official_x64_sdl"];
         assert_eq!(sdl.as_object().unwrap().len(), 2);
@@ -1470,11 +1566,19 @@ mod tests {
         assert_eq!(optional["large_assets"]["max_read_only_assets"], 64);
         assert_eq!(optional["large_assets"]["host_directory_shared"], false);
         assert_eq!(optional["godot_pack"]["automatic"], false);
-        assert_eq!(optional["godot_pack"]["cli_suffix"], "--asset Game.pck -- --main-pack Game.pck");
-        assert_eq!(optional["godot_pack"]["dx12_cli_suffix"],
-            "--asset Game.pck -- --main-pack Game.pck --rendering-driver d3d12");
+        assert_eq!(
+            optional["godot_pack"]["cli_suffix"],
+            "--asset Game.pck -- --main-pack Game.pck"
+        );
+        assert_eq!(
+            optional["godot_pack"]["dx12_cli_suffix"],
+            "--asset Game.pck -- --main-pack Game.pck --rendering-driver d3d12"
+        );
         assert!(optional["session"]["dx11"]["launch"].is_null());
-        assert_eq!(optional["session"]["dx12"]["launch"], "cocoa-wayctl app-run --session dx12 FILE.exe");
+        assert_eq!(
+            optional["session"]["dx12"]["launch"],
+            "cocoa-wayctl app-run --session dx12 FILE.exe"
+        );
         let saves = &optional["session"]["local_saves"];
         assert_eq!(saves["x64_dx12"], true);
         assert_eq!(saves["x64_dx11"], false);
@@ -1482,10 +1586,27 @@ mod tests {
         assert_eq!(saves["enabled_by_default"], false);
         assert_eq!(saves["mcp_can_enable"], false);
         assert!(query("cocoa_way_app_preview", json!({"local_saves":true})).is_err());
-        assert_eq!(optional["session"]["dx12"]["direct_composition_single_opaque_root"], false);
-        assert!(optional["session"]["dx11"].get("direct_composition_single_opaque_root").is_none());
-        assert!(optional["panel_stop"].as_str().unwrap().contains("preparation"));
-        assert!(optional["session"]["pointer"].as_str().unwrap().contains("window title"));
+        assert_eq!(
+            optional["session"]["dx12"]["direct_composition_single_opaque_root"],
+            false
+        );
+        assert!(
+            optional["session"]["dx11"]
+                .get("direct_composition_single_opaque_root")
+                .is_none()
+        );
+        assert!(
+            optional["panel_stop"]
+                .as_str()
+                .unwrap()
+                .contains("preparation")
+        );
+        assert!(
+            optional["session"]["pointer"]
+                .as_str()
+                .unwrap()
+                .contains("window title")
+        );
         assert_eq!(optional["max_seconds"], 78);
         assert!(optional["session"]["max_seconds"].is_null());
         assert_eq!(optional["audio"], false);
@@ -1502,8 +1623,12 @@ mod tests {
         }
         assert_eq!(pad["focus_only"], true);
         let preview_only = runtime_guide::app_preview(
-            game_preview::library::Entries { preview: [true, true], ..Default::default() },
-            false, None,
+            game_preview::library::Entries {
+                preview: [true, true],
+                ..Default::default()
+            },
+            false,
+            None,
         );
         assert_eq!(preview_only["session"]["audio"], false);
         assert_eq!(preview_only["session"]["controller"]["pinned_entry"], false);
@@ -1511,46 +1636,94 @@ mod tests {
         let pointer = optional["session"]["pointer"].as_str().unwrap();
         assert!(pointer.contains("F8") && pointer.contains("Esc") && pointer.contains("focus"));
         assert!(optional["dx12"]["launch"].is_null());
-        assert_eq!(optional["dx11"]["launch"], "cocoa-wayctl app-run dx11 FILE.exe");
+        assert_eq!(
+            optional["dx11"]["launch"],
+            "cocoa-wayctl app-run dx11 FILE.exe"
+        );
         let demo = query("cocoa_way_game_preview", json!({})).unwrap();
         assert!(demo["available_transports"].is_array());
-        assert_eq!(demo["controller"]["pinned_entry"], demo["controller"]["launch"].is_string());
+        assert_eq!(
+            demo["controller"]["pinned_entry"],
+            demo["controller"]["launch"].is_string()
+        );
         assert_eq!(demo["controller"]["device_checked"], false);
         let pad = runtime_guide::game_preview(
-            &[game_preview::Kit::Gamepad], game_preview::LibreKits {
-                play: false, qa: true, audio_qa: true, x64_audio_qa: true, x64_sustain_qa: true,
-                fte_play: Some(game_preview::FteKit::ReadyJournal), fte_qa: None,
+            &[game_preview::Kit::Gamepad],
+            game_preview::LibreKits {
+                play: false,
+                qa: true,
+                audio_qa: true,
+                x64_audio_qa: true,
+                x64_sustain_qa: true,
+                fte_play: Some(game_preview::FteKit::ReadyJournal),
+                fte_qa: None,
             },
-            runtime_guide::windows_qa::WindowsKits { window: true, ready_window: true, owner_qa: true, direct: true },
+            runtime_guide::windows_qa::WindowsKits {
+                window: true,
+                ready_window: true,
+                owner_qa: true,
+                direct: true,
+            },
             Some(game_preview::ProtonKit::R26),
             true,
         );
         assert_eq!(pad["sopwith_proton"]["experiment"], "R26");
         assert_eq!(pad["sopwith_proton"]["checks_static_topology"], true);
-        assert_eq!(pad["scene12"]["launch"], "cocoa-wayctl game-run scene12 play linux-x64-umu");
+        assert_eq!(
+            pad["scene12"]["launch"],
+            "cocoa-wayctl game-run scene12 play linux-x64-umu"
+        );
         assert_eq!(pad["scene12"]["mcp_can_launch"], false);
         assert_eq!(pad["scene12"]["payload_verified"], false);
-        assert!(query("cocoa_way_game_preview", json!({"game":"scene12","launch":true})).is_err());
-        assert_eq!(pad["sopwith_proton"]["qa"], "cocoa-wayctl game-run sopwith qa proton");
+        assert!(
+            query(
+                "cocoa_way_game_preview",
+                json!({"game":"scene12","launch":true})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            pad["sopwith_proton"]["qa"],
+            "cocoa-wayctl game-run sopwith qa proton"
+        );
         assert_eq!(pad["sopwith_proton"]["mcp_can_launch"], false);
         assert_eq!(pad["sopwith_proton"]["interactive"], false);
         assert!(query("cocoa_way_game_preview", json!({"kit":"proton","qa":true})).is_err());
         let windows = &pad["windows_sopwith"];
-        assert_eq!(windows["launch"], "cocoa-wayctl game-run sopwith play windows");
+        assert_eq!(
+            windows["launch"],
+            "cocoa-wayctl game-run sopwith play windows"
+        );
         assert_eq!(windows["manual_console"], true);
-        assert_eq!(windows["owner_qa"], "cocoa-wayctl game-run sopwith qa windows --owner-console");
+        assert_eq!(
+            windows["owner_qa"],
+            "cocoa-wayctl game-run sopwith qa windows --owner-console"
+        );
         assert_eq!(windows["vm_started"], false);
         assert_eq!(windows["mcp_can_launch"], false);
-        assert_eq!(windows["prewarmed"]["launch"], "cocoa-wayctl game-run sopwith play windows-ready");
+        assert_eq!(
+            windows["prewarmed"]["launch"],
+            "cocoa-wayctl game-run sopwith play windows-ready"
+        );
         assert_eq!(windows["prewarmed"]["interactive_only"], true);
         assert_eq!(windows["prewarmed"]["mcp_can_launch"], false);
         assert!(query("cocoa_way_game_preview", json!({"kit":"windows-ready"})).is_err());
-        assert_eq!(windows["direct"]["launch"], "cocoa-wayctl game-run sopwith play windows-direct");
+        assert_eq!(
+            windows["direct"]["launch"],
+            "cocoa-wayctl game-run sopwith play windows-direct"
+        );
         assert_eq!(windows["direct"]["local_approval_required"], true);
         assert_eq!(windows["direct"]["mcp_can_launch"], false);
-        assert!(query("cocoa_way_game_preview", json!({"kit":"windows-direct","approve":true})).is_err());
+        assert!(
+            query(
+                "cocoa_way_game_preview",
+                json!({"kit":"windows-direct","approve":true})
+            )
+            .is_err()
+        );
         assert!(query("cocoa_way_game_preview", json!({"kit":"windows"})).is_err());
-        let missing = runtime_guide::game_preview(&[], Default::default(), Default::default(), None, false);
+        let missing =
+            runtime_guide::game_preview(&[], Default::default(), Default::default(), None, false);
         assert!(missing["scene12"]["launch"].is_null());
         assert!(missing["sopwith_proton"]["experiment"].is_null());
         assert!(missing["sopwith_proton"]["qa"].is_null());
@@ -1559,10 +1732,22 @@ mod tests {
         assert!(missing["windows_sopwith"]["launch"].is_null());
         assert!(missing["windows_sopwith"]["direct"]["launch"].is_null());
         assert!(missing["windows_sopwith"]["prewarmed"]["launch"].is_null());
-        let prewarmed = runtime_guide::game_preview(&[], Default::default(),
-            runtime_guide::windows_qa::WindowsKits { ready_window: true, ..Default::default() }, None, false);
+        let prewarmed = runtime_guide::game_preview(
+            &[],
+            Default::default(),
+            runtime_guide::windows_qa::WindowsKits {
+                ready_window: true,
+                ..Default::default()
+            },
+            None,
+            false,
+        );
         let window = &prewarmed["windows_sopwith"];
-        assert!(window["launch"].is_null() && window["qa"].is_null() && window["direct"]["launch"].is_null());
+        assert!(
+            window["launch"].is_null()
+                && window["qa"].is_null()
+                && window["direct"]["launch"].is_null()
+        );
         assert_eq!(window["prewarmed"]["pinned_entry"], true);
         assert!(missing["windows_sopwith"]["direct"]["qa"].is_null());
         let libre = &pad["librequake"];
@@ -1571,37 +1756,56 @@ mod tests {
         for coverage in ["none", "partial", "complete"] {
             assert!(help["timing_coverage"][coverage].is_string());
         }
-        assert_eq!(libre["audio_qa"]["command"], "cocoa-wayctl game-run librequake qa audio");
+        assert_eq!(
+            libre["audio_qa"]["command"],
+            "cocoa-wayctl game-run librequake qa audio"
+        );
         assert_eq!(libre["audio_qa"]["mcp_can_launch"], false);
         assert!(missing["librequake"]["audio_qa"]["command"].is_null());
         assert!(query("cocoa_way_game_preview", json!({"audio":true})).is_err());
         assert_eq!(libre["launch"], Value::Null);
         assert_eq!(libre["qa"], "cocoa-wayctl game-run librequake qa");
-        assert_eq!(libre["x64"]["launch"], "cocoa-wayctl game-run librequake play x64");
+        assert_eq!(
+            libre["x64"]["launch"],
+            "cocoa-wayctl game-run librequake play x64"
+        );
         assert!(libre["x64"]["qa"].is_null());
         assert_eq!(libre["x64"]["kit"], "ReadyJournal");
         let stream = &libre["x64"]["audio_qa"];
-        assert_eq!(stream["command"], "cocoa-wayctl game-run librequake qa x64-audio");
+        assert_eq!(
+            stream["command"],
+            "cocoa-wayctl game-run librequake qa x64-audio"
+        );
         assert_eq!(stream["mcp_can_launch"], false);
         assert_eq!(stream["playback"], false);
         assert_eq!(stream["capture"], false);
         assert!(missing["librequake"]["x64"]["audio_qa"]["command"].is_null());
         assert!(query("cocoa_way_game_preview", json!({"x64_audio":true})).is_err());
         let sustain = &libre["x64"]["sustain_qa"];
-        assert_eq!(sustain["command"], "cocoa-wayctl game-run librequake qa x64-sustain");
+        assert_eq!(
+            sustain["command"],
+            "cocoa-wayctl game-run librequake qa x64-sustain"
+        );
         assert_eq!(sustain["mcp_can_launch"], false);
         assert_eq!(sustain["steps"], 92);
         assert!(missing["librequake"]["x64"]["sustain_qa"]["command"].is_null());
         assert!(query("cocoa_way_game_preview", json!({"x64_sustain":true})).is_err());
         assert_eq!(libre["x64"]["requires_pair"], false);
         let paired = runtime_guide::game_preview(
-            &[], game_preview::LibreKits {
+            &[],
+            game_preview::LibreKits {
                 fte_play: Some(game_preview::FteKit::GameCapacity24),
                 fte_qa: Some(game_preview::FteKit::GameCapacity24),
                 ..Default::default()
             },
-            runtime_guide::windows_qa::WindowsKits { window: false, ready_window: false, owner_qa: false, direct: false },
-            None, false,
+            runtime_guide::windows_qa::WindowsKits {
+                window: false,
+                ready_window: false,
+                owner_qa: false,
+                direct: false,
+            },
+            None,
+            false,
         );
         let pair = &paired["librequake"]["x64"];
         assert_eq!(pair["kit"], "GameCapacity24");
@@ -1623,13 +1827,22 @@ mod tests {
         assert!(query("cocoa_way_game_preview", json!({"x64":true})).is_err());
         assert_eq!(libre["mcp_can_launch"], false);
         assert_eq!(libre["payload_verified"], false);
-        assert!(query("cocoa_way_game_preview", json!({"game":"librequake","mode":"play"})).is_err());
+        assert!(
+            query(
+                "cocoa_way_game_preview",
+                json!({"game":"librequake","mode":"play"})
+            )
+            .is_err()
+        );
         assert_eq!(pad["available_kits"], json!(["gamepad"]));
         assert_eq!(pad["available_transports"], json!(["portable"]));
         assert_eq!(pad["pinned_entry"], false);
         assert!(pad["next"].as_str().unwrap().contains("play gamepad"));
         assert!(query("cocoa_way_game_preview", json!({"controller":true})).is_err());
-        assert_eq!(demo["delta_transfer"]["pinned_entry"], demo["delta_transfer"]["launch"].is_string());
+        assert_eq!(
+            demo["delta_transfer"]["pinned_entry"],
+            demo["delta_transfer"]["launch"].is_string()
+        );
         assert!(query("cocoa_way_game_preview", json!({"transport":"q2"})).is_err());
         assert_eq!(demo["mcp_can_launch"], false);
         assert_eq!(demo["vm_started"], false);
@@ -1638,7 +1851,12 @@ mod tests {
         let vm = query("cocoa_way_machine_plan", json!({"profile":"windows-hvf"})).unwrap();
         assert_eq!(vm["profiles"][0]["arch"], "arm64");
         assert_eq!(vm["creation"]["free_margin_gib"], 1);
-        assert!(vm["creation"]["recovery"].as_str().unwrap().contains("saved_installer_failed"));
+        assert!(
+            vm["creation"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("saved_installer_failed")
+        );
         assert_eq!(vm["profiles"][0]["hardware_3d_verified"], false);
         let media = &vm["profiles"][0]["data_iso"];
         assert_eq!(media["read_only"], true);
@@ -1649,28 +1867,58 @@ mod tests {
         assert_eq!(once["requires_local_confirmation"], true);
         assert_eq!(once["mcp_can_attach"], false);
         assert_eq!(once["persistent"], false);
-        assert!(query("cocoa_way_machine_plan", json!({"profile":"linux","installer_once":true})).is_err());
+        assert!(
+            query(
+                "cocoa_way_machine_plan",
+                json!({"profile":"linux","installer_once":true})
+            )
+            .is_err()
+        );
         let mac = query("cocoa_way_machine_plan", json!({"profile":"macos"})).unwrap();
         assert!(mac["profiles"][0].get("data_iso").is_none());
         assert!(mac["profiles"][0].get("installer_once").is_none());
-        assert!(query("cocoa_way_machine_plan", json!({"profile":"linux","path":"/tmp/disk.iso"})).is_err());
+        assert!(
+            query(
+                "cocoa_way_machine_plan",
+                json!({"profile":"linux","path":"/tmp/disk.iso"})
+            )
+            .is_err()
+        );
         let diagnostics = &vm["profiles"][0]["guest_diagnostics"];
         assert_eq!(diagnostics["default"], false);
         assert_eq!(diagnostics["mcp_can_start"], false);
         assert_eq!(diagnostics["disk_boot_only"], true);
-        assert_eq!(diagnostics["guest"], "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics");
+        assert_eq!(
+            diagnostics["guest"],
+            "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics"
+        );
         assert_eq!(diagnostics["tools_iso"]["mcp_can_attach"], false);
         assert_eq!(diagnostics["tools_iso"]["read_only"], true);
-        assert_eq!(diagnostics["tools_iso"]["paired_build"], crate::game_preview::library::windows_tools().is_some());
-        assert!(diagnostics["tools_iso"]["included"].as_str().unwrap().contains("Diagnostics.cmd"));
+        assert_eq!(
+            diagnostics["tools_iso"]["paired_build"],
+            crate::game_preview::library::windows_tools().is_some()
+        );
+        assert!(
+            diagnostics["tools_iso"]["included"]
+                .as_str()
+                .unwrap()
+                .contains("Diagnostics.cmd")
+        );
         let local = &diagnostics["tools_iso"]["guest_only"];
         assert_eq!(local["launcher"], "Graphics.cmd");
         assert_eq!(local["requires_serial"], false);
         assert_eq!(local["reports_to_host"], false);
         assert_eq!(diagnostics["tools_iso"]["persistent"], false);
-        assert!(diagnostics["tools_iso"]["preflight"].as_str().unwrap()
-            .contains("windows_diagnostics_iso_available"));
-        assert_eq!(diagnostics["guest_with_d3d12"], "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics-d3d12");
+        assert!(
+            diagnostics["tools_iso"]["preflight"]
+                .as_str()
+                .unwrap()
+                .contains("windows_diagnostics_iso_available")
+        );
+        assert_eq!(
+            diagnostics["guest_with_d3d12"],
+            "cocoa-way-guest-windows-arm64.exe --virtio-diagnostics-d3d12"
+        );
         let tcg = query("cocoa_way_machine_plan", json!({"profile":"windows-tcg"})).unwrap();
         assert!(tcg["profiles"][0].get("guest_diagnostics").is_none());
         assert_eq!(vm["host_probed"], false);
@@ -1681,44 +1929,130 @@ mod tests {
             let net = &plan["profiles"][0]["network_policy"];
             assert_eq!(net["default"], "nat");
             assert_eq!(net["mcp_can_change"], false);
-            assert!(query("cocoa_way_machine_plan", json!({"profile": profile, "offline": true})).is_err());
+            assert!(
+                query(
+                    "cocoa_way_machine_plan",
+                    json!({"profile": profile, "offline": true})
+                )
+                .is_err()
+            );
             let viewer = &plan["profiles"][0]["viewer"];
             assert_eq!(viewer["default"], false);
             assert_eq!(viewer["source_only"], true);
-            assert!(viewer["preview_build"].as_str().unwrap().contains("--surface-kit-sha256"));
+            assert!(
+                viewer["preview_build"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--surface-kit-sha256")
+            );
             assert_eq!(viewer["with_catalog"], false);
             assert_eq!(viewer["requires_local_confirmation"], true);
             assert_eq!(viewer["mcp_can_approve"], false);
-            assert_eq!(viewer["panel_guest"], "./cocoa-way-bridge app /absolute/program");
+            assert_eq!(
+                viewer["panel_guest"],
+                "./cocoa-way-bridge app /absolute/program"
+            );
             assert_eq!(viewer["panel_choices"]["mcp_launch"], false);
             assert_eq!(viewer["panel_decorations"]["crop_client_frame"], false);
             assert_eq!(viewer["panel_clipboard"]["mcp_transfer"], false);
-            assert_eq!(viewer["panel_clipboard"]["check"], "./cocoa-way-bridge check --clipboard /absolute/program");
-            assert!(viewer["panel_check_scope"].as_str().unwrap().contains("four VirtIO ports"));
-            assert!(viewer["panel_clipboard"]["require"].as_str().unwrap().contains("limits.viewer_clipboard"));
+            assert_eq!(
+                viewer["panel_clipboard"]["check"],
+                "./cocoa-way-bridge check --clipboard /absolute/program"
+            );
+            assert!(
+                viewer["panel_check_scope"]
+                    .as_str()
+                    .unwrap()
+                    .contains("four VirtIO ports")
+            );
+            assert!(
+                viewer["panel_clipboard"]["require"]
+                    .as_str()
+                    .unwrap()
+                    .contains("limits.viewer_clipboard")
+            );
             assert_eq!(viewer["panel_playback"]["mcp_enable"], false);
             assert_eq!(viewer["panel_playback"]["microphone"], false);
-            assert!(viewer["panel_playback"]["require"].as_str().unwrap().contains("limits.viewer_playback"));
-            assert_eq!(viewer["panel_choices"]["guest"], "./cocoa-way-bridge offer /absolute/first /absolute/second");
+            assert!(
+                viewer["panel_playback"]["require"]
+                    .as_str()
+                    .unwrap()
+                    .contains("limits.viewer_playback")
+            );
+            assert_eq!(
+                viewer["panel_choices"]["guest"],
+                "./cocoa-way-bridge offer /absolute/first /absolute/second"
+            );
             let shortcut = &viewer["panel_choices"]["menu"];
-            assert_eq!(shortcut["guest"], "sh ./install.sh --menu /absolute/first /absolute/second");
-            assert_eq!(shortcut["system_program"]["example"], "sh ./install.sh --menu foot");
-            assert!(shortcut["system_program"]["require"].as_str().unwrap().contains("/usr/bin"));
+            assert_eq!(
+                shortcut["guest"],
+                "sh ./install.sh --menu /absolute/first /absolute/second"
+            );
+            assert_eq!(
+                shortcut["system_program"]["example"],
+                "sh ./install.sh --menu foot"
+            );
+            assert!(
+                shortcut["system_program"]["require"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/usr/bin")
+            );
             for key in ["automatic_launch", "saved_approval", "clipboard"] {
                 assert_eq!(shortcut[key], false);
             }
-            assert!(viewer["panel_animation"].as_str().unwrap().contains("app --paced /absolute/program"));
-            assert!(viewer["panel_motion"].as_str().unwrap().contains("app --paired-motion /absolute/program"));
-            assert!(viewer["panel_window"].as_str().unwrap().contains("app --window-state /absolute/program"));
-            assert_eq!(viewer["panel_check"], "./cocoa-way-bridge check /absolute/program");
-            assert!(viewer["panel_keyboard"].as_str().unwrap().contains("panel_layouts"));
+            assert!(
+                viewer["panel_animation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --paced /absolute/program")
+            );
+            assert!(
+                viewer["panel_motion"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --paired-motion /absolute/program")
+            );
+            assert!(
+                viewer["panel_window"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app --window-state /absolute/program")
+            );
+            assert_eq!(
+                viewer["panel_check"],
+                "./cocoa-way-bridge check /absolute/program"
+            );
+            assert!(
+                viewer["panel_keyboard"]
+                    .as_str()
+                    .unwrap()
+                    .contains("panel_layouts")
+            );
             assert_eq!(plan["profiles"][0]["data_iso"], *media);
             assert_eq!(plan["profiles"][0]["installer_once"], *once);
-            assert!(viewer["panel_scaling"].as_str().unwrap().contains("wp_viewporter"));
-            assert!(viewer["panel_media"].as_str().unwrap().contains("COCOA_WAY"));
+            assert!(
+                viewer["panel_scaling"]
+                    .as_str()
+                    .unwrap()
+                    .contains("wp_viewporter")
+            );
+            assert!(
+                viewer["panel_media"]
+                    .as_str()
+                    .unwrap()
+                    .contains("COCOA_WAY")
+            );
             let setup = viewer["panel_setup"].as_str().unwrap();
-            assert!(setup.contains("sh ./install.sh") && setup.contains("chmod u+x ./cocoa-way-bridge"));
-            assert!(viewer["panel"].as_str().unwrap().contains("Start + App Windows"));
+            assert!(
+                setup.contains("sh ./install.sh") && setup.contains("chmod u+x ./cocoa-way-bridge")
+            );
+            assert!(
+                viewer["panel"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Start + App Windows")
+            );
             let catalog = &plan["profiles"][0]["guest_catalog"];
             assert_eq!(catalog["default"], false);
             assert_eq!(catalog["read_only"], true);
@@ -1832,13 +2166,36 @@ mod tests {
         assert_eq!(vm["preferences_changed"], false);
         let lab = &vm["comparison"];
         let keyboard = &lab["viewer_kit"]["panel_keyboard"];
-        assert_eq!(keyboard["capabilities"], "./cocoa-way-bridge --capabilities");
-        assert!(keyboard["require"].as_str().unwrap().contains("panel_layouts"));
+        assert_eq!(
+            keyboard["capabilities"],
+            "./cocoa-way-bridge --capabilities"
+        );
+        assert!(
+            keyboard["require"]
+                .as_str()
+                .unwrap()
+                .contains("panel_layouts")
+        );
         assert!(keyboard.get("panel_layouts").is_none());
-        assert!(keyboard["fallback"].as_str().unwrap().contains("omit --layout"));
+        assert!(
+            keyboard["fallback"]
+                .as_str()
+                .unwrap()
+                .contains("omit --layout")
+        );
         let metrics = &lab["viewer_kit"]["panel_metrics"];
-        assert!(metrics["source"].as_str().unwrap().contains("cocoa_way_machines"));
-        assert!(metrics["timing"].as_str().unwrap().contains("seat_ack_rtt_us"));
+        assert!(
+            metrics["source"]
+                .as_str()
+                .unwrap()
+                .contains("cocoa_way_machines")
+        );
+        assert!(
+            metrics["timing"]
+                .as_str()
+                .unwrap()
+                .contains("seat_ack_rtt_us")
+        );
         for (section, field, term) in [
             ("weston", "translation", "--x86-bridge"),
             ("weston", "presentation", "presentedTime"),
@@ -1860,13 +2217,41 @@ mod tests {
             ),
             ("viewer_kit", "host", "--surface-viewer"),
             ("viewer_kit", "panel_build", "--panel"),
-            ("viewer_kit", "panel_guest", "./cocoa-way-bridge app /absolute/program"),
-            ("viewer_kit", "panel_animation", "./cocoa-way-bridge app --paced /absolute/program"),
-            ("viewer_kit", "panel_motion", "./cocoa-way-bridge app --paired-motion /absolute/program"),
-            ("viewer_kit", "panel_window", "./cocoa-way-bridge app --window-state /absolute/program"),
-            ("viewer_kit", "panel_pacing", "Optional in the matched OUT1 kit"),
-            ("viewer_kit", "panel_check", "./cocoa-way-bridge check /absolute/program"),
-            ("viewer_kit", "panel_custom_keyboard", "run-virtio --manual-start"),
+            (
+                "viewer_kit",
+                "panel_guest",
+                "./cocoa-way-bridge app /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_animation",
+                "./cocoa-way-bridge app --paced /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_motion",
+                "./cocoa-way-bridge app --paired-motion /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_window",
+                "./cocoa-way-bridge app --window-state /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_pacing",
+                "Optional in the matched OUT1 kit",
+            ),
+            (
+                "viewer_kit",
+                "panel_check",
+                "./cocoa-way-bridge check /absolute/program",
+            ),
+            (
+                "viewer_kit",
+                "panel_custom_keyboard",
+                "run-virtio --manual-start",
+            ),
             ("viewer_kit", "panel", "Allow Once or Skip Request"),
             ("viewer_kit", "panel", "Receive Next App"),
             ("viewer_kit", "catalog", "--guest-tools --surface-viewer"),
@@ -1905,12 +2290,32 @@ mod tests {
                 "--firefox --viewer --viewer-pointer --abba",
             ),
             ("firefox", "timing", "3/2/2/3"),
-            ("firefox", "resources", "--preview-drawables 2 --viewer-resources"),
-            ("firefox", "panel", "--viewer-pointer --viewer-manual --viewer-on-demand"),
+            (
+                "firefox",
+                "resources",
+                "--preview-drawables 2 --viewer-resources",
+            ),
+            (
+                "firefox",
+                "panel",
+                "--viewer-pointer --viewer-manual --viewer-on-demand",
+            ),
             ("firefox", "panel_scope", "one-time main display mode"),
-            ("firefox", "regions", "--viewer-pointer --abba --firefox-regions"),
-            ("firefox", "regions_scope", "guest confirms rect-diff / regions / regions / rect-diff"),
-            ("firefox", "resource_scope", "Guest wait4 is a separate lifetime"),
+            (
+                "firefox",
+                "regions",
+                "--viewer-pointer --abba --firefox-regions",
+            ),
+            (
+                "firefox",
+                "regions_scope",
+                "guest confirms rect-diff / regions / regions / rect-diff",
+            ),
+            (
+                "firefox",
+                "resource_scope",
+                "Guest wait4 is a separate lifetime",
+            ),
             (
                 "firefox",
                 "scheduler",
@@ -1975,12 +2380,20 @@ mod tests {
     fn windows_apps_panel_requires_control_and_never_accepts_a_path() {
         let name = "cocoa_way_open_panel";
         assert!(!tools(false).iter().any(|tool| tool["name"] == name));
-        let panel = tools(true).into_iter().find(|tool| tool["name"] == name).unwrap();
+        let panel = tools(true)
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
         let schema = &panel["inputSchema"];
         assert!(validate_arguments(&json!({"page":"windows-apps"}), schema, name).is_ok());
-        assert!(validate_arguments(
-            &json!({"page":"windows-apps", "path":"demo.exe"}), schema, name,
-        ).is_err());
+        assert!(
+            validate_arguments(
+                &json!({"page":"windows-apps", "path":"demo.exe"}),
+                schema,
+                name,
+            )
+            .is_err()
+        );
     }
 
     #[test]

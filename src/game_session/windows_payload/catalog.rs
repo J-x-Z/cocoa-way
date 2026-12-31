@@ -163,7 +163,10 @@ mod tests {
 
     #[test]
     fn bundled_install_passes_the_catalog_only() {
-        let book = parse(include_str!("../../../native/guest/proton/catalog/heaven-4.0.json")).unwrap();
+        let book = parse(include_str!(
+            "../../../native/guest/proton/catalog/heaven-4.0.json"
+        ))
+        .unwrap();
         let names = book.files.keys().map(String::as_str).collect();
         check_tree(&names, &book.cwd).unwrap();
         for script in ["heaven.bat", "data/launcher/js/browser.js"] {
@@ -258,7 +261,20 @@ mod tests {
         assert_eq!(package.sha256, format!("{:x}", Sha256::digest(&wire)));
         drop(package);
 
-        assert!(pack(&scratch, false, false, &exe, &[], &[], |_, _| true, || true, |_| {}).is_err());
+        assert!(
+            pack(
+                &scratch,
+                false,
+                false,
+                &exe,
+                &[],
+                &[],
+                |_, _| true,
+                || true,
+                |_| {}
+            )
+            .is_err()
+        );
         assert!(pack_catalog(&scratch, &root, &book, &[], || false, |_| {}).is_err());
         for bad in [b"abd".as_slice(), b"ab"] {
             fs::write(&data, bad).unwrap();

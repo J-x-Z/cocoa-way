@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Boot, Entry, GuestCatalog, Provider, State, Translation, WindowsD3D12, WindowsGraphics, WindowsReport, viewer};
+use super::{
+    Boot, Entry, GuestCatalog, Provider, State, Translation, WindowsD3D12, WindowsGraphics,
+    WindowsReport, viewer,
+};
 use crate::config_file::invalid;
 use crate::container_sessions::ProfileId;
 
@@ -85,19 +88,35 @@ impl std::fmt::Debug for SelectedMedia {
 
 impl SelectedMedia {
     fn stamp(meta: &Metadata) -> String {
-        format!("{}:{}:{}:{}:{}:{}:{}", meta.dev() as u32, meta.ino(), meta.len(),
-                meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev() as u32,
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
     }
 
     pub(super) fn open(path: &Path, install: Option<&Entry>) -> io::Result<Self> {
-        let rejected = || invalid(if install.is_some() {
-            "Choose a local, unlinked installer for this guest (up to 32 GiB)."
-        } else {
-            "Choose a local, unlinked, non-bootable data ISO (up to 8 GiB)."
-        });
-        let raw = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("raw"));
-        let iso = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso"));
-        if !path.is_absolute() || !(iso || raw && install.is_some_and(|e| e.spec.provider.windows())) {
+        let rejected = || {
+            invalid(if install.is_some() {
+                "Choose a local, unlinked installer for this guest (up to 32 GiB)."
+            } else {
+                "Choose a local, unlinked, non-bootable data ISO (up to 8 GiB)."
+            })
+        };
+        let raw = path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("raw"));
+        let iso = path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("iso"));
+        if !path.is_absolute()
+            || !(iso || raw && install.is_some_and(|e| e.spec.provider.windows()))
+        {
             return Err(rejected());
         }
         let purpose = if let Some(entry) = install {
@@ -107,20 +126,33 @@ impl SelectedMedia {
             MediaPurpose::Data
         };
         let min = if raw { 256u64 << 20 } else { 65536 };
-        let max = if install.is_some() { 32u64 << 30 } else { 8u64 << 30 };
+        let max = if install.is_some() {
+            32u64 << 30
+        } else {
+            8u64 << 30
+        };
         let sector = if raw { 512 } else { 2048 };
         let named = path.symlink_metadata().map_err(|_| rejected())?;
-        if !named.is_file() || named.nlink() != 1 || !(min..=max).contains(&named.len())
-            || named.len() % sector != 0 {
+        if !named.is_file()
+            || named.nlink() != 1
+            || !(min..=max).contains(&named.len())
+            || named.len() % sector != 0
+        {
             return Err(rejected());
         }
         // Darwin O_NOFOLLOW_ANY rejects symlinks in parent components too.
-        let file = OpenOptions::new().read(true)
+        let file = OpenOptions::new()
+            .read(true)
             .custom_flags(0x2000_0000 | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path).map_err(|_| rejected())?;
+            .open(path)
+            .map_err(|_| rejected())?;
         let meta = file.metadata()?;
         let stamp = Self::stamp(&meta);
-        if file.as_raw_fd() < 3 || !meta.is_file() || meta.nlink() != 1 || Self::stamp(&named) != stamp {
+        if file.as_raw_fd() < 3
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || Self::stamp(&named) != stamp
+        {
             return Err(rejected());
         }
         let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -131,16 +163,27 @@ impl SelectedMedia {
         {
             return Err(rejected());
         }
-        Ok(Self { file: Arc::new(file), stamp, purpose })
+        Ok(Self {
+            file: Arc::new(file),
+            stamp,
+            purpose,
+        })
     }
 
     pub(super) fn open_windows_diagnostics(
-        path: &Path, entry: &Entry, pin: Option<&'static str>,
+        path: &Path,
+        entry: &Entry,
+        pin: Option<&'static str>,
     ) -> io::Result<Self> {
         Boot::WindowsDiagnosticsIso.check_provider(entry)?;
         let storage = entry.storage_binding()?;
-        let mut grant = Self::open(path, None)
-            .map_err(|e| if pin.is_some() { invalid(TOOLS_MISMATCH) } else { e })?;
+        let mut grant = Self::open(path, None).map_err(|e| {
+            if pin.is_some() {
+                invalid(TOOLS_MISMATCH)
+            } else {
+                e
+            }
+        })?;
         grant.purpose = MediaPurpose::WindowsDiagnostics(storage, pin);
         Ok(grant)
     }
@@ -159,7 +202,9 @@ impl SelectedMedia {
         let mut pos = 0;
         while pos < len {
             let size = buffer.len().min((len - pos) as usize);
-            self.file.read_exact_at(&mut buffer[..size], pos).map_err(|_| invalid(TOOLS_MISMATCH))?;
+            self.file
+                .read_exact_at(&mut buffer[..size], pos)
+                .map_err(|_| invalid(TOOLS_MISMATCH))?;
             hash.update(&buffer[..size]);
             pos += size as u64;
         }
@@ -179,7 +224,8 @@ impl SelectedMedia {
 
     fn inherit(&self, cmd: &mut Command, storage: &str) -> io::Result<()> {
         if matches!(&self.purpose, MediaPurpose::Installer(target) | MediaPurpose::WindowsDiagnostics(target, _)
-                    if target.as_str() != storage) {
+                    if target.as_str() != storage)
+        {
             return Err(invalid("Virtual machine files changed during setup."));
         }
         if let MediaPurpose::WindowsDiagnostics(_, Some(pin)) = &self.purpose {
@@ -204,8 +250,7 @@ impl SelectedMedia {
     }
 }
 
-const TOOLS_MISMATCH: &str =
-    "The included Windows tools disc is missing or does not match this build. Restore the matching ISO beside Cocoa-Way.";
+const TOOLS_MISMATCH: &str = "The included Windows tools disc is missing or does not match this build. Restore the matching ISO beside Cocoa-Way.";
 const UNSUPPORTED: &str = "Unsupported virtualization capabilities.";
 
 // Only Host.Unavailable diagnostics may reach the picker from a failed VZ probe.
@@ -213,7 +258,9 @@ fn vz_diagnostic(reason: &str) -> &str {
     match reason {
         "Rebuild or re-sign cocoa-way-vm with com.apple.security.virtualization enabled."
         | "Run the native arm64 cocoa-way-vm helper instead of using Rosetta."
-        | "Virtualization is unavailable. Run the native helper on a supported Mac with virtualization enabled." => reason,
+        | "Virtualization is unavailable. Run the native helper on a supported Mac with virtualization enabled." => {
+            reason
+        }
         _ => UNSUPPORTED,
     }
 }
@@ -261,7 +308,9 @@ impl Limits {
     }
 
     pub(super) fn supports_windows_diagnostics_iso(&self) -> bool {
-        self.windows_diagnostics_iso && self.data_iso && self.supports(Provider::WindowsHvf, Translation::Native)
+        self.windows_diagnostics_iso
+            && self.data_iso
+            && self.supports(Provider::WindowsHvf, Translation::Native)
     }
 
     fn supports_viewer_choices(&self) -> bool {
@@ -276,7 +325,11 @@ impl Limits {
         self.viewer_playback && self.supports_viewer_choices()
     }
 
-    pub fn availability(&self, provider: Provider, translation: Translation) -> Option<&Availability> {
+    pub fn availability(
+        &self,
+        provider: Provider,
+        translation: Translation,
+    ) -> Option<&Availability> {
         if !provider.windows() && self.vz.as_ref().is_some_and(|vz| !vz.available) {
             return self.vz.as_ref();
         }
@@ -293,7 +346,9 @@ impl Limits {
         (provider == Provider::Linux || translation == Translation::Native)
             && (provider == Provider::WindowsTcg || provider.guest_arch(&self.arch) == self.arch)
             && (translation != Translation::Rosetta || self.arch == "arm64")
-            && self.availability(provider, translation).is_none_or(|c| c.available)
+            && self
+                .availability(provider, translation)
+                .is_none_or(|c| c.available)
     }
 }
 
@@ -393,11 +448,19 @@ impl Helper {
     pub fn probe(&self) -> io::Result<Limits> {
         let mut cmd = self.command()?;
         cmd.arg("--probe");
-        let reply = self.query(cmd, "ready").map_err(|e| invalid(vz_diagnostic(&e.to_string())))?;
+        let reply = self
+            .query(cmd, "ready")
+            .map_err(|e| invalid(vz_diagnostic(&e.to_string())))?;
         Limits::from_probe(reply)
     }
 
-    pub fn prepare(&self, bundle: &Path, id: ProfileId, provider: Provider, translation: Translation) -> io::Result<[u64; 2]> {
+    pub fn prepare(
+        &self,
+        bundle: &Path,
+        id: ProfileId,
+        provider: Provider,
+        translation: Translation,
+    ) -> io::Result<[u64; 2]> {
         let mut cmd = self.command()?;
         cmd.arg("--prepare").arg(bundle).arg(id.to_string());
         select(&mut cmd, provider, translation);
@@ -405,18 +468,29 @@ impl Helper {
         serde_json::from_value(reply["prepared_inodes"].take()).map_err(invalid)
     }
 
-    pub(super) fn run_command(&self, entry: &Entry, boot: Boot, limits: &Limits,
-                              media: Option<&SelectedMedia>) -> io::Result<Command> {
+    pub(super) fn run_command(
+        &self,
+        entry: &Entry,
+        boot: Boot,
+        limits: &Limits,
+        media: Option<&SelectedMedia>,
+    ) -> io::Result<Command> {
         boot.check_provider(entry)?;
         boot.check_options(Some(limits))?;
         if boot == Boot::DataIso && !limits.data_iso {
-            return Err(invalid("This VM helper does not support data ISO attachment."));
+            return Err(invalid(
+                "This VM helper does not support data ISO attachment.",
+            ));
         }
         if boot == Boot::WindowsDiagnosticsIso && !limits.supports_windows_diagnostics_iso() {
-            return Err(invalid("This VM helper does not support Windows diagnostics with a data ISO."));
+            return Err(invalid(
+                "This VM helper does not support Windows diagnostics with a data ISO.",
+            ));
         }
         if boot == Boot::InstallerOnce && !limits.installer_once {
-            return Err(invalid("This VM helper does not support one-time installers."));
+            return Err(invalid(
+                "This VM helper does not support one-time installers.",
+            ));
         }
         let mut cmd = self.command()?;
         let storage = entry.storage_binding()?;
@@ -427,9 +501,9 @@ impl Helper {
             Boot::InstallerOnce => "--run-installer-once-v1",
             _ => "--run",
         })
-            .arg(&entry.bundle)
-            .arg(entry.spec.id.to_string())
-            .env("COCOA_WAY_VM_STORAGE", &storage);
+        .arg(&entry.bundle)
+        .arg(entry.spec.id.to_string())
+        .env("COCOA_WAY_VM_STORAGE", &storage);
         select(&mut cmd, entry.spec.provider, entry.spec.translation);
         if entry.offline {
             if entry.spec.provider != Provider::Linux || !limits.linux_offline {
@@ -439,9 +513,15 @@ impl Helper {
         }
         match boot {
             Boot::Disk | Boot::DataIso | Boot::WindowsDiagnosticsIso | Boot::InstallerOnce => {}
-            Boot::Installer => { cmd.arg("--installer"); }
-            Boot::GuestTools => { cmd.arg("--guest-tools"); }
-            Boot::WindowsDiagnostics => { cmd.arg("--windows-diagnostics"); }
+            Boot::Installer => {
+                cmd.arg("--installer");
+            }
+            Boot::GuestTools => {
+                cmd.arg("--guest-tools");
+            }
+            Boot::WindowsDiagnostics => {
+                cmd.arg("--windows-diagnostics");
+            }
             Boot::Viewer | Boot::ViewerClipboard | Boot::ViewerAudio { .. } => {
                 cmd.arg("--surface-viewer");
                 if boot.clipboard() {
@@ -459,8 +539,8 @@ impl Helper {
         }
         match (boot, media) {
             (_, Some(grant)) if boot == grant.boot() => grant.inherit(&mut cmd, &storage)?,
-            (Boot::DataIso | Boot::WindowsDiagnosticsIso | Boot::InstallerOnce, None) | (_, Some(_)) =>
-                return Err(invalid("Invalid one-time media boot mode.")),
+            (Boot::DataIso | Boot::WindowsDiagnosticsIso | Boot::InstallerOnce, None)
+            | (_, Some(_)) => return Err(invalid("Invalid one-time media boot mode.")),
             _ => {}
         }
         Ok(cmd)
@@ -518,7 +598,10 @@ impl Helper {
 }
 
 pub(super) fn read_event(
-    reader: &mut impl BufRead, boot: Boot, guest_arch: &str, offline: bool,
+    reader: &mut impl BufRead,
+    boot: Boot,
+    guest_arch: &str,
+    offline: bool,
 ) -> io::Result<Option<Event>> {
     let mut line = Vec::new();
     if reader.take(16 * 1024).read_until(b'\n', &mut line)? == 0 {
@@ -530,29 +613,46 @@ pub(super) fn read_event(
     // Decode the optional payload separately: bad guest data must never enter
     // the helper protocol failure path, which closes the VM's command pipe.
     let mut event: Event = serde_json::from_slice(&line).map_err(invalid)?;
-    let live = matches!(event.state,
-        State::Running | State::Paused | State::Pausing | State::Resuming | State::Stopping);
+    let live = matches!(
+        event.state,
+        State::Running | State::Paused | State::Pausing | State::Resuming | State::Stopping
+    );
     if event.linux_offline != (offline && live) || (offline && event.state == State::Installing) {
-        return Err(invalid("The VM helper did not confirm the Linux network mode."));
+        return Err(invalid(
+            "The VM helper did not confirm the Linux network mode.",
+        ));
     }
     if event.installer_once != (boot == Boot::InstallerOnce && live)
-        || (boot == Boot::InstallerOnce && event.state == State::Installing) {
-        return Err(invalid("The VM helper did not confirm one-time installer mode."));
+        || (boot == Boot::InstallerOnce && event.state == State::Installing)
+    {
+        return Err(invalid(
+            "The VM helper did not confirm one-time installer mode.",
+        ));
     }
     let combined = boot == Boot::WindowsDiagnosticsIso;
     let data_iso = boot == Boot::DataIso || combined;
-    if event.data_iso_attached != (data_iso && live) || (data_iso && event.state == State::Installing) {
-        return Err(invalid("The VM helper did not confirm the requested data ISO mode."));
+    if event.data_iso_attached != (data_iso && live)
+        || (data_iso && event.state == State::Installing)
+    {
+        return Err(invalid(
+            "The VM helper did not confirm the requested data ISO mode.",
+        ));
     }
-    if event.windows_diagnostics_iso != (combined && live) || (combined && (guest_arch != "arm64" || offline)) {
-        return Err(invalid("The VM helper did not confirm Windows diagnostics with a data ISO."));
+    if event.windows_diagnostics_iso != (combined && live)
+        || (combined && (guest_arch != "arm64" || offline))
+    {
+        return Err(invalid(
+            "The VM helper did not confirm Windows diagnostics with a data ISO.",
+        ));
     }
     if boot == Boot::GuestTools {
         event.guest_catalog = GuestCatalog::decode(&line, guest_arch);
     } else if (boot == Boot::WindowsDiagnostics || (combined && live)) && guest_arch == "arm64" {
         event.windows_graphics = read_windows_report(&line);
-    } else if boot.is_viewer() && guest_arch == "arm64"
-        && event.state == State::Running && !event.shutdown_requested
+    } else if boot.is_viewer()
+        && guest_arch == "arm64"
+        && event.state == State::Running
+        && !event.shutdown_requested
     {
         event.viewer = viewer::Report::decode(&line, &mut event.message);
     }
@@ -577,7 +677,9 @@ fn read_windows_report(line: &[u8]) -> Option<WindowsReport> {
     };
     let d3d12 = match d3d11 {
         Waiting | Unsupported | Unavailable => None,
-        _ => serde_json::from_slice::<Extension>(line).ok().map(|row| row.windows_d3d12),
+        _ => serde_json::from_slice::<Extension>(line)
+            .ok()
+            .map(|row| row.windows_d3d12),
     };
     Some(WindowsReport { d3d11, d3d12 })
 }

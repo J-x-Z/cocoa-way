@@ -37,7 +37,9 @@ fn checked(dir: &Path, name: &str, expected: &str, max: u64) -> Check<Vec<u8>> {
         return Err(BAD);
     }
     let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| BAD)?;
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BAD)?;
     if bytes.len() as u64 != before.len() || sha(&bytes) != expected {
         return Err(BAD);
     }
@@ -45,8 +47,12 @@ fn checked(dir: &Path, name: &str, expected: &str, max: u64) -> Check<Vec<u8>> {
 }
 
 fn canonical(doc: &Value, pretty: bool) -> Check<Vec<u8>> {
-    let mut bytes = if pretty { serde_json::to_vec_pretty(doc) } else { serde_json::to_vec(doc) }
-        .map_err(|_| BAD)?;
+    let mut bytes = if pretty {
+        serde_json::to_vec_pretty(doc)
+    } else {
+        serde_json::to_vec(doc)
+    }
+    .map_err(|_| BAD)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -55,7 +61,9 @@ fn record(raw: &[u8], schema: &str) -> Check<Value> {
     let doc: Value = serde_json::from_slice(raw).map_err(|_| BAD)?;
     // The fixed v1 producer writes sorted, compact JSON with a single LF.
     // Exact round trip rejects duplicate keys and ambiguous encodings.
-    if doc["schema"] != schema || doc["development"] != true || doc["release"] != false
+    if doc["schema"] != schema
+        || doc["development"] != true
+        || doc["release"] != false
         || canonical(&doc, false)? != raw
     {
         return Err(BAD);
@@ -64,7 +72,10 @@ fn record(raw: &[u8], schema: &str) -> Check<Value> {
 }
 
 fn stage_hash(bundle: &Value, index: &[u8]) -> Check<String> {
-    let rows: Vec<_> = std::str::from_utf8(index).map_err(|_| BAD)?.lines().collect();
+    let rows: Vec<_> = std::str::from_utf8(index)
+        .map_err(|_| BAD)?
+        .lines()
+        .collect();
     let stage = bundle["stage"].as_object().ok_or(BAD)?;
     if rows.len() != 142 || bundle["index"]["rows"] != json!(rows) || stage.len() != 58 {
         return Err(BAD);
@@ -72,7 +83,11 @@ fn stage_hash(bundle: &Value, index: &[u8]) -> Check<String> {
     let mut manifest = String::new();
     for (name, id) in stage {
         let i = usize::try_from(id.as_u64().ok_or(BAD)?).map_err(|_| BAD)?;
-        let hash = rows.get(i).and_then(|row| row.split_once(' ')).ok_or(BAD)?.0;
+        let hash = rows
+            .get(i)
+            .and_then(|row| row.split_once(' '))
+            .ok_or(BAD)?
+            .0;
         manifest.push_str(&format!("{hash}  {name}\n"));
     }
     Ok(sha(manifest.as_bytes()))
@@ -81,7 +96,11 @@ fn stage_hash(bundle: &Value, index: &[u8]) -> Check<String> {
 // Read only names from our own fixed index and never follow paths from a receipt.
 // Missing input is a diagnostic result, not permission to run a partial kit.
 pub(crate) fn inspect(dir: &Path) -> Check<Value> {
-    if !dir.is_absolute() || dir.components().any(|c| c == std::path::Component::ParentDir) {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
         return Err("Choose the absolute path to the developer kit parent.");
     }
     let mut issues = Vec::new();
@@ -91,7 +110,9 @@ pub(crate) fn inspect(dir: &Path) -> Check<Value> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let mode = std::fs::symlink_metadata(dir.join(name)).map_err(|_| BAD)?.mode();
+                let mode = std::fs::symlink_metadata(dir.join(name))
+                    .map_err(|_| BAD)?
+                    .mode();
                 if (mode & 0o111 != 0) != executable || mode & 0o7022 != 0 {
                     return Err(BAD);
                 }
@@ -120,7 +141,9 @@ pub(crate) fn inspect(dir: &Path) -> Check<Value> {
             else {
                 return Err(BAD);
             };
-            let Some((_, local)) = rel.split_once("/panel-lab/") else { continue };
+            let Some((_, local)) = rel.split_once("/panel-lab/") else {
+                continue;
+            };
             let cap = size.parse::<u64>().map_err(|_| BAD)?.min(4 << 20);
             let _ = probe(local, hash, cap, exe == "1");
         }
@@ -138,21 +161,34 @@ pub(crate) fn inspect(dir: &Path) -> Check<Value> {
         let path = dir.join(name);
         match regular_file(&path) {
             Ok(_) => "present",
-            Err(_) if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => "missing",
+            Err(_)
+                if std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                "missing"
+            }
             Err(_) => "unreadable_or_linked",
         }
     };
     let mut generated = json!(null);
     let next = if matched != 28 || !issues.is_empty() {
-        if matched == 0 { "select_kit_parent" } else { "restore_inputs" }
+        if matched == 0 {
+            "select_kit_parent"
+        } else {
+            "restore_inputs"
+        }
     } else {
         let helper = state("seat-xml/vz/panel-vz");
         let build = state("seat-xml/built.json");
         let seal = state("seat-xml/bundle.json");
         generated = json!({"helper":helper, "build":build, "bundle":seal});
         match (helper, build, seal) {
-            ("missing", "missing", "missing") if std::fs::symlink_metadata(dir.join("seat-xml/vz"))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => "obtain_owner_build",
+            ("missing", "missing", "missing")
+                if std::fs::symlink_metadata(dir.join("seat-xml/vz"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                "obtain_owner_build"
+            }
             ("present", "present", "missing") => "obtain_owner_seal",
             ("present", "present", "present") => "verify_independent_pin",
             _ => "review_partial_build",
@@ -184,26 +220,39 @@ pub(crate) fn verify(dir: &Path, expected: &str) -> Check<Value> {
     if dir.as_os_str().is_empty() {
         return Err(BAD);
     }
-    let doc = record(&checked(dir, "seat-xml/bundle.json", expected, 128 << 10)?, "cw.fixed.bundle.1")?;
+    let doc = record(
+        &checked(dir, "seat-xml/bundle.json", expected, 128 << 10)?,
+        "cw.fixed.bundle.1",
+    )?;
     let built_pin = doc["built_sha256"].as_str().ok_or(BAD)?;
-    let build = record(&checked(dir, "seat-xml/built.json", built_pin, 16 << 10)?, "cw.fixed.build.1")?;
+    let build = record(
+        &checked(dir, "seat-xml/built.json", built_pin, 16 << 10)?,
+        "cw.fixed.build.1",
+    )?;
     let index = checked(dir, "seat-intent/candidate.sha256", INDEX, 32 << 10)?;
     let helper = pin(doc["helper_sha256"].as_str().ok_or(BAD)?)?;
     let profile = &doc["profile"];
     let root = &doc["root"];
     pin(root["sha256"].as_str().ok_or(BAD)?)?;
-    if doc["stock"] != PROFILE || build["stock"] != PROFILE
+    if doc["stock"] != PROFILE
+        || build["stock"] != PROFILE
         || sha(&canonical(profile, true)?) != PROFILE
-        || doc["python"]["loaded"].as_object().is_none_or(|files| files.is_empty())
+        || doc["python"]["loaded"]
+            .as_object()
+            .is_none_or(|files| files.is_empty())
         || build["runtime"] != sha(&canonical(&doc["python"], false)?)
-        || doc["index"]["sha256"] != INDEX || build["index"] != INDEX
+        || doc["index"]["sha256"] != INDEX
+        || build["index"] != INDEX
         || profile["stage"] != stage_hash(&doc, &index)?
-        || root["read_only"] != true || root["identity"] != profile["base"]
+        || root["read_only"] != true
+        || root["identity"] != profile["base"]
         || root["bytes"] != profile["base"][2]
         || doc["kernel"]["sha256"] != profile["kernel"]
         || doc["ramfs"]["final_sha256"] != profile["initrd"]
-        || build["sources"]["operate.py"] != LAUNCHER || build["sources"]["fixed.py"] != OPERATOR
-        || build["viewer"]["sha256"] != VIEWER || doc["viewer_sha256"] != VIEWER
+        || build["sources"]["operate.py"] != LAUNCHER
+        || build["sources"]["fixed.py"] != OPERATOR
+        || build["viewer"]["sha256"] != VIEWER
+        || doc["viewer_sha256"] != VIEWER
         || build["helper"]["sha256"] != helper
         || build["helper"]["entitlements"] != json!({"com.apple.security.virtualization": true})
         || build["viewer"]["entitlements"] != json!({})
@@ -230,7 +279,12 @@ pub(crate) fn verify(dir: &Path, expected: &str) -> Check<Value> {
 #[test]
 fn desktop_seat_pin_requires_exact_bytes() {
     assert!(pin(&"a".repeat(64)).is_ok());
-    for bad in ["A".repeat(64), "0".repeat(63), "f".repeat(65), "x".repeat(64)] {
+    for bad in [
+        "A".repeat(64),
+        "0".repeat(63),
+        "f".repeat(65),
+        "x".repeat(64),
+    ] {
         assert!(pin(&bad).is_err());
     }
     assert!(verify(Path::new(""), &"a".repeat(64)).is_err());
@@ -238,8 +292,14 @@ fn desktop_seat_pin_requires_exact_bytes() {
     let bytes = canonical(&doc, false).unwrap();
     assert_eq!(record(&bytes, "test").unwrap(), doc);
     assert!(record(&bytes, "other").is_err());
-    assert!(record(&bytes[..bytes.len()-1], "test").is_err());
-    assert!(record(b"{\"development\":true,\"release\":true,\"release\":false,\"schema\":\"test\"}\n", "test").is_err());
+    assert!(record(&bytes[..bytes.len() - 1], "test").is_err());
+    assert!(
+        record(
+            b"{\"development\":true,\"release\":true,\"release\":false,\"schema\":\"test\"}\n",
+            "test"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -253,7 +313,10 @@ fn desktop_seat_stage_indices_are_not_file_paths() {
         doc["stage"][name.as_str()] = json!(i);
         expected.push_str(&format!("{i:064x}  {name}\n"));
     }
-    assert_eq!(stage_hash(&doc, index.as_bytes()).unwrap(), sha(expected.as_bytes()));
+    assert_eq!(
+        stage_hash(&doc, index.as_bytes()).unwrap(),
+        sha(expected.as_bytes())
+    );
     for bad in [json!(142), json!(-1), json!("file")] {
         doc["stage"]["asset-00"] = bad;
         assert!(stage_hash(&doc, index.as_bytes()).is_err());
@@ -268,7 +331,10 @@ fn desktop_seat_read_only_smoke() {
     let sample = include_bytes!("../Cargo.toml");
     let expected = sha(sample);
     let n = sample.len() as u64;
-    assert_eq!(checked(dir, "Cargo.toml", &expected, n).unwrap().as_slice(), &sample[..]);
+    assert_eq!(
+        checked(dir, "Cargo.toml", &expected, n).unwrap().as_slice(),
+        &sample[..]
+    );
     assert!(checked(dir, "Cargo.toml", &expected, n - 1).is_err());
     assert!(checked(dir, "Cargo.toml", &sha(b"mismatch"), n).is_err());
 }

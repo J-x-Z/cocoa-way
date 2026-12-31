@@ -90,7 +90,11 @@ pub(crate) struct DisplayTiming {
 }
 
 impl DisplayTiming {
-    pub(crate) fn checked(gpu_frames: u64, presented_timestamps: u64, unreported: u64) -> io::Result<Self> {
+    pub(crate) fn checked(
+        gpu_frames: u64,
+        presented_timestamps: u64,
+        unreported: u64,
+    ) -> io::Result<Self> {
         if gpu_frames == 0 || presented_timestamps.checked_add(unreported) != Some(gpu_frames) {
             return Err(io::Error::other(BAD));
         }
@@ -99,7 +103,12 @@ impl DisplayTiming {
             (_, 0) => Coverage::Complete,
             _ => Coverage::Partial,
         };
-        Ok(Self { gpu_frames, presented_timestamps, unreported, timing_coverage })
+        Ok(Self {
+            gpu_frames,
+            presented_timestamps,
+            unreported,
+            timing_coverage,
+        })
     }
 }
 
@@ -164,7 +173,12 @@ impl GameSession {
         Self::spawn(game, qa, command, Stdio::null())
     }
 
-    pub(crate) fn spawn(game: Game, qa: bool, command: Command, input: Stdio) -> io::Result<(Self, ChildStdout)> {
+    pub(crate) fn spawn(
+        game: Game,
+        qa: bool,
+        command: Command,
+        input: Stdio,
+    ) -> io::Result<(Self, ChildStdout)> {
         let exe = std::env::current_exe()?;
         let lease = PreviewLease::acquire(exe.parent().ok_or_else(|| io::Error::other(BAD))?)?;
         Self::spawn_leased(lease, game, qa, command, input, None, false)
@@ -189,26 +203,44 @@ impl GameSession {
             .stderr(Stdio::null())
             .spawn()?;
         let stream = child.stdout.take().expect("piped stdout");
-        Ok((Self { child, qa, game, payload, local: None, _lease: lease }, stream))
+        Ok((
+            Self {
+                child,
+                qa,
+                game,
+                payload,
+                local: None,
+                _lease: lease,
+            },
+            stream,
+        ))
     }
 
     fn linux_command(game: Game, qa: bool) -> io::Result<Command> {
         let path = match game {
-            Game::WindowsSopwith | Game::WindowsReady | Game::WindowsScanout => return Err(io::Error::other(BAD)),
+            Game::WindowsSopwith | Game::WindowsReady | Game::WindowsScanout => {
+                return Err(io::Error::other(BAD));
+            }
             Game::Sopwith(kit) => kit
                 .runner()
                 .ok_or_else(|| io::Error::other("Sopwith preview kit unavailable."))?,
             Game::ProtonQa(kit) if qa => crate::game_preview::ProtonKit::discover()
                 .filter(|(current, _)| *current == kit)
                 .map(|(_, runner)| runner)
-                .ok_or_else(|| io::Error::other("The local Proton test kit changed or is unavailable."))?,
-            Game::ProtonQa(_) => return Err(io::Error::other("Proton testing requires scripted mode.")),
+                .ok_or_else(|| {
+                    io::Error::other("The local Proton test kit changed or is unavailable.")
+                })?,
+            Game::ProtonQa(_) => {
+                return Err(io::Error::other("Proton testing requires scripted mode."));
+            }
             Game::LibreQuake => crate::game_preview::libre_runner(qa)
                 .ok_or_else(|| io::Error::other("LibreQuake preview kit unavailable."))?,
-            Game::Fte(kit) => kit.runner(qa)
+            Game::Fte(kit) => kit
+                .runner(qa)
                 .ok_or_else(|| io::Error::other("LibreQuake x64 preview kit unavailable."))?,
-            Game::Scene12 if !qa => crate::game_preview::scene12_runner()
-                .ok_or_else(|| io::Error::other("The local Scene12 Linux x64 kit is missing or invalid."))?,
+            Game::Scene12 if !qa => crate::game_preview::scene12_runner().ok_or_else(|| {
+                io::Error::other("The local Scene12 Linux x64 kit is missing or invalid.")
+            })?,
             Game::Scene12 => return Err(io::Error::other("Scene12 is interactive only.")),
             Game::LocalApp(_) => return Err(io::Error::other("Select an application locally.")),
             Game::LibreAudioQa if qa => crate::game_preview::libre_audio_runner()?,
@@ -253,16 +285,22 @@ impl GameSession {
             Some(0) => match self.game {
                 Game::Sopwith(kit) => validate(kit, self.qa, &bytes).map(Played::Sopwith),
                 Game::ProtonQa(kit) => proton::validate(kit, &bytes).map(Played::ProtonQa),
-                Game::WindowsSopwith => windows::validate(self.qa, &bytes).map(Played::WindowsSopwith),
+                Game::WindowsSopwith => {
+                    windows::validate(self.qa, &bytes).map(Played::WindowsSopwith)
+                }
                 Game::WindowsReady => windows::validate_ready(&bytes).map(Played::WindowsReady),
-                Game::WindowsScanout => scanout::validate(self.qa, &bytes).map(Played::WindowsScanout),
+                Game::WindowsScanout => {
+                    scanout::validate(self.qa, &bytes).map(Played::WindowsScanout)
+                }
                 Game::LibreQuake => libre::validate(self.qa, &bytes).map(Played::LibreQuake),
                 Game::Fte(kit) => fte::validate(kit, self.qa, &bytes).map(Played::Fte),
                 Game::Scene12 => scene12::validate(&bytes).map(Played::Scene12),
                 Game::LocalApp(_) => Err(io::Error::other(BAD)),
                 Game::LibreAudioQa => libre::validate_audio(&bytes).map(Played::LibreQuake),
             },
-            _ if matches!(self.game, Game::WindowsSopwith | Game::WindowsReady) => Err(windows::failure(&bytes)),
+            _ if matches!(self.game, Game::WindowsSopwith | Game::WindowsReady) => {
+                Err(windows::failure(&bytes))
+            }
             _ if self.game == Game::WindowsScanout => Err(scanout::failure(&bytes)),
             Some(3) => Err(io::Error::other(
                 "The game preview kit or its state folder failed validation.",

@@ -74,7 +74,9 @@ fn pair(kit: ProtonKit, bytes: &[u8]) -> io::Result<Value> {
 }
 
 pub(super) fn failure(kit: ProtonKit, bytes: &[u8]) -> io::Error {
-    let Ok(end) = pair(kit, bytes) else { return bad() };
+    let Ok(end) = pair(kit, bytes) else {
+        return bad();
+    };
     io::Error::other(match end["phase"].as_str() {
         Some("cleanup") => "The Proton test could not confirm temporary disk removal.",
         Some("receipt") => "The Proton test returned incomplete game, input or display results.",
@@ -231,7 +233,8 @@ mod tests {
         });
         end["diagnostics"] = json!({"metal_warnings":6,"primitive_restart":0,"wine_errors":21,
                                     "dxgi_errors":0,"vulkan_errors":0,"x11":false});
-        let check = |a: &Value, b: &Value| validate(ProtonKit::R26, format!("{a}\n{b}\n").as_bytes());
+        let check =
+            |a: &Value, b: &Value| validate(ProtonKit::R26, format!("{a}\n{b}\n").as_bytes());
         let result = check(&start, &end).unwrap();
         assert_eq!(result.summary.experiment, ProtonKit::R26);
         assert!(!result.summary.diagnostic_free);
@@ -258,7 +261,10 @@ mod tests {
             *changed.pointer_mut(path).unwrap() = value;
             assert!(check(&start, &changed).is_err(), "{path}");
         }
-        end["topology"].as_object_mut().unwrap().remove("first_fallback_d3d_vk");
+        end["topology"]
+            .as_object_mut()
+            .unwrap()
+            .remove("first_fallback_d3d_vk");
         assert!(check(&start, &end).is_err());
     }
 
@@ -295,6 +301,12 @@ mod tests {
         let mut swapped = end.clone();
         swapped["actions"].as_array_mut().unwrap().swap(0, 1);
         assert!(validate(ProtonKit::R24, format!("{start}\n{swapped}\n").as_bytes()).is_err());
-        assert!(validate(ProtonKit::R24, format!("{start}\n{end}\n{end}\n").as_bytes()).is_err());
+        assert!(
+            validate(
+                ProtonKit::R24,
+                format!("{start}\n{end}\n{end}\n").as_bytes()
+            )
+            .is_err()
+        );
     }
 }

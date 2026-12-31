@@ -1149,7 +1149,13 @@ mod tests {
     #[test]
     fn panel_requests_queue_only_allowlisted_nonmodal_pages() {
         let (sender, receiver) = crate::event_loop_signal::channel_with_waker(|| {});
-        for page in ["applications", "displays", "machines", "windows-apps", "diagnostics"] {
+        for page in [
+            "applications",
+            "displays",
+            "machines",
+            "windows-apps",
+            "diagnostics",
+        ] {
             let response = queue_panel_command(Some(page), &sender);
             assert!(response.ok);
             assert_eq!(response.data["accepted"], true);

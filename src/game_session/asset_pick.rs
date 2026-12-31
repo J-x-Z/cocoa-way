@@ -63,9 +63,10 @@ impl From<io::Error> for Rejected {
 }
 
 fn name_issue(path: &Path) -> Issue {
-    let blocked = path
-        .to_str()
-        .is_some_and(|s| s.split('/').any(|part| !data_name(&part.to_ascii_lowercase())));
+    let blocked = path.to_str().is_some_and(|s| {
+        s.split('/')
+            .any(|part| !data_name(&part.to_ascii_lowercase()))
+    });
     if blocked {
         Issue::blocked(path)
     } else {
@@ -83,8 +84,12 @@ fn check_name(path: &Path) -> Result<(), Rejected> {
 fn check_inventory(files: &[PathBuf]) -> Result<(), Rejected> {
     inventory(files, &[]).map(|_| ()).map_err(|source| {
         // Diagnose only a failed inventory. Never enumerate a folder again.
-        let issue = files.iter()
-            .find(|p| !p.to_str().is_some_and(|s| valid_path(s) || sdl_pin(s).is_some()))
+        let issue = files
+            .iter()
+            .find(|p| {
+                !p.to_str()
+                    .is_some_and(|s| valid_path(s) || sdl_pin(s).is_some())
+            })
             .map_or(Issue::Conflict, |path| name_issue(path));
         Rejected { source, issue }
     })
@@ -112,7 +117,12 @@ struct Walk {
 }
 
 impl Walk {
-    fn visit(&mut self, dir: &File, path: &Path, active: &impl Fn() -> bool) -> Result<(), Rejected> {
+    fn visit(
+        &mut self,
+        dir: &File,
+        path: &Path,
+        active: &impl Fn() -> bool,
+    ) -> Result<(), Rejected> {
         let start = dir.metadata()?;
         require(start.dev() == self.device, BAD_PATH)?;
         for entry in rustix::fs::Dir::read_from(dir).map_err(io::Error::from)? {
@@ -235,8 +245,12 @@ mod review_tests {
     fn asset_review_detail_is_bounded_and_not_in_public_errors() {
         let files = vec![PathBuf::from("data/bad\n\"\\\u{202e}.dll")];
         let exe = Path::new("demo.exe");
-        let detail = select_checked(exe, files.clone(), &[], 1, || true).err().unwrap();
-        let Issue::Blocked(label) = detail.issue else { panic!("expected blocked item") };
+        let detail = select_checked(exe, files.clone(), &[], 1, || true)
+            .err()
+            .unwrap();
+        let Issue::Blocked(label) = detail.issue else {
+            panic!("expected blocked item")
+        };
         assert!(label.starts_with("data/bad\\n\\\"\\\\"));
         assert!(label.is_ascii() && !label.chars().any(char::is_control));
         assert_eq!(Issue::label(Path::new("../private")), "…");
@@ -252,7 +266,9 @@ mod review_tests {
         let reject = |cap| {
             let files = vec!["maps/map.dat".into(), "Maps/MAP.dat".into()];
             select_checked(Path::new("demo.exe"), files, &[], cap, || true)
-                .err().unwrap().issue
+                .err()
+                .unwrap()
+                .issue
         };
         assert!(matches!(reject(1), Issue::Limit));
         assert!(matches!(reject(2), Issue::Conflict));

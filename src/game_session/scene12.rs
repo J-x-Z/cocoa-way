@@ -38,7 +38,13 @@ fn invalid() -> io::Error {
 
 fn envelope(bytes: &[u8], status: i32) -> io::Result<Value> {
     fte::panel_envelope(
-        bytes, status, scene12_pin().manifest.1, false, true, "scene12", "Scene12",
+        bytes,
+        status,
+        scene12_pin().manifest.1,
+        false,
+        true,
+        "scene12",
+        "Scene12",
     )
 }
 
@@ -66,7 +72,9 @@ fn window_log(end: &Value, errors: u64) -> bool {
         && matches!(end["window_log_chunks"].as_u64(), Some(1..=15_000))
         && matches!(end["window_log_bytes"].as_u64(), Some(1..=4_194_304))
         && end["window_log_sha256"].as_str().is_some_and(|s| {
-            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })
 }
 
@@ -170,8 +178,8 @@ fn game(end: &Value) -> io::Result<Receipt> {
             "yaw_delta_degrees",
             "post_turn_presentations",
         ]
-            .iter()
-            .any(|&k| end.get(k).is_some())
+        .iter()
+        .any(|&k| end.get(k).is_some())
     {
         return Err(invalid());
     }
@@ -207,9 +215,14 @@ pub(super) fn failure(bytes: &[u8], status: i32) -> io::Error {
     let msg = if end["provider_valid"] != true {
         "Scene12 could not verify the Vulkan renderer on this Mac."
     } else if end["forced_group_stop"] != false
-        || ["guest_off", "owned_child_reaped", "clone_reclaimed", "runtime_reclaimed"]
-            .iter()
-            .any(|&key| end[key] != true)
+        || [
+            "guest_off",
+            "owned_child_reaped",
+            "clone_reclaimed",
+            "runtime_reclaimed",
+        ]
+        .iter()
+        .any(|&key| end[key] != true)
     {
         CLEANUP
     } else if end["host_status"] == 0
@@ -220,7 +233,10 @@ pub(super) fn failure(bytes: &[u8], status: i32) -> io::Error {
         && !renderer(&end)
     {
         LIFECYCLE
-    } else if end["release_valid"] != true || end["renderer_drained"] != true || end["viewer_released"] != true {
+    } else if end["release_valid"] != true
+        || end["renderer_drained"] != true
+        || end["viewer_released"] != true
+    {
         CLEANUP
     } else if end["window_log_verified"] == false || end["journal_order_valid"] == false {
         "Scene12 could not verify its window log."
@@ -268,21 +284,51 @@ mod tests {
         });
         let mut end = begin.clone();
         for key in [
-            "panel_valid", "clean_session", "launch_confirmed", "game_session_valid",
-            "route_valid", "x64_game", "dxvk_trace_valid", "journal_order_valid",
-            "edid_registry_valid", "temp_profile_valid", "window_log_verified",
-            "window_witness_valid", "wayland_sdr_valid", "strict_wsi_valid",
-            "wine_errors_classified", "hardware_m4", "presentation_valid", "provider_valid",
-            "input_transport_complete", "play_components_complete", "evidence_valid",
-            "guest_off", "renderer_drained", "owned_child_reaped", "viewer_released",
-            "clone_reclaimed", "runtime_reclaimed", "release_valid", "guest_window_result_valid",
-            "vkd3d_trace_valid", "vkd3d_valid", "pointer_protocols_advertised", "d3d12_mapping_valid",
+            "panel_valid",
+            "clean_session",
+            "launch_confirmed",
+            "game_session_valid",
+            "route_valid",
+            "x64_game",
+            "dxvk_trace_valid",
+            "journal_order_valid",
+            "edid_registry_valid",
+            "temp_profile_valid",
+            "window_log_verified",
+            "window_witness_valid",
+            "wayland_sdr_valid",
+            "strict_wsi_valid",
+            "wine_errors_classified",
+            "hardware_m4",
+            "presentation_valid",
+            "provider_valid",
+            "input_transport_complete",
+            "play_components_complete",
+            "evidence_valid",
+            "guest_off",
+            "renderer_drained",
+            "owned_child_reaped",
+            "viewer_released",
+            "clone_reclaimed",
+            "runtime_reclaimed",
+            "release_valid",
+            "guest_window_result_valid",
+            "vkd3d_trace_valid",
+            "vkd3d_valid",
+            "pointer_protocols_advertised",
+            "d3d12_mapping_valid",
         ] {
             end[key] = json!(true);
         }
         for key in [
-            "status", "provider_status", "host_status", "guest_status", "viewer_exit",
-            "bridge_status", "proton_timeout_exit", "pe_exit_raw",
+            "status",
+            "provider_status",
+            "host_status",
+            "guest_status",
+            "viewer_exit",
+            "bridge_status",
+            "proton_timeout_exit",
+            "pe_exit_raw",
         ] {
             end[key] = json!(0);
         }
@@ -302,7 +348,9 @@ mod tests {
             "peak_contexts":4, "probe_contexts":3, "matched_maps":21, "matched_image_size_maps":8,
             "mapped_device_peak_bytes":8339456, "peak_blob_bytes":30949376
         });
-        end.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        end.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
         end["renderer_submissions"] = json!(4312);
         end["renderer_phases"] = json!([{
             "games":1, "probes":3, "peak":4, "maps":21, "peak_bytes":30949376,
@@ -390,7 +438,11 @@ mod tests {
             end["renderer_phases"][0]["probes"] = json!(probes);
             end["renderer_phases"][0]["maps"] = json!(maps);
             end["renderer_phases"][0]["peak"] = json!(peak);
-            assert_eq!(game(&end).is_ok(), valid, "{created}/{destroyed}/{peak}/{probes}/{maps}");
+            assert_eq!(
+                game(&end).is_ok(),
+                valid,
+                "{created}/{destroyed}/{peak}/{probes}/{maps}"
+            );
         }
     }
 
@@ -424,13 +476,26 @@ mod tests {
             assert!(game(&changed).is_err(), "{path}");
         }
         end["status"] = json!(6);
-        for key in ["release_valid", "renderer_drained", "viewer_released", "hardware_m4",
-                    "d3d12_mapping_valid", "panel_valid", "clean_session", "evidence_valid"] {
+        for key in [
+            "release_valid",
+            "renderer_drained",
+            "viewer_released",
+            "hardware_m4",
+            "d3d12_mapping_valid",
+            "panel_valid",
+            "clean_session",
+            "evidence_valid",
+        ] {
             end[key] = json!(false);
         }
         let reason = |e: &Value| failure(format!("{begin}\n{e}\n").as_bytes(), 6).to_string();
         assert_eq!(reason(&end), LIFECYCLE);
-        for k in ["guest_off", "clone_reclaimed", "runtime_reclaimed", "owned_child_reaped"] {
+        for k in [
+            "guest_off",
+            "clone_reclaimed",
+            "runtime_reclaimed",
+            "owned_child_reaped",
+        ] {
             let mut changed = end.clone();
             changed[k] = json!(false);
             assert_eq!(reason(&changed), CLEANUP);
@@ -448,8 +513,14 @@ mod tests {
         });
         assert!(game(&end).is_err());
         end["status"] = json!(6);
-        for key in ["presentation_valid", "panel_valid", "clean_session", "evidence_valid",
-                    "launch_confirmed", "play_components_complete"] {
+        for key in [
+            "presentation_valid",
+            "panel_valid",
+            "clean_session",
+            "evidence_valid",
+            "launch_confirmed",
+            "play_components_complete",
+        ] {
             end[key] = json!(false);
         }
         let wire = format!("{begin}\n{end}\n");

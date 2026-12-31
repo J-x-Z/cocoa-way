@@ -55,9 +55,15 @@ fn account_home() -> Option<&'static Path> {
         // SAFETY: getpwuid_r writes to entry and buf. Copy the path before
         // either goes out of scope; failure disables only the home location.
         unsafe {
-            if libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(), buf.as_mut_ptr().cast(),
-                                buf.len(), &mut found) != 0
-                || found.is_null() || (*found).pw_dir.is_null()
+            if libc::getpwuid_r(
+                libc::geteuid(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            ) != 0
+                || found.is_null()
+                || (*found).pw_dir.is_null()
             {
                 return None;
             }
@@ -65,12 +71,14 @@ fn account_home() -> Option<&'static Path> {
             let home = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
             (home.parent() == Some(Path::new("/Users"))).then_some(home)
         }
-    }).as_deref()
+    })
+    .as_deref()
 }
 
 pub(crate) fn valid_path(path: &Path) -> bool {
     (path.starts_with("/Volumes")
-        || (path.starts_with("/Users") && account_home().is_some_and(|home| path.starts_with(home))))
+        || (path.starts_with("/Users")
+            && account_home().is_some_and(|home| path.starts_with(home))))
         && path.components().count() > 3
         && path
             .components()
@@ -93,7 +101,9 @@ pub(crate) fn checked(path: &Path) -> Option<PathBuf> {
 pub(crate) fn paired_dir() -> Option<&'static str> {
     use super::AppRoute;
     [AppRoute::Session, AppRoute::Wow64, AppRoute::X86]
-        .into_iter().any(AppRoute::portable).then_some("Cocoa-Way Runtime")
+        .into_iter()
+        .any(AppRoute::portable)
+        .then_some("Cocoa-Way Runtime")
 }
 
 fn sibling(bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
@@ -144,33 +154,54 @@ pub(crate) struct Selection {
 #[allow(dead_code)] // MCP uses only the read-only Entries scan, never this launch recheck.
 pub(crate) fn local_saves_available(root: &Path, dx12: bool, x86: bool) -> bool {
     use super::AppRoute;
-    let route = if x86 { AppRoute::X86 } else { AppRoute::Session };
-    route.portable() && route.checked_runner(root, dx12)
-        .is_some_and(|(runner, manifest)| supports_saves(&runner, &manifest))
+    let route = if x86 {
+        AppRoute::X86
+    } else {
+        AppRoute::Session
+    };
+    route.portable()
+        && route
+            .checked_runner(root, dx12)
+            .is_some_and(|(runner, manifest)| supports_saves(&runner, &manifest))
 }
 
 fn supports_saves(runner: &Path, manifest: &[u8]) -> bool {
     // checked_runner has already verified the pinned manifest, controller,
     // file modes and ownership. Leave full file digests to the launch lease.
-    let Some(ready) = runner.parent().and_then(Path::parent) else { return false };
-    let Some(generation) = ready.parent().and_then(Path::parent) else { return false };
-    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest) else { return false };
-    if doc["id"] != "local-app" || doc["variant"] != "LocalSession-v1"
-        || doc["profile"] != "interactive" || !doc["catalog"].is_null()
+    let Some(ready) = runner.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Some(generation) = ready.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest) else {
+        return false;
+    };
+    if doc["id"] != "local-app"
+        || doc["variant"] != "LocalSession-v1"
+        || doc["profile"] != "interactive"
+        || !doc["catalog"].is_null()
         || doc["save_exchange"] != "CWI1/CWO1"
     {
         return false;
     }
     [
         ("runtime/g2-host", generation.join("assets/runtime/g2-host")),
-        ("runtime/guest-inputs/Ready/payload.py", ready.join("addons/payload.py")),
-        ("runtime/guest-inputs/Ready/umu.sh", ready.join("addons/umu.sh")),
-    ].into_iter().all(|(key, path)| {
+        (
+            "runtime/guest-inputs/Ready/payload.py",
+            ready.join("addons/payload.py"),
+        ),
+        (
+            "runtime/guest-inputs/Ready/umu.sh",
+            ready.join("addons/umu.sh"),
+        ),
+    ]
+    .into_iter()
+    .all(|(key, path)| {
         let entry = &doc["entries"][key];
         entry["sha256"].as_str().is_some_and(|s| s.len() == 64)
-            && fs::symlink_metadata(path).is_ok_and(|m| {
-                m.is_file() && m.len() != 0 && entry["bytes"] == m.len()
-            })
+            && fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && m.len() != 0 && entry["bytes"] == m.len())
     })
 }
 
@@ -234,10 +265,17 @@ impl Entries {
         let dx11 = AppRoute::Session.checked_runner(root, false);
         let dx12 = AppRoute::Session.checked_runner(root, true);
         let x86 = AppRoute::X86.checked_runner(root, false);
-        let save_slots = [(AppRoute::Session, &dx11), (AppRoute::Session, &dx12), (AppRoute::X86, &x86)]
-            .map(|(route, checked)| route.portable() && checked.as_ref().is_some_and(|(runner, manifest)| {
-                supports_saves(runner, manifest)
-            }));
+        let save_slots = [
+            (AppRoute::Session, &dx11),
+            (AppRoute::Session, &dx12),
+            (AppRoute::X86, &x86),
+        ]
+        .map(|(route, checked)| {
+            route.portable()
+                && checked
+                    .as_ref()
+                    .is_some_and(|(runner, manifest)| supports_saves(runner, manifest))
+        });
         Self {
             preview: [false, true].map(|api| AppRoute::Preview.runner(root, api).is_some()),
             session: [dx11.is_some(), dx12.is_some()],
@@ -263,13 +301,19 @@ mod tests {
     fn local_save_capability_requires_paired_guest_and_host() {
         use sha2::{Digest, Sha256};
         use std::io::Write;
-        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp")).unwrap();
         let ready = dir.path().join("dx11/FTEReady");
         let runner = ready.join("kit/cw-fte");
         let host = dir.path().join("assets/runtime/g2-host");
         let fixture = |path: &Path, bytes: &[u8], mode| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(path).unwrap();
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(path)
+                .unwrap();
             file.write_all(bytes).unwrap();
             serde_json::json!({"bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(bytes))})
         };
@@ -281,7 +325,8 @@ mod tests {
                 "runtime/g2-host": fixture(&host, b"old", 0o500)
             }
         });
-        let supported = |doc: &serde_json::Value| supports_saves(&runner, &serde_json::to_vec(doc).unwrap());
+        let supported =
+            |doc: &serde_json::Value| supports_saves(&runner, &serde_json::to_vec(doc).unwrap());
         assert!(!supported(&doc));
         doc["save_exchange"] = "CWI1/CWO1".into();
         fs::remove_file(&host).unwrap();
@@ -322,11 +367,15 @@ mod tests {
             fs::write(&file, b"x").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
         }
-        let supports = |doc: &serde_json::Value| supports_opaque_root(&runner, doc.to_string().as_bytes());
+        let supports =
+            |doc: &serde_json::Value| supports_opaque_root(&runner, doc.to_string().as_bytes());
         assert!(supports(&doc));
         for (key, value) in [
-            ("dxvk", "2.6.0"), ("dxvk", "v2.6-cwcomp2"), ("api", "dx11"),
-            ("profile", "preview"), ("arch", "windows-x86"),
+            ("dxvk", "2.6.0"),
+            ("dxvk", "v2.6-cwcomp2"),
+            ("api", "dx11"),
+            ("profile", "preview"),
+            ("arch", "windows-x86"),
         ] {
             let mut other = doc.clone();
             other[key] = json!(value);
@@ -351,9 +400,14 @@ mod tests {
         if let Some(home) = account_home() {
             let install = home.join("Applications/Cocoa-Way 3.0 Developer Preview");
             let local = install.join("Cocoa-Way.app/Contents/MacOS");
-            assert_eq!(sibling(&local, name), Some(install.join("Cocoa-Way Runtime")));
+            assert_eq!(
+                sibling(&local, name),
+                Some(install.join("Cocoa-Way Runtime"))
+            );
             assert!(!valid_path(&home.join("../Shared/Cocoa-Way Runtime")));
-            assert!(!valid_path(&home.with_extension("other").join("Preview/Runtime")));
+            assert!(!valid_path(
+                &home.with_extension("other").join("Preview/Runtime")
+            ));
         }
         assert!(!valid_path(Path::new("/Users/Shared/Preview/Runtime")));
         assert!(

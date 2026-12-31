@@ -5,7 +5,10 @@ use crate::game_preview::{self, FteKit};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 #[path = "fte_audio.rs"]
 mod audio;
@@ -19,7 +22,9 @@ impl FteKit {
         if matches!(self, Self::StreamCadence | Self::Sustain92) {
             return qa.then(|| self.qa_runner()).flatten();
         }
-        Self::discover(qa).filter(|(current, _)| *current == self).map(|(_, exe)| exe)
+        Self::discover(qa)
+            .filter(|(current, _)| *current == self)
+            .map(|(_, exe)| exe)
     }
 }
 
@@ -82,7 +87,15 @@ pub(super) fn rows(bytes: &[u8]) -> io::Result<[&[u8]; 2]> {
 
 fn envelope(kit: FteKit, qa: bool, bytes: &[u8], status: i32) -> io::Result<Value> {
     let pin = kit.pin(qa).ok_or_else(invalid)?;
-    panel_envelope(bytes, status, pin.manifest.1, qa, kit.bounded_journal(), "fte", "FTE SVN 6202")
+    panel_envelope(
+        bytes,
+        status,
+        pin.manifest.1,
+        qa,
+        kit.bounded_journal(),
+        "fte",
+        "FTE SVN 6202",
+    )
 }
 
 pub(super) fn panel_envelope(
@@ -159,7 +172,9 @@ pub(super) fn failure(kit: FteKit, qa: bool, bytes: &[u8], code: i32) -> io::Err
     } else if end["release_valid"] != true || end["forced_group_stop"] != false {
         "The game guest or renderer did not confirm a clean shutdown."
     } else if end["edid_registry_valid"] == false
-        && end["dxvk"]["edid"].as_u64().is_some_and(|errors| errors > 0)
+        && end["dxvk"]["edid"]
+            .as_u64()
+            .is_some_and(|errors| errors > 0)
     {
         // The game can reach the level and return all inputs even when guest
         // display registration failed. Missing CA receipts alone cannot tell.
@@ -171,13 +186,19 @@ pub(super) fn failure(kit: FteKit, qa: bool, bytes: &[u8], code: i32) -> io::Err
     {
         let timing = &end["presentation"];
         let expected = if kit == FteKit::Sustain92 { 92 } else { 18 };
-        if qa && end["qa_input_valid"] == false && end["post_turn_presentations"] == 0
-            && end["input_transport_complete"] == true && end["action_sequence_valid"] == true
-            && end["qa_lock_valid"] == true && end["qa_movement_valid"] == true
-            && end["qa_snapshots_valid"] == true && end["all_input_classes_seen"] == true
+        if qa
+            && end["qa_input_valid"] == false
+            && end["post_turn_presentations"] == 0
+            && end["input_transport_complete"] == true
+            && end["action_sequence_valid"] == true
+            && end["qa_lock_valid"] == true
+            && end["qa_movement_valid"] == true
+            && end["qa_snapshots_valid"] == true
+            && end["all_input_classes_seen"] == true
             && input_packets(&end).ok() == Some(expected)
             && timing["presented_missing"] == timing["mtl_submitted"]
-            && timing["receipt_pending"] == 0 && timing["receipt_overflow"] == 0
+            && timing["receipt_pending"] == 0
+            && timing["receipt_overflow"] == 0
         {
             "The game acknowledged all scripted inputs, but macOS returned no display timestamps. Frames after the turn could not be verified."
         } else {
@@ -204,7 +225,9 @@ fn sustained(end: &Value) -> bool {
     end["callback_window_valid"] == true
         && window["peak"].as_u64().is_some_and(|n| n <= 64)
         && window["turns"].as_u64().is_some_and(|n| n > 0)
-        && window["credits"].as_u64().zip(window["drained"].as_u64())
+        && window["credits"]
+            .as_u64()
+            .zip(window["drained"].as_u64())
             .is_some_and(|(credits, drained)| drained > 0 && drained <= credits)
         && end["renderer_epochs"] == 1
         && end["ec_bound"] == true
@@ -213,7 +236,9 @@ fn sustained(end: &Value) -> bool {
         && end["contexts_created"] == end["contexts_destroyed"]
         && end["runtime_reclaimed"] == true
         && end["sustain_move_units"].as_f64().is_some_and(|v| v > 8.0)
-        && end["sustain_yaw_degrees"].as_f64().is_some_and(|d| d > 1.0 && d <= 180.0)
+        && end["sustain_yaw_degrees"]
+            .as_f64()
+            .is_some_and(|d| d > 1.0 && d <= 180.0)
 }
 
 pub(super) fn input_packets(end: &Value) -> io::Result<u64> {
@@ -226,10 +251,7 @@ pub(super) fn input_packets(end: &Value) -> io::Result<u64> {
         left = left.checked_sub(n).ok_or_else(invalid)?;
         all &= n != 0;
     }
-    if input["answered"] != sent
-        || input["rejected"] != 0
-        || end["all_input_classes_seen"] != all
-    {
+    if input["answered"] != sent || input["rejected"] != 0 || end["all_input_classes_seen"] != all {
         return Err(invalid());
     }
     Ok(sent)
@@ -341,7 +363,9 @@ pub(super) fn window_counts(end: &Value) -> io::Result<(u64, u64)> {
 
 pub(super) fn bounded_runtime(end: &Value) -> bool {
     end["runtime_reclaimed"] == true
-        && end["whole_volume_growth_peak"].as_u64().is_some_and(|n| n < 120 * 1024 * 1024)
+        && end["whole_volume_growth_peak"]
+            .as_u64()
+            .is_some_and(|n| n < 120 * 1024 * 1024)
 }
 
 pub(super) fn presentation(end: &Value, sent: u64) -> io::Result<libre::LibreStats> {
@@ -367,7 +391,9 @@ fn game(kit: FteKit, qa: bool, end: &Value) -> io::Result<Receipt> {
     if kit.bounded_journal() {
         const MIB: u64 = 1024 * 1024;
         if !bounded_runtime(end)
-            || !end["peak_blob_bytes"].as_u64().is_some_and(|n| (32 * MIB..=192 * MIB).contains(&n))
+            || !end["peak_blob_bytes"]
+                .as_u64()
+                .is_some_and(|n| (32 * MIB..=192 * MIB).contains(&n))
         {
             return Err(invalid());
         }
@@ -541,12 +567,21 @@ mod tests {
             "drained":122,"turns":130}, "renderer_epochs":1,"ec_bound":true,"ec_run":RUN,
             "contexts_created":2,"contexts_destroyed":2,"runtime_reclaimed":true,
             "sustain_move_units":47.2,"sustain_yaw_degrees":30
-        }).as_object().unwrap() {
+        })
+        .as_object()
+        .unwrap()
+        {
             end[name] = v.clone();
         }
         assert_eq!(input_count(kit, true, &end).unwrap(), 92);
         assert!(input_count(FteKit::GameCapacity24, true, &end).is_err());
-        for k in ["contexts_destroyed", "callback_window", "ec_run", "runtime_reclaimed", "sustain_yaw_degrees"] {
+        for k in [
+            "contexts_destroyed",
+            "callback_window",
+            "ec_run",
+            "runtime_reclaimed",
+            "sustain_yaw_degrees",
+        ] {
             let mut incomplete = end.clone();
             incomplete[k] = Value::Null;
             assert!(input_count(kit, true, &incomplete).is_err(), "{k}");
@@ -575,7 +610,9 @@ mod tests {
 
     #[test]
     fn spool24_binds_both_rows_to_the_selected_seat_and_requires_reclamation() {
-        use FteKit::{AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24};
+        use FteKit::{
+            AetherVenus1, AetherVenus2, FTEPayload2, FTEPayload3, GameCapacity24, GameSpool24,
+        };
         for (kit, old) in [
             (GameSpool24, GameCapacity24),
             (AetherVenus1, GameSpool24),
@@ -690,7 +727,12 @@ mod tests {
         for qa in [true, false] {
             let (begin, end) = sample(qa);
             let s = format!("{begin}\n{end}\n");
-            let receipt = game(FteKit::ReadyJournal, qa, &envelope(FteKit::ReadyJournal, qa, s.as_bytes(), 0).unwrap()).unwrap();
+            let receipt = game(
+                FteKit::ReadyJournal,
+                qa,
+                &envelope(FteKit::ReadyJournal, qa, s.as_bytes(), 0).unwrap(),
+            )
+            .unwrap();
             let view = json!(receipt);
             assert_eq!(view["summary"]["timing_coverage"], "partial");
             assert_eq!(view["summary"]["unreported"], 2);
@@ -727,7 +769,10 @@ mod tests {
         ] {
             let mut changed = end.clone();
             *changed.pointer_mut(path).unwrap() = wrong;
-            assert!(game(FteKit::ReadyJournal, true, &changed).is_err(), "{path}");
+            assert!(
+                game(FteKit::ReadyJournal, true, &changed).is_err(),
+                "{path}"
+            );
         }
         let (_, mut interactive) = sample(false);
         interactive["move_units"] = json!(200);

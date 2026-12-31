@@ -137,9 +137,15 @@ impl Spec {
             || (self.translation == Translation::Rosetta
                 && (self.provider != Provider::Linux || self.arch != "arm64"))
         {
-            return Err(invalid("Incompatible guest architecture, provider or translation."));
+            return Err(invalid(
+                "Incompatible guest architecture, provider or translation.",
+            ));
         }
-        if self.installer.as_deref().is_some_and(|p| !p.is_absolute() || !self.provider.accepts(p)) {
+        if self
+            .installer
+            .as_deref()
+            .is_some_and(|p| !p.is_absolute() || !self.provider.accepts(p))
+        {
             return Err(invalid("Choose matching local installation media."));
         }
         Ok(())
@@ -148,7 +154,9 @@ impl Spec {
     pub(super) fn check_host(&self, limits: &super::worker::Limits) -> io::Result<()> {
         self.validate()?;
         if !limits.supports(self.provider, self.translation) {
-            return Err(invalid("The requested virtual machine backend is unavailable. Check the host capabilities."));
+            return Err(invalid(
+                "The requested virtual machine backend is unavailable. Check the host capabilities.",
+            ));
         }
         if self.provider != Provider::WindowsTcg && self.arch != limits.arch {
             return Err(invalid("The guest architecture does not match this Mac."));
@@ -220,8 +228,10 @@ fn installer(path: &Path, provider: Provider) -> io::Result<()> {
         return Err(invalid("Choose matching local installation media."));
     }
     let file = regular(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-    if file.metadata()?.nlink()!=1 {
-        return Err(invalid("Installation media must be a regular file without links."));
+    if file.metadata()?.nlink() != 1 {
+        return Err(invalid(
+            "Installation media must be a regular file without links.",
+        ));
     }
     let size = file.metadata()?.len();
     if provider == Provider::MacOS {
@@ -235,7 +245,11 @@ fn installer(path: &Path, provider: Provider) -> io::Result<()> {
     if size < 64 * 1024 || size % 512 != 0 {
         return Err(invalid("The installer is incomplete or not a disk image."));
     }
-    if provider.windows() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) {
+    if provider.windows()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("raw"))
+    {
         // Only a single bootable, sector-aligned FAT32 setup partition.
         // The helper additionally walks EFI/BOOT and checks the PE machine.
         let mut mbr = [0; 512];
@@ -250,7 +264,9 @@ fn installer(path: &Path, provider: Provider) -> io::Result<()> {
             || start != 2048
             || u64::from(start) + u64::from(count) != size / 512
         {
-            return Err(invalid("Choose a Windows setup disk with one bootable MBR FAT32 partition."));
+            return Err(invalid(
+                "Choose a Windows setup disk with one bootable MBR FAT32 partition.",
+            ));
         }
         return Ok(());
     }
@@ -341,7 +357,9 @@ impl Entry {
         } else {
             (4096, 64 * 1024 * 1024)
         };
-        machine_id.take(id_limit as u64 + 1).read_to_end(&mut identity)?;
+        machine_id
+            .take(id_limit as u64 + 1)
+            .read_to_end(&mut identity)?;
         let efi = regular(&folder.join(FILES[2]))?.metadata()?;
         let disk = regular(&folder.join(FILES[3]))?.metadata()?;
         if !(1..=id_limit).contains(&identity.len())
@@ -410,7 +428,8 @@ impl Entry {
 
     pub(super) fn editable_resources(&self) -> bool {
         // Restore-image-specific macOS minimums are not part of the host probe.
-        self.owned_inodes.is_some() && self.pending_resources.is_none()
+        self.owned_inodes.is_some()
+            && self.pending_resources.is_none()
             && self.spec.provider != Provider::MacOS
     }
 
