@@ -79,6 +79,8 @@ struct Admission {
     observed: u64,
     #[cfg(feature = "game-slot")]
     limited: u64,
+    #[cfg(feature = "game-slot")]
+    last_period: u64,
 }
 
 #[cfg(feature = "display-credit")]
@@ -110,15 +112,16 @@ impl Admission {
     }
 
     fn lost_feedback(&mut self) {
-        // A late callback is not a screen change.
-        *self = Self {
-            nominal: self.nominal,
-            #[cfg(feature = "game-slot")]
-            observed: self.observed,
-            #[cfg(feature = "game-slot")]
-            limited: self.limited,
-            ..Self::default()
-        };
+        // Clear the policy without erasing lifetime counters or changing
+        // screens in response to a late callback.
+        self.budget = Default::default();
+        self.single = false;
+        self.pending = [None, None];
+    }
+
+    fn reset_window(&mut self) {
+        self.lost_feedback();
+        self.nominal = None;
     }
 
     fn drain(&mut self, now: Instant) {
@@ -145,6 +148,7 @@ impl Admission {
                     == 1;
                 #[cfg(feature = "game-slot")]
                 {
+                    self.last_period = self.nominal.unwrap_or(0);
                     self.observed += 1;
                     self.limited += u64::from(self.single);
                 }
@@ -378,9 +382,7 @@ impl View {
             return false;
         }
         #[cfg(feature = "display-credit")]
-        {
-            self.display = Admission::default();
-        }
+        self.display.reset_window();
         self.size = size;
         self.scale = scale;
         if !size.valid() {
@@ -432,9 +434,7 @@ impl View {
 
     pub fn hide(&mut self) -> io::Result<()> {
         #[cfg(feature = "display-credit")]
-        {
-            self.display = Admission::default();
-        }
+        self.display.reset_window();
         self.window.set_visible(false);
         #[cfg(feature = "late-latch")]
         self.latch.clear();
@@ -543,9 +543,7 @@ impl View {
             return;
         }
         #[cfg(feature = "display-credit")]
-        {
-            self.display = Admission::default();
-        }
+        self.display.reset_window();
         self.occluded = hidden;
         self.retry.due = None;
         if !hidden {
@@ -807,7 +805,7 @@ impl Drop for View {
                 "CW_BUDGET feedback={} single={} nominal_ns={}",
                 self.display.observed,
                 self.display.limited,
-                self.display.nominal.unwrap_or(0)
+                self.display.last_period
             );
         }
     }
@@ -835,6 +833,26 @@ mod tests {
         gate.change_period(0);
         assert!(!gate.single);
         assert_eq!(gate.nominal, Some(0));
+    }
+
+    #[cfg(feature = "game-slot")]
+    #[test]
+    fn hiding_window_resets_learning_but_not_diagnostics() {
+        let mut gate = Admission {
+            nominal: Some(13_338_135),
+            last_period: 13_338_135,
+            single: true,
+            observed: 50,
+            limited: 26,
+            ..Admission::default()
+        };
+        gate.reset_window();
+        assert_eq!(gate.nominal, None);
+        assert!(!gate.single);
+        assert_eq!(
+            (gate.observed, gate.limited, gate.last_period),
+            (50, 26, 13_338_135)
+        );
     }
 
     #[test]
