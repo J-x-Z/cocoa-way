@@ -71,17 +71,7 @@ static int load_scene(void) {
 }
 
 static int open_device(void) {
-    int rc=open_client(&app.device);
-    if (rc) return rc;
-    begin("GetAdapterLuid");
-    LUID id=ID3D12Device_GetAdapterLuid(app.device);
-    report("device_luid=%08lx%08lx source=%s\n",(unsigned long)id.HighPart,id.LowPart,
-           "NPT_host");
-    if (!id.LowPart && !id.HighPart)
-        return failure(23,E_UNEXPECTED);
-    D3D12_COMMAND_QUEUE_DESC desc={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
-    CREATE(24,app.queue,"CreateCommandQueue",ID3D12Device_CreateCommandQueue(
-        app.device,&desc,&IID_ID3D12CommandQueue,(void **)&app.queue));
+#include "../neptune_direct.inc"
     CREATE(25,app.fence,"CreateFence",ID3D12Device_CreateFence(
         app.device,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void **)&app.fence));
     begin("CreateEvent");

@@ -22,6 +22,17 @@ if(CW_NPT_CLOSE_PORT)
     endif()
     target_link_libraries(cocoa_way_dxgi PUBLIC bcrypt)
 endif()
+
+# Link the startup object into the application EXE, never a replacement DLL.
+# The pinned scene includes the same implementation in its original TU.
+if(CW_NPT_START_GATE AND MINGW AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    add_library(cocoa_way_neptune_client STATIC EXCLUDE_FROM_ALL neptune_client.c)
+    add_library(CocoaWay::NeptuneClient ALIAS cocoa_way_neptune_client)
+    target_compile_features(cocoa_way_neptune_client PRIVATE c_std_23)
+    target_link_libraries(cocoa_way_neptune_client PUBLIC cocoa_way_dxgi)
+endif()
+
 set(CW_AETHER_ROOT "" CACHE PATH "Pinned Aether 0.4.1 host compiler directory")
 # Only cache an explicit override. Re-evaluate the default when the SDK changes.
 if(NOT DEFINED CW_CWN_NATIVE)

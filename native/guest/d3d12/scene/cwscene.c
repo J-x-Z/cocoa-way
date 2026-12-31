@@ -1,17 +1,6 @@
 /* SCENE12, one authorized app-local Windows x64 path. The visible window
  * belongs to the host. The hidden HWND is the guest DXGI window identity. */
 #include "client.inc"
-#include "factory.h"
-#include "window.h"
-#include "wire.h"
-#include "close_port.h"
-
-/* Only the pinned application-local renderer resolves this ABI. The
- * call is synchronous on its context creator, never under DllMain. */
-__declspec(dllexport) HRESULT WINAPI CWNeptuneContextReadyV1(uint32_t context)
-{
-    return cwn_close_prepare(context,20000);
-}
 
 enum { IDLE_MS=15000 };
 static HANDLE stop_event; /* borrowed until terminal close, never reset */
