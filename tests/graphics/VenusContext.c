@@ -72,6 +72,10 @@ int main(void) {
     assert(!cw_venus_reply_order(258, 515, 0, 2));
     assert(!cw_venus_reply_order(258, 519, 16384, 2));
     assert(!cw_venus_reply_order(521, 515, 16384, 2));
+    assert(cw_venus_context_room(3, false));
+    assert(!cw_venus_context_room(4, false));
+    assert(cw_venus_context_room(4, true));
+    assert(!cw_venus_context_room(5, true));
     cw_venus_context shared = {.active = true};
     assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, true, true));
     assert(!cw_venus_frame_create(&shared, CW_VENUS_FRAME_BYTES, false, false));

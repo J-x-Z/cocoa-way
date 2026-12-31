@@ -1,4 +1,5 @@
 #include "Shim.h"
+#include "../../core/venus_context.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -14,7 +15,7 @@
 #include <libproc.h>
 #include <sys/stat.h>
 #define G2_GAME_SLOT 1
-enum { GAME_SLOT_BYTES = 9 << 20 };
+enum { GAME_SLOT_BYTES = CW_VENUS_FRAME_BYTES };
 #else
 #define G2_GAME_SLOT 0
 #endif
@@ -28,7 +29,8 @@ enum { GAME_SLOT_BYTES = 9 << 20 };
 #define g2_ticket_report() ((void)0)
 #endif
 
-enum { MAX_CONTEXTS = 4, MAX_RESOURCES = 16, GAME_RESOURCES = 24, VENUS_CAPSET = 4 };
+enum { MAX_CONTEXTS = CW_VENUS_DRAW_CONTEXTS + G2_GAME_SLOT, MAX_RESOURCES = 16,
+       GAME_RESOURCES = 24, VENUS_CAPSET = 4 };
 static const uint64_t budget = 1024 * 1024;
 static const uint64_t graphics_budget = 16 * 1024 * 1024;
 static const uint64_t hd_budget = 18 * 1024 * 1024;
@@ -68,6 +70,7 @@ struct G2Renderer {
     bool poisoned, gpu_pending;
 #if G2_GAME_SLOT
     enum { SLOT_FRESH, SLOT_BOUND, SLOT_SPENT } slot;
+    uint32_t display_owner;
 #endif
     G2RendererCounts counts;
 };
@@ -196,6 +199,9 @@ int g2_renderer_context_create(G2Renderer *r, uint32_t id, uint32_t capset)
     if (r->poisoned) return EIO;
     if (capset != VENUS_CAPSET) return ENOTSUP;
     if (has_context(r, id)) return EEXIST;
+#if G2_GAME_SLOT
+    if (!cw_venus_context_room(r->counts.contexts, r->display_owner != 0)) return ENOSPC;
+#endif
     for (unsigned i = 0; i < MAX_CONTEXTS; ++i) {
         if (r->contexts[i]) continue;
         const char name[] = "g2-real-renderer-lab";
@@ -215,6 +221,7 @@ int g2_renderer_context_destroy(G2Renderer *r, uint32_t id)
         if (r->resources[i].id && r->resources[i].context == id) return EBUSY;
     virgl_renderer_context_destroy(id);
 #if G2_GAME_SLOT
+    if (r->display_owner == id) r->display_owner = 0;
     r->slot = SLOT_SPENT;
 #endif
     for (unsigned i = 0; i < MAX_CONTEXTS; ++i)
@@ -237,6 +244,9 @@ static void wait_for_fence(const G2Renderer *r, unsigned *step)
 int g2_renderer_submit(G2Renderer *r, uint32_t context, void *stream, size_t bytes)
 {
     if (!has_context(r, context)) return ENOENT;
+#if G2_GAME_SLOT
+    if (context == r->display_owner) return EINVAL;
+#endif
     if (!stream || !bytes || bytes > 65536 || bytes % 4) return EINVAL;
     if (r->poisoned || r->next_fence == UINT64_MAX) return EIO;
     pthread_mutex_lock(&r->mutex);
@@ -284,6 +294,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
     uint64_t per_blob = r->budget == game_budget && blob ? 64 * budget :
                         graphics_profile(r->budget) ? 8 * budget : budget;
 #if G2_GAME_SLOT
+    if (context == r->display_owner) return EINVAL;
     const bool slot = r->budget == game_budget && !blob && bytes == GAME_SLOT_BYTES;
     if (slot) {
         if (r->slot != SLOT_FRESH || r->counts.contexts != 1 || r->counts.resources ||
@@ -311,6 +322,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
 #if G2_GAME_SLOT
         /* Only the first allocation, never a reused resource number. */
         r->slot = slot ? SLOT_BOUND : SLOT_SPENT;
+        if (slot) r->display_owner = context;
 #endif
         r->resources[i] = (struct resource){.id = id, .context = context, .size = bytes, .blob = blob};
         r->counts.resources++;
@@ -477,6 +489,9 @@ int g2_renderer_gpu_begin(G2Renderer *r, uint32_t context, void *stream, size_t 
 {
     if (!has_context(r, context) || !token) return EINVAL;
     *token = 0;
+#if G2_GAME_SLOT
+    if (context == r->display_owner) return EINVAL;
+#endif
     if (r->gpu_pending || r->gpu_next == UINT64_MAX) return EBUSY;
     if (r->poisoned) return EIO;
     /* A fence-only exec has no CPU stream to decode, not an empty GPU

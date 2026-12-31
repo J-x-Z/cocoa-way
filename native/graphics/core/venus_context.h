@@ -15,6 +15,13 @@ enum cw_venus_role { CW_VENUS_INVALID, CW_VENUS_PROBE, CW_VENUS_RENDER, CW_VENUS
 
 #define CW_VENUS_FRAME_BYTES (9u << 20)
 
+enum { CW_VENUS_DRAW_CONTEXTS = 4 };
+
+// A mapping-only owner must not take a Vulkan slot from adapter discovery.
+static inline bool cw_venus_context_room(unsigned live, bool displayOwner) {
+    return live < CW_VENUS_DRAW_CONTEXTS + (unsigned)displayOwner;
+}
+
 // The boot-time display allocation is neither a Vulkan command pool nor
 // evidence of rendering. It has one host-backed blob and never submits work.
 static inline bool cw_venus_frame_create(const cw_venus_context *c, uint64_t bytes,

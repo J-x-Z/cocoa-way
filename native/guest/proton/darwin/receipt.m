@@ -457,7 +457,9 @@ typedef struct { uint64_t size; BOOL device; } Blob;
 typedef struct {
     unsigned opens, closes, pending, begins, ends, active, probes, games, concurrent, frameContexts;
     unsigned waiting, attachDue, resources;
-    Context context[32];
+    uint32_t displayOwner;
+    BOOL displayBound, capsetRead;
+    Context context[CW_VENUS_DRAW_CONTEXTS + CW_GAME_SLOT];
     Blob queue[32];
     BOOL finalUnref;
     uint64_t maps, mapReplies, unmaps, mappedDevice, peakDevice;
@@ -498,8 +500,16 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
     if (ctx>UINT32_MAX || ring>1 || number(e[@"generation"]) || !boolean(e[@"fenced"],ring==1 || (cmd==519 && bytes==48)) ||
         (ring && cmd!=519) || fences>submissions || (p->finalUnref && cmd!=258) ||
         (cmd!=519 && !cw_venus_reply_order(p->pending,cmd,p->retiring,p->resources))) return NO;
-    if (cmd==264 || cmd==265)
-        return !p->opens && !ctx && bytes==32 && code==(cmd==264 ? 4354 : 4355);
+    if (cmd==264 || cmd==265) {
+        if (ctx || bytes!=32 || code!=(cmd==264 ? 4354 : 4355)) return NO;
+        // The display file opens before Mesa's first GET_CAPSET. Only the
+        // initial, attached display owner may be live during this query.
+        if (p->opens && (cmd!=265 || p->capsetRead || !p->displayBound ||
+            !p->displayOwner || p->begins!=1 || p->active!=1 || p->resources!=1 ||
+            p->attachDue || p->retiring || submissions)) return NO;
+        if (cmd==265) p->capsetRead=YES;
+        return YES;
+    }
     if (code!=(cmd==520 ? 4358 : 4352)) return NO;
     Context *c=NULL, *slot=NULL;
     for (unsigned i=0;i<sizeof p->context/sizeof *p->context;i++) {
@@ -508,7 +518,8 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
         else if (candidate->id==ctx) c=candidate;
     }
     if (cmd==512) {
-        if (!ctx || c || !slot || bytes!=96) return NO;
+        if (!ctx || c || !slot || bytes!=96 ||
+            !cw_venus_context_room(p->active,p->displayOwner!=0)) return NO;
         c=slot;
         if (p->opens==p->closes) {
             if (p->resources || p->active || p->bytesLive || p->retiring) return NO;
@@ -550,6 +561,7 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
                 if (!CW_GAME_SLOT || !cw_venus_frame_create(c,n,device,
                     p->begins==1 && p->active==1 && !p->resources)) return NO;
                 c->frameSlot=true;
+                p->displayOwner=c->id;
             } else if (c->frameSlot || (c->created<2 &&
                        (device || n!=(c->created==0 ? 147456 : MIB)))) return NO;
             if (n>192*MIB-p->bytesLive) return NO;
@@ -580,7 +592,11 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
             if (bytes!=24 || !p->active) return NO;
             switch (cw_venus_closed_role(c)) {
                 case CW_VENUS_RENDER: ++p->games; break;
-                case CW_VENUS_FRAME: ++p->frameContexts; break;
+                case CW_VENUS_FRAME:
+                    if (p->displayOwner!=c->id || !p->displayBound) return NO;
+                    p->displayOwner=0;
+                    ++p->frameContexts;
+                    break;
                 case CW_VENUS_PROBE: ++p->probes; break;
                 default: return NO;
             }
@@ -777,7 +793,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     NSArray *app = words(@"g2_app_accepted g2_app_presented g2_app_exit g2_app_released");
     NSSet *errors = [NSSet setWithArray:words(@"g2_guest_error g2_deadline g2_forced_stop g2_stop_callbacks_unsettled g2_present_window g2_venus_cleanup_debt g2_venus_map_rejected g2_venus_queue_failed g2_venus_actual_live_reset g2_venus_driver_rejected g2_host_rejected g2_start_error")];
     __block BOOL ok = YES, staging = NO, quiet = NO, drained = NO, shown = NO, lifecycle = YES;
-    __block BOOL frameBound = NO, frameReport = NO;
+    __block BOOL frameReport = NO;
     __block int vm = 0, driver = 0, stopped = 0, totals = 0, closes = 0;
     __block NSUInteger pos = 0, index = 0, stopAt = 0, totalAt = 0;
     __block uint64_t spans = 0, folded = 0, replies = 0, submissions = 0, fences = 0, peak = 0;
@@ -823,15 +839,16 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
                 !actionMap(&epoch,e,[name hasPrefix:@"g2_venus_map_"],begin,pending,seen,live)) ok=NO;
         } else if ([name isEqual:@"g2_venus_slot_bound"]) {
             uint64_t id64=number(e[@"resource"]);
-            if (!CW_GAME_SLOT || frameBound || pos!=1 || epoch.begins!=1 || epoch.active!=1 ||
+            if (!CW_GAME_SLOT || epoch.displayBound || !epoch.displayOwner || epoch.attachDue ||
+                pos!=1 || epoch.begins!=1 || epoch.active!=1 ||
                 epoch.resources!=1 || epoch.bytesLive!=CW_VENUS_FRAME_BYTES ||
                 epoch.maps!=1 || live.count!=1 || epoch.pending || pending[@"begin"] ||
                 e.count!=4 || !id64 || id64>UINT32_MAX || number(e[@"type"])!=3 ||
                 number(e[@"bytes"])!=CW_VENUS_FRAME_BYTES) ok=NO;
-            frameBound=YES;
+            epoch.displayBound=YES;
         } else if ([name isEqual:@"g2_shared_frames"]) {
             uint64_t n=number(e[@"frames"]), b=number(e[@"bytes"]);
-            if (!frameBound || frameReport || pos!=1 || e.count!=3 ||
+            if (!epoch.displayBound || frameReport || pos!=1 || e.count!=3 ||
                 n>UINT64_MAX/CW_VENUS_FRAME_BYTES || b>n*(CW_VENUS_FRAME_BYTES-16) ||
                 b<n*16384) ok=NO;
             else {
@@ -881,7 +898,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
     BOOL off = parsed && lifecycle && vm == 1 && stopped == 1;
     drained = ok && off && drained && closes == (int)epoch.closes && totals == 1 && totalAt == index &&
               stopAt + 1 == totalAt && !live.count && seen.count;
-    drained = drained && epoch.frameContexts==CW_GAME_SLOT && frameBound==CW_GAME_SLOT &&
+    drained = drained && epoch.frameContexts==CW_GAME_SLOT && epoch.displayBound==CW_GAME_SLOT &&
               frameReport==CW_GAME_SLOT;
     // A mapping-only context does not initialize the Vulkan adapter.
     NSString *adapter=drained && loaded(host) ? physicalAdapter(host,epoch.begins-epoch.frameContexts) : nil;
