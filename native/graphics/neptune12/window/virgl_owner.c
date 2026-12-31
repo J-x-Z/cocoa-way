@@ -4,6 +4,9 @@
 #include "virglrenderer.h"
 #include "virgl_server.h"
 #include "owner_io.h"
+#if CW_NEPTUNE_BORROW_RT
+#include "scene_pair.h"
+#endif
 #include <libproc.h>
 #include <stdlib.h>
 
@@ -187,6 +190,19 @@ static int take_control(void *user)
     return CWNO_CLOSE;
 }
 
+#if CW_NEPTUNE_BORROW_RT
+/* The receiver has checked the DIRECT queue against renderer_authorize and
+ * retains both sources. A resize/rebind starts a new epoch and uses copies. */
+static bool allow_scene_pair(void *user,uint32_t context,uint64_t session,
+                             uint64_t generation,uint32_t epoch,void *direct)
+{
+    const struct cwno_ticket *t=&owner.ticket;
+    return owner.stage==ATTACHED && user==t && direct &&
+           getpid()==(pid_t)t->worker && getppid()==(pid_t)t->server &&
+           cwno_scene_pair(t,cwno_now(),context,session,generation,epoch);
+}
+#endif
+
 /* virgl_window has already posted cwn_link_stop to the dedicated port. */
 static void close_requested(void *user) { (void)user; }
 
@@ -211,6 +227,9 @@ enum cwn_virgl_route cwn_virgl_owner_route(const struct render_context_args *arg
     if (memcmp(&decision,t,sizeof decision) || !cwno_live(t,cwno_now())) return CWN_VIRGL_DENY;
     owner.stage=ISSUED;
     owner.policy=(struct cwn_source_policy){.user=t,.factory_rebind=true,
+#if CW_NEPTUNE_BORROW_RT
+        .allow_pair=allow_scene_pair,
+#endif
         .width=target->width,.height=target->height,.resize_modes=target->modes};
     *grant=(struct cwn_virgl_grant){.context=t->context,.session=t->plan.session,
             .generation=t->plan.generation,.user=t,.sources=&owner.policy,.claim=claim,

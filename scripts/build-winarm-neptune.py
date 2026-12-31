@@ -59,6 +59,10 @@ SOURCE_HOST = {
 # Only inputs used by native/graphics. Receipts and notices are not link inputs.
 VIRGL_TREE = "5ff62c39f7a6931d248d64823f600fc6e9a7780ce5f1fa9107f7173f3db17b54"
 CW12_TREE = "7dcb1fe6e9a093678ff63c8e361829f898dc70d410f0c1cc5e80ebe06efd450c"
+BORROW_RECEIPT = "3b88d8021449e3b4f91cfb7f9fb5f24f2688fa301a27d879eb620628e100138e"
+BORROW_TREE = "bb4088041d668f1be82e64968b780eb2a323d846cefac5691c29c8fd2fd5d84b"
+# A separate offline build identity, never a boot approval.
+BORROW_SERVER_SHA = "1410ef511eeaad92899abb3b05c389fd02d3fe90f17448c01169844cdcff7b36"
 FLOOR = 300 << 30
 SCRATCH = 2 << 30
 
@@ -132,7 +136,7 @@ def check_link(run, otool, path, *, helper):
         raise ValueError("unexpected CWNC runtime search path: " + path.name)
 
 
-def cmake_inputs(paths, w, build, mvk):
+def cmake_inputs(paths, w, build, mvk, *, borrow_settings=None):
     # Read configuration as data only. Never execute cmake_install.cmake.
     cache = paths.target_directory(build) / "CMakeCache.txt"
     w.require(w.node(cache).st_size <= 1 << 20, "oversized CMake cache")
@@ -143,15 +147,20 @@ def cmake_inputs(paths, w, build, mvk):
     expected = dict(CMAKE_PROJECT_NAME="cocoa_way_graphics", CMAKE_CACHEFILE_DIR=str(build),
                     CMAKE_HOME_DIRECTORY=str(ROOT / "native/graphics"), CW_GRAPHICS_APPLE="ON",
                     CW_NEPTUNE_HOST="ON", CW_NEPTUNE_VIRGL="ON", CW_NEPTUNE_WINDOW="ON",
-                    CW_NPT_START_GATE="ON", CW_NEPTUNE_BORROW_RT="OFF",
+                    CW_NPT_START_GATE="ON", CW_NEPTUNE_BORROW_RT="ON" if borrow_settings else "OFF",
                     CW_NEPTUNE_MVK_DIR=str(mvk.parent))
+    if borrow_settings:
+        expected.update({key: str(value) for key, value in borrow_settings.items()})
+    else:
+        w.require(not config.get("CW_NEPTUNE_BORROW_DIR"), "unexpected borrow root in stock build")
     for key, value in expected.items():
         w.require(config.get(key) == value, "wrong Neptune CMake setting: " + key)
     cw12, dxmt, virgl, src = (paths.target_directory(Path(config[k])) for k in
                              ("CW_NEPTUNE_CW12_DIR", "CW_NEPTUNE_DXMT_DIR",
                               "CW_VIRGL_BUILD_DIR", "CW_VIRGL_SOURCE_DIR"))
+    static = borrow_settings["CW_NEPTUNE_BORROW_DIR"] / "lib" if borrow_settings else cw12
     w.require(virgl.name == "build" and src == virgl.parent / "virgl"
-              and config["CW_VKD3D_LIBRARY_DIR"] == str(cw12), "mixed Neptune build roots")
+              and config["CW_VKD3D_LIBRARY_DIR"] == str(static), "mixed Neptune build roots")
     w.pinned(paths.target_directory(virgl / "src") / VIRGL, VIRGL, expected=SOURCE_CLIENT)
     return {"MacOS/cocoa-way-neptune-server": build / "cocoa-way-neptune-server",
             "MacOS/cocoa-way-neptune-sponsor.bundle": build / "cocoa-way-neptune-sponsor.bundle",
@@ -248,6 +257,44 @@ def check_projection(paths, w, root, folders, count, pin):
     w.require(seen == count and h.hexdigest() == pin, "unexpected renderer input set: " + root.name)
 
 
+def check_borrow(paths, w, root):
+    paths.target_directory(root)
+    w.require({p.name for p in root.iterdir()} == {"include", "lib", "notices", "receipt.json"},
+              "unexpected vkd3d-borrow layout")
+    w.pinned(root / "receipt.json", "vkd3d-borrow receipt", 4225, expected=BORROW_RECEIPT)
+    check_projection(paths, w, root, ("include", "lib", "notices"), 33, BORROW_TREE)
+    # The prebuilt resource unit and the host must agree on the private interface.
+    for name in ("borrow.h", "scanout.h"):
+        path = ROOT / "native/graphics/neptune12" / name
+        info = paths.owned(path, ROOT.stat().st_dev, directory=False)
+        w.require(w.digest(path) == w.digest(root / "notices" / name) and w.stamp(info) == w.stamp(path.lstat()),
+                  "vkd3d-borrow interface mismatch: " + name)
+
+
+def check_borrow_server(w, path, nm, sandbox, env):
+    before = w.node(path)
+    w.require(0 < before.st_size <= 32 << 20 and os.access(path, os.X_OK), "invalid borrow server")
+    with path.open("rb") as f:
+        w.require(w.stamp(before) == w.stamp(os.fstat(f.fileno())), "borrow server replaced")
+        header = f.read(16)
+    w.require(header[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" and header[12:] == b"\x02\0\0\0",
+              "expected an arm64 Mach-O executable")
+    names = subprocess.check_output([*sandbox, nm, "-jU", path], stdin=subprocess.DEVNULL,
+                                    cwd=path.parent, env=env, text=True, timeout=30).splitlines()
+    for symbol in ("_cwsi_committed_image", "_cwsi_allows_export", "_cwsi_export_extent",
+                   "_cwn_link_open_gated", "_cwn_virgl_owner_route"):
+        w.require(names.count(symbol) == 1, "missing or duplicate private server symbol: " + symbol)
+    digest = w.digest(path)
+    w.require(w.stamp(before) == w.stamp(w.node(path)), "borrow server changed during inspection")
+    w.require(digest == BORROW_SERVER_SHA, "unexpected borrow server digest")
+    return digest, w.stamp(before)
+
+
+def borrow_paths(root):
+    return dict(CW_NEPTUNE_BORROW_DIR=root, CW_VKD3D_INCLUDE=root / "include/vkd3d",
+                CW_VKD3D_LIBRARY_DIR=root / "lib")
+
+
 def build_host(args):
     paths, w = offline_environment()
     out = args.build_host.absolute()
@@ -256,6 +303,11 @@ def build_host(args):
               "expected a new CMake build directory directly under target/tmp")
     reserve(w.TARGET, SCRATCH)
     virgl, cw12, dxmt = (paths.target_directory(p.absolute()) for p in (args.virgl, args.cw12, args.dxmt))
+    borrow = getattr(args, "borrow_vkd3d", None)
+    if borrow:
+        borrow = paths.target_directory(borrow.absolute())
+        w.require(args.start_gate and tmp in borrow.parents and borrow not in (cw12, dxmt, virgl),
+                  "expected a separate gated vkd3d-borrow build under target/tmp")
     mvk = moltenvk_input(paths, w, args.moltenvk)
     aether = args.aether_sdk.absolute()
     w.require(aether.resolve(strict=True) == aether and aether.is_dir()
@@ -273,12 +325,14 @@ def build_host(args):
     # write-isolated build directory even when TMPDIR is explicitly set.
     ar, ranlib = (paths.installed(developer, (tools / name).relative_to(developer), executable=True)
                   for name in ("ar", "ranlib"))
-    for path in (out, virgl, cw12, dxmt, mvk, aether, prefix, developer):
-        w.require(not any(c in str(path) for c in ":;$\\\r\n"), "invalid CMake path")
+    for path in (out, virgl, cw12, dxmt, mvk, aether, prefix, developer, borrow):
+        w.require(path is None or not any(c in str(path) for c in ":;$\\\r\n"), "invalid CMake path")
 
     def check_inputs():
         check_projection(paths, w, virgl, ("virgl", "build", "include"), 664, VIRGL_TREE)
         check_projection(paths, w, cw12, ("include", "lib"), 109, CW12_TREE)
+        if borrow:
+            check_borrow(paths, w, borrow)
         lib = paths.target_directory(dxmt / "lib") / "libdxmt-native.dylib"
         w.pinned(lib, lib.name, expected=SOURCE_HOST["Frameworks/" + lib.name])
         info = mvk.lstat()
@@ -299,6 +353,10 @@ def build_host(args):
                     CW_DXN_INCLUDE=cw12 / "include", CW_DXMT_NATIVE_INCLUDE=cw12 / "include/native",
                     CW_VKD3D_LIBRARY_DIR=cw12 / "lib", CW_NEPTUNE_CW12_DIR=cw12 / "lib",
                     CW_NEPTUNE_DXMT_DIR=dxmt / "lib", CW_NEPTUNE_MVK_DIR=mvk.parent)
+    if borrow:
+        settings.update(CW_NEPTUNE_BORROW_RT="ON", **borrow_paths(borrow))
+        nm = paths.installed(developer, (tools / "nm").relative_to(developer), executable=True)
+    borrow_settings = {k: v for k, v in settings.items() if k.startswith("CW_")} if borrow else None
     # Configure at the final path: relocating a CMake cache invalidates its identity.
     out.mkdir(mode=0o700)
     created = out.lstat()
@@ -317,21 +375,32 @@ def build_host(args):
 
             run("-S", ROOT / "native/graphics", "-B", out, "-G", "Ninja",
                 *(f"-D{k}={v}" for k, v in settings.items()))
-            outputs = cmake_inputs(paths, w, out, mvk)
+            outputs = cmake_inputs(paths, w, out, mvk, borrow_settings=borrow_settings)
             run("--build", out, "--parallel", "2", "--target",
                 "cocoa_way_neptune_server", "cocoa_way_neptune_sponsor")
+            if borrow:
+                server_sha, server_stamp = check_borrow_server(
+                    w, outputs["MacOS/cocoa-way-neptune-server"], nm, sandbox, env)
         check_inputs()
-        w.require(cmake_inputs(paths, w, out, mvk) == outputs, "changed renderer configuration")
+        w.require(cmake_inputs(paths, w, out, mvk, borrow_settings=borrow_settings) == outputs,
+                  "changed renderer configuration")
         for name, file in outputs.items():
             if name.startswith("MacOS/"):
-                w.pinned(file, name, expected=SOURCE_HOST[name])
+                if borrow and name == "MacOS/cocoa-way-neptune-server":
+                    w.require(w.stamp(w.node(file)) == server_stamp, "borrow candidate changed after inspection")
+                else:
+                    w.pinned(file, name, expected=SOURCE_HOST[name])
                 w.require(os.access(file, os.X_OK), "non-executable renderer output")
         reserve(w.TARGET)
     except BaseException:
         if os.path.samestat(created, out.lstat()):
             shutil.rmtree(out)
         raise
-    print("offline CMake build for --assemble-host (not boot-authorized):", out)
+    if borrow:
+        print("offline CMake build for --assemble-host --borrow-vkd3d (not boot-authorized):",
+              out, "server SHA256", server_sha)
+    else:
+        print("offline CMake build for --assemble-host (not boot-authorized):", out)
 
 
 def assemble(args):
@@ -350,14 +419,22 @@ def assemble(args):
     vmm = {n: w.pinned(contents / n, n, expected=h) for n, h in SOURCE_VMM.items()}
     w.require(os.access(contents / w.HELPER, os.X_OK), "non-executable VMM")
     mvk = moltenvk_input(paths, w, args.moltenvk)
-    files = cmake_inputs(paths, w, args.assemble_host.absolute(), mvk)
     tmp = paths.target_directory(w.TARGET / "tmp")
+    borrow = args.borrow_vkd3d
+    pins = SOURCE_HOST.copy()
+    if borrow:
+        borrow = paths.target_directory(borrow.absolute())
+        w.require(tmp in borrow.parents, "expected a vkd3d-borrow build under target/tmp")
+        check_borrow(paths, w, borrow)
+        pins["MacOS/cocoa-way-neptune-server"] = BORROW_SERVER_SHA
+    files = cmake_inputs(paths, w, args.assemble_host.absolute(), mvk,
+                         borrow_settings=borrow_paths(borrow) if borrow else None)
     with tempfile.TemporaryDirectory(dir=tmp, prefix=".neptune-host-") as scratch:
         work = Path(scratch)
         result = work / "result"
         # Deliberately not target/NAME/MacOS (the old controller's input).
         host = result / "host"
-        for name, pin in SOURCE_HOST.items():
+        for name, pin in pins.items():
             src, dst = files[name], host / name
             info = src.lstat()
             w.require(src.resolve(strict=True) == src and stat.S_ISREG(info.st_mode)
@@ -370,8 +447,11 @@ def assemble(args):
         for name, pin in SOURCE_VMM.items():
             w.require(w.pinned(contents / name, name, expected=pin) == vmm[name], "VMM changed")
         receipt = dict(schema="cw.neptune.offline-host.v1", profile="source-built offline host",
-                       boot_authorized=False, executed=False, host=SOURCE_HOST, vmm=SOURCE_VMM,
+                       boot_authorized=False, executed=False, host=pins, vmm=SOURCE_VMM,
                        moltenvk="1.4.2", openssl=crypto, extra_virgl=False)
+        if borrow:
+            check_borrow(paths, w, borrow)
+            receipt.update(profile="source-built offline CWSCENE pair", borrow_receipt=BORROW_RECEIPT)
         with (result / "receipt.json").open("x") as f:
             json.dump(receipt, f, indent=2, sort_keys=True)
             f.write("\n")
@@ -569,6 +649,8 @@ def main():
                         help="build only the pinned server and sponsor in a new target/tmp child")
     parser.add_argument("--virgl", type=Path, help="output root from native/graphics/deps/virgl/build.py")
     parser.add_argument("--cw12", type=Path, help="output root from native/graphics/deps/build.py cw12")
+    parser.add_argument("--borrow-vkd3d", type=Path, metavar="PATH",
+                        help="pinned vkd3d-borrow root under target/tmp; specify on both host steps")
     parser.add_argument("--dxmt", type=Path, help="output root from native/graphics/deps/build.py dxmt")
     parser.add_argument("--aether-sdk", type=Path, help="canonical Aether 0.4.1 SDK directory")
     parser.add_argument("--assemble-host", type=Path, metavar="CMAKE_BUILD",
@@ -577,6 +659,8 @@ def main():
     parser.add_argument("--moltenvk", type=Path, help="pinned 1.4.2 libMoltenVK.dylib used by CMake")
     parser.add_argument("--output", type=Path, help="fresh target/neptune-offline-NAME for assembly only")
     args = parser.parse_args()
+    if args.borrow_vkd3d is not None and not (args.build_host or args.assemble_host):
+        parser.error("--borrow-vkd3d requires --build-host or --assemble-host")
     renderer = (args.build_host, args.virgl, args.cw12, args.dxmt, args.aether_sdk)
     assembly = (args.assemble_host, args.contents, args.moltenvk, args.output)
     if args.bridge_archive is not None and (any(renderer) or any(assembly) or args.check_sources
