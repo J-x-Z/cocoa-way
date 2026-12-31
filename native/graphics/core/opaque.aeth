@@ -22,3 +22,17 @@ pub fn cw_bgra_opaque_v1(src:*u8, len:u32)->u32 {
     }
     return 1;
 }
+
+// Only for exclusively owned, densely captured XRGB words. Do not expose
+// unspecified X bytes to an ARGB parent or overwrite real child alpha.
+#[no_mangle]
+pub fn cw_bgrx_fill_v1(src:*u8, len:u32)->u32 {
+    if (src as u64)==0 || ((src as u64)&3)!=0 || len==0 || (len&3)!=0 { return 0; }
+    let base:*u32=src as *u32;
+    let mut i:u64=0;
+    while i<((len as u64)>>2) {
+        base[i]=base[i]|0xff000000;
+        i=i+1;
+    }
+    return 1;
+}

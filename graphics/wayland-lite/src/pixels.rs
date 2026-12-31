@@ -19,17 +19,35 @@ mod leased {
     /// A tight snapshot, never a view into the producer's SHM. A partial
     /// update must not mutate an earlier frame waiting for an acknowledgement.
     #[derive(Debug, Clone, Default)]
-    pub struct FramePixels(Arc<Vec<u8>>);
+    pub struct FramePixels {
+        bytes: Arc<Vec<u8>>,
+        opaque: bool,
+    }
 
     impl FramePixels {
+        pub(crate) fn normalize_xrgb(&mut self) {
+            if !self.opaque
+                && let Some(unique) = Arc::get_mut(&mut self.bytes)
+            {
+                self.opaque = cocoa_way_kernels::coverage::normalize_xrgb(unique);
+            }
+        }
+
+        pub(crate) fn opaque(&self) -> bool {
+            self.opaque || cocoa_way_kernels::coverage::opaque(&self.bytes)
+        }
+
         pub fn shared(&self) -> bool {
-            Arc::strong_count(&self.0) > 1
+            Arc::strong_count(&self.bytes) > 1
         }
     }
 
     impl From<Vec<u8>> for FramePixels {
         fn from(v: Vec<u8>) -> Self {
-            Self(Arc::new(v))
+            Self {
+                bytes: Arc::new(v),
+                opaque: false,
+            }
         }
     }
 
@@ -42,13 +60,14 @@ mod leased {
     impl Deref for FramePixels {
         type Target = Vec<u8>;
         fn deref(&self) -> &Vec<u8> {
-            &self.0
+            &self.bytes
         }
     }
 
     impl DerefMut for FramePixels {
         fn deref_mut(&mut self) -> &mut Vec<u8> {
-            Arc::make_mut(&mut self.0)
+            self.opaque = false;
+            Arc::make_mut(&mut self.bytes)
         }
     }
 
@@ -66,6 +85,6 @@ mod leased {
 
     pub fn reclaim(bytes: FramePixels) -> Option<Vec<u8>> {
         // Never duplicate a live frame just to put it into a spare pool.
-        Arc::try_unwrap(bytes.0).ok()
+        Arc::try_unwrap(bytes.bytes).ok()
     }
 }

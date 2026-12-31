@@ -22,3 +22,29 @@ pub fn opaque(src: &[u8]) -> bool {
     }
     src.chunks_exact(4).all(|pixel| pixel[ALPHA] == 255)
 }
+
+/// Canonicalize the unused X channel of a private, native-endian XRGB image.
+/// An already opaque image (common with DXGI) needs no dirty cache lines.
+pub fn normalize_xrgb(src: &mut [u8]) -> bool {
+    if src.is_empty() || !src.len().is_multiple_of(4) {
+        return false;
+    }
+    if opaque(src) {
+        return true;
+    }
+    #[cfg(all(cw_layer_aether, target_endian = "little"))]
+    if src.as_ptr().cast::<u32>().is_aligned()
+        && let Ok(len) = u32::try_from(src.len())
+    {
+        unsafe extern "C" {
+            fn cw_bgrx_fill_v1(src: *mut u8, len: u32) -> u32;
+        }
+        // SAFETY: the caller owns the complete aligned slice exclusively.
+        // No pointer escapes the synchronous, in-place kernel.
+        return unsafe { cw_bgrx_fill_v1(src.as_mut_ptr(), len) == 1 };
+    }
+    for pixel in src.chunks_exact_mut(4) {
+        pixel[ALPHA] = 255;
+    }
+    true
+}

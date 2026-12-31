@@ -67,6 +67,19 @@ pub(super) fn patch_root(root: &mut Frame, patch: &mut Frame) {
 
 pub(super) type Patch<'a> = Option<(crate::Key, &'a dyn Fn(crate::Key, crate::Damage) -> bool)>;
 
+// Touch only a fresh, private client snapshot, never an original SHM mapping.
+// compose_into still proves coverage, geometry and damage before sharing it.
+#[cfg(feature = "layer-lease")]
+pub(super) fn prepare_client(f: &mut Frame) {
+    if f.format == PixelFormat::Xrgb8888
+        && !f.packed_damage
+        && f.transform == Transform::default()
+        && crate::forward::SPARE_BYTES.contains(&f.pixels.len())
+    {
+        f.pixels.normalize_xrgb();
+    }
+}
+
 pub(super) fn compose_into(
     root: &Frame,
     layers: &[Layer<'_>],
@@ -151,7 +164,7 @@ pub(super) fn compose_into(
                 "CW_LAYER_SHAPE root={}x{} child={}x{} visible={}x{} dst={},{} src={},{} format={:?} direct={} opaque={} viewport={}",
                 pixels_out.w, pixels_out.h, f.width, f.height, x.len, y.len, x.dst, y.dst, x.src, y.src,
                 f.format, x.direct() && y.direct() && f.transform == Transform::default(),
-                cocoa_way_kernels::coverage::opaque(&f.pixels), target.viewport.is_some(),
+                f.pixels.opaque(), target.viewport.is_some(),
             );
         });
     }
@@ -168,7 +181,7 @@ pub(super) fn compose_into(
         && y.src == 0
         && (x.len, y.len) == (f.width as usize, f.height as usize)
         && crate::forward::SPARE_BYTES.contains(&f.pixels.len())
-        && cocoa_way_kernels::coverage::opaque(&f.pixels)
+        && f.pixels.opaque()
     {
         if (f.width, f.height) == (pixels_out.w, pixels_out.h) {
             return Ok(output(f.pixels.clone()));
@@ -341,6 +354,36 @@ mod tests {
         assert_eq!(words(&output).last(), Some(&0xff00ee33));
         assert_eq!(words(&front).last(), Some(&0x44002211));
         assert!(crate::pixels::reclaim(output.pixels).is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "layer-lease")]
+    fn unused_client_x_is_normalized_only_on_an_exclusive_snapshot() {
+        let mut root = frame(1, 256, &vec![0x80707070; 256 * 128]);
+        root.format = Argb8888;
+        let mut client = frame(2, 256, &vec![0x00010203; 256 * 128]);
+        let last = client.pixels.len() - 4 + ALPHA;
+        client.pixels[last] = 63;
+        let prior = client.pixels.clone();
+        let ptr = prior.as_ptr();
+        prepare_client(&mut client);
+        assert_eq!(client.pixels.as_ptr(), ptr);
+        assert_eq!(client.pixels[last], 63);
+        drop(prior);
+        prepare_client(&mut client);
+        let output = compose(&root, &[at(&root, 0, 0), at(&client, 0, 0)]).unwrap();
+        assert_eq!(output.pixels.as_ptr(), ptr);
+        assert_eq!(output.format, Argb8888);
+        assert!(words(&output).iter().all(|p| *p == 0xff010203));
+        // Mutable access invalidates the proof and preserves the old lease.
+        client.format = Argb8888;
+        client.pixels[last] = 0;
+        prepare_client(&mut client);
+        assert_eq!(output.pixels[last], 255);
+        assert!(!client.pixels.opaque());
+        let blended = compose(&root, &[at(&root, 0, 0), at(&client, 0, 0)]).unwrap();
+        assert!(!blended.pixels.shared());
+        assert_eq!(blended.pixels[last], 128);
     }
 
     #[test]

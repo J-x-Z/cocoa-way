@@ -451,6 +451,16 @@ impl State {
 
     fn paint_root(&mut self, root: Key, update: Option<Key>) {
         let tree = self.tree.as_mut().unwrap();
+        let cursor = self.surfaces[&tree.nodes[&root].surface.id()].cursor_role;
+        #[cfg(feature = "layer-lease")]
+        if !cursor
+            && let Some(&top) = tree.nodes[&root].layers.last()
+            && top.key != root
+            && (Some(top.key) == update || (top.x == 0 && top.y == 0))
+            && let Some(f) = tree.node(top.key).frame.as_mut()
+        {
+            paint::prepare_client(f);
+        }
         let node = &tree.nodes[&root];
         let spare = || {
             self.capture
@@ -461,7 +471,6 @@ impl State {
                 })
                 .and_then(|rx| rx.try_recv().ok())
         };
-        let cursor = self.surfaces[&node.surface.id()].cursor_role;
         let patch = update.zip(self.capture.allow_patch.as_deref());
         let Ok(mut frame) =
             tree.image(root, &node.layers, spare, self.preferred_120, cursor, patch)
