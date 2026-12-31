@@ -152,7 +152,7 @@ fn run() -> Result<ControlResponse, String> {
                 return Err("Expected app-run --catalog heaven-4.0 INSTALL_DIRECTORY".into());
             };
             game_session::GameSession::prepare_catalog(key, folder.as_ref(), || true, |_| {})
-                .and_then(|app| app.start())
+                .and_then(|app| app.start(false))
         } else {
             let app = application_args(&local_args[1..])?;
             let data = game_session::windows_payload::assets::select(

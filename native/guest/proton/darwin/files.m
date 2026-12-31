@@ -69,10 +69,18 @@ static BOOL stable(NSString *path, NSDictionary *stamp) {
            safe(st, [stamp[@"mode"] unsignedShortValue]) && [stamp isEqual:token(st)];
 }
 
-static NSString *hashFile(int fd, Session *s, NSMutableData *copy) {
+void cwPanelStep(Session *s, unsigned step) {
+    if (s->panel && !writeJSON(STDOUT_FILENO, @{@"cw_phase":@(step)}))
+        s->panel = NO;
+}
+
+static NSString *hashFile(int fd, Session *s, NSMutableData *copy, uint64_t diskSize) {
     NSMutableData *data = [NSMutableData dataWithLength:2*MIB];
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
+    uint64_t readBytes = 0;
+    unsigned decile = 0;
+    if (diskSize) cwPanelStep(s, CW_DISK_FIRST);
     for (;;) {
         if (cancelled(s)) return nil;
         ssize_t n = read(fd, data.mutableBytes, data.length);
@@ -80,6 +88,14 @@ static NSString *hashFile(int fd, Session *s, NSMutableData *copy) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return nil;
         CC_SHA256_Update(&ctx, data.bytes, (CC_LONG)n);
+        if (diskSize && s->panel) {
+            readBytes += (uint64_t)n;
+            unsigned step = (unsigned)(readBytes / (diskSize / 10 + 1));
+            if (step > decile && step < 10) {
+                cwPanelStep(s, CW_DISK_FIRST + step);
+                decile = step;
+            }
+        }
         if (copy) [copy appendBytes:data.bytes length:(NSUInteger)n];
     }
     unsigned char sha[CC_SHA256_DIGEST_LENGTH];
@@ -103,7 +119,8 @@ static BOOL checkFile(NSString *kit, NSString *name, Session *s, NSDictionary *e
         NSDictionary *stamp = token(st);
         // Only the original, full-hashed APFS object qualifies. A fresh clone,
         // restored file or remount with a different device ID takes the slow path.
-        ok = ((isBase && [stamp isEqual:snapshot]) || [hashFile(fd, s, data) isEqual:entry[@"sha256"]]) &&
+        ok = ((isBase && [stamp isEqual:snapshot]) ||
+              [hashFile(fd, s, data, isBase ? (uint64_t)st.st_size : 0) isEqual:entry[@"sha256"]]) &&
             stable(p, stamp);
         if (ok) stamps[name] = stamp;
     }

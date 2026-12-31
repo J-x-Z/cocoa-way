@@ -22,8 +22,13 @@ typedef struct {
     size_t mappedCount;
     const char *digest;
     pid_t parent;
-    BOOL spawned, reaped, forced;
+    BOOL spawned, reaped, forced, panel;
 } Session;
+
+// Panel-only progress, never used to accept a run. 1..10 are disk deciles.
+enum { CW_VALIDATE = 0, CW_DISK_FIRST = 1, CW_STAGE = 11, CW_PROVIDER = 12,
+       CW_BOOT = 13, CW_ACTIVE = 14, CW_CLOSING = 15 };
+void cwPanelStep(Session *s, unsigned step);
 
 extern volatile sig_atomic_t interrupted;
 int cancelled(Session *s);

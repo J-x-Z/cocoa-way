@@ -67,7 +67,7 @@ pub(crate) enum Played {
 }
 
 const BAD: &str = "The game preview receipt did not match the launch.";
-const LIMIT: u64 = 64 * 1024;
+pub(crate) const LIMIT: u64 = 64 * 1024;
 
 pub(crate) const NO_DISPLAY_TIMES: &str =
     "No display timestamps were reported. Keep the game window visible on one display and retry.";
@@ -167,7 +167,7 @@ impl GameSession {
     pub(crate) fn spawn(game: Game, qa: bool, command: Command, input: Stdio) -> io::Result<(Self, ChildStdout)> {
         let exe = std::env::current_exe()?;
         let lease = PreviewLease::acquire(exe.parent().ok_or_else(|| io::Error::other(BAD))?)?;
-        Self::spawn_leased(lease, game, qa, command, input, None)
+        Self::spawn_leased(lease, game, qa, command, input, None, false)
     }
 
     fn spawn_leased(
@@ -177,9 +177,13 @@ impl GameSession {
         mut command: Command,
         input: Stdio,
         payload: Option<windows_payload::Package>,
+        panel_stages: bool,
     ) -> io::Result<(Self, ChildStdout)> {
-        let mut child = command.env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        command.env_clear().env("PATH", "/usr/bin:/bin");
+        if panel_stages {
+            command.env("CW_PANEL_STAGES", "1");
+        }
+        let mut child = command
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

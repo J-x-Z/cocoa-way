@@ -221,7 +221,10 @@ static int monitor(Session *s, pid_t child, int out, int serial, BOOL provider, 
         uint64_t now = ticks();
         if (!reason) {
             reason = cancelled(s);
+            uint8_t previous = j->phase;
             if (!reason && !cw_phase_read(j, now, &deadline)) reason = 125;
+            if (!reason && j->phase != previous)
+                cwPanelStep(s, j->phase == 1 ? CW_ACTIVE : CW_CLOSING);
             if (!reason && now >= deadline) reason = 124;
             if (!reason && !limits(s, out, serial, provider)) reason = 125;
         }

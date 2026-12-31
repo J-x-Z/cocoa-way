@@ -97,6 +97,7 @@ static int launch(Session *s, NSString *kit, NSString *dir, NSDictionary *manife
     for (NSString *path in @[CW_JOIN(dir, @"tmp"), build, evidence, images, trial])
         if (!privateDirectory(path, YES)) return 3;
     if (cancelled(s) || !unchanged(kit, stamps)) return 3;
+    cwPanelStep(s, CW_PROVIDER);
     int provider = supervise(s, rt, dir, YES);
     end[@"provider_status"] = @(provider);
     BOOL passed = !provider && s->reaped && CWProvider(readLog(CW_JOIN(dir, @"provider.log")));
@@ -107,6 +108,7 @@ static int launch(Session *s, NSString *kit, NSString *dir, NSDictionary *manife
     BOOL ready = cloneDisk(s, disk, CW_JOIN(kit, CW_DISK), dir, CW_JOIN(trial, @"clone.json"), &clone);
     int result = 3;
     if (ready && !cancelled(s) && unchanged(kit, stamps)) {
+        cwPanelStep(s, CW_BOOT);
         int status = supervise(s, rt, dir, NO);
         end[@"host_status"] = @(status);
         end[@"owned_child_reaped"] = CW_BOOL(s->reaped);
@@ -144,6 +146,7 @@ static int panelFinish(NSMutableDictionary *end,int rc) {
 
 static int session(Session *s, NSString *kit, NSDictionary *begin, NSMutableDictionary *end) {
     NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
+    cwPanelStep(s, CW_VALIDATE);
     NSDictionary *manifest = preflight(kit, s, NO, stamps);
     if (!manifest || cancelled(s)) return 3;
     NSString *state = CW_JOIN(kit.stringByDeletingLastPathComponent, @"state");
@@ -159,6 +162,7 @@ static int session(Session *s, NSString *kit, NSDictionary *begin, NSMutableDict
     if (s->available <= CW_RESERVE + CW_GROWTH) return 7;
     if (!privateDirectory(runs, NO) ||
         !privateDirectory(dir, YES) || !recordJSON(CW_JOIN(dir, @"begin.json"), begin)) return 3;
+    cwPanelStep(s, CW_STAGE);
     BOOL staged=borrow(kit,s,manifest,stamps);
     if (s->mappedCount) closeInputs(s);
     int result=staged ? launch(s,kit,dir,manifest,stamps,end) : 3;
@@ -201,6 +205,8 @@ int main(int argc, char **argv) {
         if (nullfd != STDIN_FILENO) close(nullfd);
         Session s = {.payload=payload, .digest=run ? argv[3] : NULL, .lease=-1, .base=-1, .parent=getppid()};
         NSString *kit = kitDirectory();
+        const char *panel = run ? getenv("CW_PANEL_STAGES") : NULL;
+        s.panel = panel && !strcmp(panel, "1");
         NSMutableDictionary *info = [@{@"id":@"local-app", @"schema":@1, @"profile":@READY_PROFILE, @"route":@READY_ROUTE, @"engine":CW_DX12 ? @"dx12" : @"dx11",
             @"diagnostic":@YES, @"kit_sha256":@CW_SEAL} mutableCopy];
         int result;

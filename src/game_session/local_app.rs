@@ -275,7 +275,7 @@ pub(crate) struct PreparedLocal {
 }
 
 impl PreparedLocal {
-    pub(crate) fn start(self) -> io::Result<(GameSession, ChildStdout)> {
+    pub(crate) fn start(self, panel_stages: bool) -> io::Result<(GameSession, ChildStdout)> {
         let (mut session, stream) = GameSession::spawn_leased(
             self.lease,
             Game::LocalApp(self.dx12),
@@ -283,6 +283,7 @@ impl PreparedLocal {
             self.command,
             self.input,
             Some(self.package),
+            panel_stages,
         )?;
         session.local = Some((self.route, self.runtime));
         Ok((session, stream))
@@ -299,7 +300,7 @@ impl GameSession {
         argv: &[String],
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
     ) -> io::Result<(Self, ChildStdout)> {
-        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true, |_| {})?.start()
+        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true, |_| {})?.start(false)
     }
 
     pub(crate) fn prepare_local_mode(

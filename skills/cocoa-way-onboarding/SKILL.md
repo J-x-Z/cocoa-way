@@ -50,6 +50,12 @@ For repeated x64 runs the owner may opt to keep one selection and its
 arguments in memory until quit. **Review last selection** still needs
 approval. If the files changed, select them anew. **Forget** clears the
 draft. Never ask for its contents or try to reuse it through MCP.
+For a live x64 session, check the machine inventory's matching
+`local_dx11_session` or `local_dx12_session`. An active controller is not
+necessarily rendering. `phase: checking_base` with `base_percent` means
+the controller is validating a disk copy, not waiting for game input.
+`phase: running` requires a window and a completed graphics fence, not
+proof of physical presentation. Older kits may omit the phase.
 The local CLI launch form is
 `cocoa-wayctl app-run [--session] dx11|dx12 EXE` with `--asset RELATIVE_FILE`
 or `--asset-dir SUBFOLDER` under the EXE's directory, then `--` before

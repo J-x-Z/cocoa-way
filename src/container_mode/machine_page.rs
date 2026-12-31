@@ -417,7 +417,7 @@ impl Cards<'_> {
     }
 
     fn local_app_preview(&mut self, view: &machines::View, enabled: bool) {
-        use machines::{LocalPhase, LocalTarget, Preview};
+        use machines::{AppStage, LocalPhase, LocalTarget, Preview};
         let body = self.preview_card(
             app_text("Windows apps & games", "Windows 应用与游戏"),
             "gamecontroller.fill",
@@ -454,7 +454,29 @@ impl Cards<'_> {
                     progress = format!("{stage} · {percent}%");
                     progress.as_str()
                 }
-                LocalPhase::Running(_) => app_text("Running", "运行中"),
+                LocalPhase::Controller(_, Some(AppStage::Validate)) => {
+                    app_text("Checking the runtime…", "正在校验运行库…")
+                }
+                LocalPhase::Controller(_, Some(AppStage::Disk(p))) => {
+                    let stage = app_text("Verifying the base disk", "正在校验基础镜像");
+                    progress = format!("{stage} · {p}%");
+                    &progress
+                }
+                LocalPhase::Controller(_, Some(AppStage::Stage)) => {
+                    app_text("Preparing read-only files…", "正在准备只读文件…")
+                }
+                LocalPhase::Controller(_, Some(AppStage::Provider)) => {
+                    app_text("Checking graphics…", "正在检查图形后端…")
+                }
+                LocalPhase::Controller(_, Some(AppStage::Boot)) => {
+                    app_text("Starting the guest and app…", "正在启动虚拟机和应用…")
+                }
+                LocalPhase::Controller(_, Some(AppStage::Active)) => app_text("Running", "运行中"),
+                LocalPhase::Controller(_, Some(AppStage::Closing)) => {
+                    app_text("Closing and cleaning up…", "正在退出并清理…")
+                }
+                // Older controllers do not distinguish validation from execution.
+                LocalPhase::Controller(_, None) => app_text("Starting or running…", "启动或运行中…"),
                 LocalPhase::Stopping => {
                     app_text("Stopping… Waiting for cleanup.", "正在停止，等待清理完成…")
                 }
@@ -466,11 +488,11 @@ impl Cards<'_> {
             self.label(&body, &format!("{api} · {kind} · {label}"), TextStyle::Body);
             if !matches!(phase, LocalPhase::Stopped) {
                 self.label(&body, limits, TextStyle::Caption);
-                if let LocalPhase::Preparing(token, _) | LocalPhase::Running(token) = phase
+                if let LocalPhase::Preparing(token, _) | LocalPhase::Controller(token, _) = phase
                     && !token.cancelled()
                 {
                     if matches!(target, LocalTarget::X64(mode) if mode.continuous)
-                        && matches!(phase, LocalPhase::Running(_))
+                        && matches!(phase, LocalPhase::Controller(_, None | Some(AppStage::Active)))
                     {
                         let hint = app_text(
                             "Press F8 when prompted in the game title bar. Check the title for confirmation. Esc or loss of focus releases the pointer.",

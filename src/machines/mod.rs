@@ -1,6 +1,7 @@
 //! Virtual machines are independent of Apple Container and Wayland.
 //! AppKit only ever reads snapshots. One background owner serializes catalog
 //! transactions, child lifecycle and replies; no disk or helper polling at idle.
+mod app_stage;
 mod guest_catalog;
 mod library;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use crate::game_preview::{FteKit, ProtonKit};
 use crate::game_session::windows_payload::PackProgress;
 use crate::game_session::{Game, GameSession, GameStats, Played, libre::LibreStats};
 use crate::messages::CompositorMessage;
+pub(crate) use app_stage::AppStage;
 pub(crate) use guest_catalog::GuestCatalog;
 use library::Library;
 pub(crate) use library::architecture;
@@ -330,7 +332,7 @@ fn take_finished<T>(
 #[derive(Clone, Debug)]
 pub(crate) enum LocalPhase {
     Preparing(Arc<PreviewToken>, Option<PackProgress>),
-    Running(Arc<PreviewToken>),
+    Controller(Arc<PreviewToken>, Option<AppStage>),
     Stopping,
     Stopped,
 }
@@ -481,11 +483,22 @@ impl View {
 
     fn begin_local(&mut self, target: LocalTarget, token: Arc<PreviewToken>) {
         self.local_app_error = None;
-        self.local_run = Some((target, LocalPhase::Running(token)));
+        self.local_run = Some((target, LocalPhase::Controller(token, None)));
         match target {
             LocalTarget::X64(mode) => self.begin_preview(Game::LocalApp(mode.dx12)),
             LocalTarget::Heaven => self.heaven = Some(Preview::Active),
         }
+    }
+
+    fn update_local_stage(&mut self, token: &Arc<PreviewToken>, next: AppStage) -> bool {
+        let Some((_, LocalPhase::Controller(current, stage))) = &mut self.local_run else {
+            return false;
+        };
+        if !Arc::ptr_eq(token, current) || stage.is_some_and(|old| old >= next) {
+            return false;
+        }
+        *stage = Some(next);
+        true
     }
 
     fn begin_preview(&mut self, game: Game) {
@@ -516,7 +529,7 @@ impl View {
     }
 
     fn stop_local(&mut self, token: &Arc<PreviewToken>, cancel: impl FnOnce() -> io::Result<()>) {
-        let Some((mode, LocalPhase::Running(current))) = &self.local_run else {
+        let Some((mode, LocalPhase::Controller(current, _))) = &self.local_run else {
             return;
         };
         if !Arc::ptr_eq(current, token) {
@@ -533,7 +546,7 @@ impl View {
     }
 
     fn finish_preview(&mut self, result: io::Result<Played>) {
-        if let Some((target, LocalPhase::Running(_) | LocalPhase::Stopping)) = self.local_run {
+        if let Some((target, LocalPhase::Controller(..) | LocalPhase::Stopping)) = self.local_run {
             let mode = target.mode();
             let slot = match target {
                 LocalTarget::X64(_) => &mut self.local_apps[usize::from(mode.dx12)],
@@ -690,10 +703,16 @@ impl View {
                     if let Some((LocalTarget::X64(current), phase)) = &self.local_run
                         && *current == mode
                     {
+                        if let LocalPhase::Controller(_, Some(step)) = phase {
+                            state["phase"] = json!(step.name());
+                            if let AppStage::Disk(percent) = step {
+                                state["base_percent"] = json!(percent);
+                            }
+                        }
                         state["state"] = json!(match phase {
                             LocalPhase::Preparing(token, _) if token.cancelled() => "stopping",
                             LocalPhase::Preparing(..) => "preparing",
-                            LocalPhase::Running(_) => "active",
+                            LocalPhase::Controller(..) => "active",
                             LocalPhase::Stopping => "stopping",
                             LocalPhase::Stopped => "stopped",
                         });
@@ -841,6 +860,7 @@ pub(crate) enum AppLibrary {
 
 enum Message {
     AppLibrary(AppLibrary),
+    AppStage(Arc<PreviewToken>, AppStage),
     PreviewFinished(Arc<PreviewToken>, io::Result<Vec<u8>>),
     StopLocal(Arc<PreviewToken>),
     Action(Request),
@@ -1146,7 +1166,7 @@ impl Owner {
                     return Ok(());
                 }
                 let started = prepared?
-                    .start()
+                    .start(true)
                     .map_err(|error| invalid(app.start_failure(&error)))?;
                 (token.clone(), started)
             }
@@ -1164,7 +1184,13 @@ impl Owner {
         std::thread::Builder::new()
             .name("cw-game".into())
             .spawn(move || {
-                let result = GameSession::collect(output);
+                let result = if matches!(game, Game::LocalApp(_)) {
+                    app_stage::collect(output, |step| {
+                        let _ = sender.send(Message::AppStage(reader_token.clone(), step));
+                    })
+                } else {
+                    GameSession::collect(output)
+                };
                 let _ = sender.send(Message::PreviewFinished(reader_token, result));
             })
             .map_err(|error| match game {
@@ -1426,6 +1452,11 @@ impl Owner {
                         continue;
                     }
                     self.view.stop_local(&token, || session.cancel_local());
+                }
+                Some(Message::AppStage(token, step)) => {
+                    if !self.view.update_local_stage(&token, step) {
+                        continue;
+                    }
                 }
                 Some(Message::PreviewFinished(token, output)) => {
                     let Some(session) = take_finished(&mut self.preview, &token) else {

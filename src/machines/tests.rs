@@ -213,6 +213,14 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     let mut owned = Some((current.clone(), ()));
     view.begin_local(LocalTarget::X64(mode), current.clone());
     assert!(take_finished(&mut owned, &old).is_none());
+    assert!(!view.update_local_stage(&old, AppStage::Active));
+    assert!(view.update_local_stage(&current, AppStage::Disk(30)));
+    assert!(!view.update_local_stage(&current, AppStage::Disk(10)));
+    assert_eq!(view.summary(true)[key]["phase"], "checking_base");
+    assert_eq!(view.summary(true)[key]["base_percent"], 30);
+    assert!(view.update_local_stage(&current, AppStage::Active));
+    assert_eq!(view.summary(true)[key]["phase"], "running");
+    assert!(view.summary(true)[key].get("base_percent").is_none());
     view.stop_local(&old, || panic!("an old button reached a later session"));
     view.stop_local(&current, || Err(io::Error::other("/private/app.exe")));
     assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_STOP_FAILED));
@@ -221,6 +229,7 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     view.stop_local(&current, || panic!("duplicate stop"));
     assert!(view.local_app_error.is_none() && view.needs_quit_confirmation());
     assert!(!view.can_pick_app(mode));
+    assert!(!view.update_local_stage(&current, AppStage::Closing));
     assert_eq!(view.summary(true)[key]["state"], "stopping");
     assert!(take_finished(&mut owned, &current).is_some());
     assert!(take_finished(&mut owned, &current).is_none());
