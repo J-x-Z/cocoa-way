@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 sys.dont_write_bytecode = True
@@ -36,6 +38,10 @@ FRAMEWORKS = "@executable_path/../Frameworks"
 SOURCE_CLIENT = "f53fd1a557f8bbdccce9e270caf2757050d670edef71798d89b2ca9bcd727e41"
 SIGNED_CLIENT = "d9a5a5f1d45699de37208937fe557914f973f4b39363784dfe928f2574a9c02c"
 SOURCE_TPM = "7a73a74e09199ea4604de8985700e05fd3fe1c8adf2ba47895b9a492935af90d"
+# git archive --format=tar --prefix=src/ e505c35acb14c782d678617199ea2156289d93dd
+BRIDGE_ARCHIVE_SHA = "db839d4e7abb2ee0ae6ec1edfa1e3df86fc2a82e767ea9159e8996878ae09a36"
+BRIDGE_ARCHIVE_BYTES = 29276160
+BRIDGE_EPOCH = 1798286796
 # Independent build identities, not a new session profile. The two Frameworks
 # directories have different consumers and must never be merged.
 SOURCE_VMM = {
@@ -378,11 +384,75 @@ def assemble(args):
     print("source-built offline host (not boot-authorized):", out / "host")
 
 
-def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
+def read_bridge_archive(paths, w, path):
+    # Accept an explicit, owner-supplied file on the project volume. Never
+    # search for an archive, infer trust from its name or reopen it for tar.
+    w.require(path.is_absolute() and ".." not in path.parts, "expected an absolute BridgeVM tar path")
+    device = ROOT.stat().st_dev
+    paths.owned(path.parent, device)
+    before = paths.owned(path, device, directory=False)
+    w.require(before.st_size == BRIDGE_ARCHIVE_BYTES, "wrong BridgeVM archive size")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | w.NOFOLLOW), "rb") as source:
+        opened = os.fstat(source.fileno())
+        w.require(os.path.samestat(before, opened) and stat.S_ISREG(opened.st_mode), "replaced BridgeVM archive")
+        data = source.read(BRIDGE_ARCHIVE_BYTES + 1)
+        w.require(w.stamp(before) == w.stamp(os.fstat(source.fileno()))
+                  == w.stamp(paths.owned(path, device, directory=False)), "BridgeVM archive changed")
+    w.require(len(data) == BRIDGE_ARCHIVE_BYTES and sha256(data).hexdigest() == BRIDGE_ARCHIVE_SHA,
+              "unexpected BridgeVM source archive")
+    return data
+
+
+def bridge_members(w, archive):
+    entries = archive.getmembers()
+    w.require(len(entries) == 2833 and archive.pax_headers == {"comment": w.REV}
+              and entries[0].name == "src" and entries[0].isdir(), "unexpected BridgeVM archive revision or root")
+    directories, seen = {""}, set()
+    for entry in entries:
+        name = entry.name
+        parts = name.split("/")
+        w.require(parts[0] == "src" and all(p.casefold() not in ("", ".", "..", ".git") for p in parts)
+                  and not any(c in name for c in "\\:\r\n\0") and name.casefold() not in seen
+                  and name.rpartition("/")[0] in directories, "invalid BridgeVM archive path")
+        seen.add(name.casefold())
+        w.require(entry.mtime == BRIDGE_EPOCH and not entry.linkname and not entry.issparse()
+                  and entry.pax_headers == archive.pax_headers, "invalid BridgeVM member metadata")
+        if entry.type == tarfile.DIRTYPE:
+            w.require(entry.size == 0 and entry.mode == 0o775, "invalid BridgeVM directory")
+            directories.add(name)
+        else:
+            w.require(entry.type == tarfile.REGTYPE and entry.mode in (0o664, 0o775)
+                      and 0 <= entry.size <= BRIDGE_ARCHIVE_BYTES, "invalid BridgeVM file")
+    return entries
+
+
+def unpack_bridge(w, data, work):
+    # Validate the whole tree before creating src/. Do not restore archive
+    # ownership, group write bits or links, or pass it to a second tar parser.
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        entries = bridge_members(w, archive)
+        for entry in entries:
+            dest = work / entry.name
+            if entry.isdir():
+                dest.mkdir(mode=0o700)
+            else:
+                with archive.extractfile(entry) as source, dest.open("xb") as out:
+                    shutil.copyfileobj(source, out)
+                    w.require(out.tell() == entry.size, "short BridgeVM archive member")
+                    os.fchmod(out.fileno(), 0o700 if entry.mode & 0o100 else 0o600)
+        for entry in reversed(entries):
+            os.utime(work / entry.name, (BRIDGE_EPOCH, BRIDGE_EPOCH), follow_symlinks=False)
+
+
+def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None, bridge_archive=None):
     paths, w, h, pins = inputs
     w.external_volume()
     reserve(w.TARGET, SCRATCH)
-    paths.reference(w.BRIDGE, w.REV)
+    if bridge_archive is None:
+        paths.reference(w.BRIDGE, w.REV)
+    else:
+        w.require(start_gate and rebuilt_tpm is not None and bundle is None,
+                  "BridgeVM source archives require the start-gated source build")
     paths.target_directory(renderer.parent)
     if rebuilt_tpm is None:
         paths.target_directory(bundle)
@@ -399,6 +469,8 @@ def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
     scratch = paths.target_directory(w.TARGET / "tmp", create=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="winarm-cwnc-") as name:
         work = Path(name)
+        if bridge_archive is not None:
+            unpack_bridge(w, read_bridge_archive(paths, w, bridge_archive), work)
         env = environment(paths, w, work, start_gate)
         sandbox = paths.sandbox(work)
         # Bypass xcrun shims: their cache is outside the sealed build directory.
@@ -426,10 +498,14 @@ def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
         check_link(run, otool, lib / VIRGL, helper=False)
         (lib / "libvirglrenderer.dylib").symlink_to(VIRGL)
 
-        src, archive = work / "src", work / "src.tar"
-        env["SOURCE_DATE_EPOCH"] = run(git, "log", "-1", "--format=%ct", w.REV, cwd=w.BRIDGE)
-        run(git, "archive", "--prefix=src/", "-o", archive, w.REV, cwd=w.BRIDGE)
-        run("/usr/bin/tar", "-xf", archive)
+        src = work / "src"
+        if bridge_archive is None:
+            archive = work / "src.tar"
+            env["SOURCE_DATE_EPOCH"] = run(git, "log", "-1", "--format=%ct", w.REV, cwd=w.BRIDGE)
+            run(git, "archive", "--prefix=src/", "-o", archive, w.REV, cwd=w.BRIDGE)
+            run("/usr/bin/tar", "-xf", archive)
+        else:
+            env["SOURCE_DATE_EPOCH"] = str(BRIDGE_EPOCH)
         crate = src / "crates/bridgevm-hvf"
         for path, pin in pins.items():
             local = work / path.name
@@ -471,6 +547,8 @@ def build(inputs, bundle, renderer, start_gate, rebuilt_tpm=None):
                       and "LC_RPATH" not in run(otool, "-l", staged_tpm), "unexpected TPM dependencies")
         h["sign"](exe)
         digest = h["digest"](exe)
+        if bridge_archive is not None:
+            w.require(digest == SOURCE_VMM[w.HELPER], "unexpected source-built CWNC helper")
         reserve(w.TARGET)
         destination = Path(tempfile.mkdtemp(dir=w.TARGET, prefix="winarm-cwnc-")) / "Contents"
         stage.rename(destination)
@@ -483,6 +561,8 @@ def main():
     parser.add_argument("--neptune-close", type=Path, metavar="LIBVIRGL", help="pinned arm64 renderer under target/")
     parser.add_argument("--rebuilt-tpm", type=Path, metavar="LIBTPMS",
                         help="offline build with source-built TPM and raw virgl client instead of a donor")
+    parser.add_argument("--bridge-archive", type=Path, metavar="SOURCE_TAR",
+                        help="pinned BridgeVM git archive instead of a checkout; only with --rebuilt-tpm")
     parser.add_argument("--start-gate", action="store_true", help="require PROBE/READY before allocation")
     parser.add_argument("--check-sources", action="store_true", help="check repository sources only; no build")
     parser.add_argument("--build-host", type=Path, metavar="NEW_CMAKE_BUILD",
@@ -499,6 +579,9 @@ def main():
     args = parser.parse_args()
     renderer = (args.build_host, args.virgl, args.cw12, args.dxmt, args.aether_sdk)
     assembly = (args.assemble_host, args.contents, args.moltenvk, args.output)
+    if args.bridge_archive is not None and (any(renderer) or any(assembly) or args.check_sources
+            or args.bundle or not args.start_gate or not args.rebuilt_tpm or not args.neptune_close):
+        parser.error("--bridge-archive requires --start-gate --rebuilt-tpm --neptune-close only")
     if any(renderer):
         if (not all(renderer) or not args.moltenvk or not args.start_gate or args.bundle or args.neptune_close
                 or args.rebuilt_tpm or args.check_sources or args.assemble_host or args.contents or args.output):
@@ -529,8 +612,9 @@ def main():
             print(f"portable CWNC sources OK: {len(inputs[3])} pinned inputs")
         else:
             os.umask(0o077)
-            build(inputs, args.bundle, args.neptune_close, args.start_gate, args.rebuilt_tpm)
-    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as error:
+            build(inputs, args.bundle, args.neptune_close, args.start_gate, args.rebuilt_tpm,
+                  bridge_archive=args.bridge_archive)
+    except (OSError, ValueError, KeyError, ImportError, tarfile.TarError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 
