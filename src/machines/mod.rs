@@ -1631,6 +1631,7 @@ pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local .exe and regular da
 pub(crate) const LOCAL_APP_DATA: &str = "Choose data files or nonempty data subfolders under the .exe folder. Up to 2,047 distinct files, ASCII names only. No links, programs or runtime overrides.";
 pub(crate) const LOCAL_APP_SIZE: &str = "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB.";
 pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
+pub(crate) const LOCAL_APP_GODOT_DX12: &str = "Choose x64 DX12 and remove conflicting graphics arguments, or select the pack without a driver.";
 pub(crate) const LOCAL_APP_PACK: &str = "Choose a single Godot pack or enter --main-pack manually, not both.";
 pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
     "The selected DirectX runtime is no longer available. Refresh the Machines page.";
@@ -1926,7 +1927,7 @@ pub(crate) struct SelectedApp {
     // Keep the EXE open, not thousands of data descriptors. Check these stamps
     // both on reopen before launch and against the packer's own descriptors.
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
-    godot_pack: Option<String>,
+    godot_pack: Option<GodotPack>,
     argv: Vec<String>,
 }
 
@@ -1937,7 +1938,7 @@ pub(crate) struct AppReview {
     path: PathBuf,
     stamp: std::fs::Metadata,
     assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
-    godot_pack: Option<String>,
+    godot_pack: Option<GodotPack>,
     argv: Vec<String>,
     pub(crate) mode: LocalMode,
 }
@@ -1972,19 +1973,40 @@ pub(crate) enum AppDataIssue {
     Scratch,
 }
 
+#[derive(Clone)]
+struct GodotPack {
+    name: String,
+    can_request_dx12: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GodotArgs {
+    Manual,
+    Pack,
+    PackDx12,
+}
+
 // Advisory only. PCK also names unrelated audio containers. Read just the header
 // from an already selected file on the review worker, never from a new path.
-fn godot_data(name: &Path, picked: &PickedFile) -> bool {
+fn godot_data(name: &Path, picked: &PickedFile) -> Option<GodotPack> {
     use std::os::unix::fs::FileExt;
     if name.components().count() != 1
         || !name.extension().is_some_and(|s| s.eq_ignore_ascii_case("pck"))
         || picked.original.len() < 88
     {
-        return false;
+        return None;
     }
-    let mut header = [0; 12];
-    picked.file.read_exact_at(&mut header, 0).is_ok()
-        && matches!(&header, [b'G', b'D', b'P', b'C', 1..=4, 0, 0, 0, 2..=4, 0, 0, 0])
+    let mut header = [0; 16];
+    picked.file.read_exact_at(&mut header, 0).ok()?;
+    if !matches!(&header[..12], [b'G', b'D', b'P', b'C', 1..=4, 0, 0, 0, 2..=4, 0, 0, 0]) {
+        return None;
+    }
+    Some(GodotPack {
+        name: name.to_str()?.to_owned(),
+        // Only offer a driver hint for a 4.3+ pack. A custom export can
+        // omit the D3D12 backend, so do not infer support or select it.
+        can_request_dx12: header[8] == 4 && header[12] >= 3 && header[13..] == [0, 0, 0],
+    })
 }
 
 impl SelectedApp {
@@ -2034,7 +2056,17 @@ impl SelectedApp {
         {
             return None;
         }
-        self.godot_pack.as_deref()
+        self.godot_pack.as_ref().map(|pack| pack.name.as_str())
+    }
+
+    pub(crate) fn godot_dx12_available(&self, text: &str) -> bool {
+        self.godot_pack.as_ref().is_some_and(|pack| pack.can_request_dx12)
+            && self.godot_pack(text).is_some()
+            && !text.lines().take_while(|s| !matches!(*s, "--" | "++")).any(|arg| {
+                let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+                matches!(key, "--rendering-driver" | "--display-driver" | "--headless")
+                    || matches!(arg, "gl_compatibility" | "--rendering-method=gl_compatibility")
+            })
     }
 
     pub(crate) fn total_bytes(&self) -> u64 {
@@ -2101,8 +2133,8 @@ impl SelectedApp {
             if !allowed_asset_mode(name, picked.original.mode()) {
                 return Err(Data(Issue::blocked(name)));
             }
-            if packs.len() < 2 && godot_data(name, &picked) {
-                packs.push(name);
+            if packs.len() < 2 {
+                packs.extend(godot_data(name, &picked));
             }
             if !selected.matches(name, &picked.original) || !picked.held_unchanged() {
                 return Err(Data(Issue::Changed));
@@ -2122,21 +2154,30 @@ impl SelectedApp {
                 _ => AppDataIssue::Total,
             })?;
         Arc::make_mut(&mut self.assets).append(&mut batch);
-        self.godot_pack = match packs.as_slice() {
-            [name] => name.to_str().map(str::to_owned),
-            _ => None,
-        };
+        self.godot_pack = if packs.len() == 1 { packs.pop() } else { None };
         Ok(())
     }
 
-    pub(crate) fn approve_arguments(&mut self, text: &str, include_pack: bool) -> Result<(), &'static str> {
-        if !include_pack {
+    pub(crate) fn approve_arguments(
+        &mut self,
+        text: &str,
+        choice: GodotArgs,
+        mode: LocalMode,
+    ) -> Result<(), &'static str> {
+        if choice == GodotArgs::Manual {
             return self.set_arguments(text);
         }
-        let name = self.godot_pack(text).ok_or(LOCAL_APP_PACK)?;
-        // Preserve the exact resolved arguments in a reopened review, just like
-        // manually entered values. Always account for both new argument slots.
-        self.set_arguments(&format!("--main-pack\n{name}\n{text}"))
+        let name = self.godot_pack(text).filter(|_| !mode.x86).ok_or(LOCAL_APP_PACK)?;
+        let driver = if choice == GodotArgs::PackDx12 {
+            if !mode.dx12 || !self.godot_dx12_available(text) {
+                return Err(LOCAL_APP_GODOT_DX12);
+            }
+            "--rendering-driver\nd3d12\n"
+        } else {
+            ""
+        };
+        // Keep resolved arguments visible on reopen, before any user separator.
+        self.set_arguments(&format!("--main-pack\n{name}\n{driver}{text}"))
     }
 
     pub(crate) fn set_arguments(&mut self, text: &str) -> Result<(), &'static str> {

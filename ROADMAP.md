@@ -181,6 +181,10 @@ selecting another directory is not permission to run an arbitrary helper.
   `.pck` explicitly. The option appears for one recognizable pack and adds
   `--main-pack` and its name, not a second copy. The equivalent CLI suffix
   is `--asset Game.pck -- --main-pack Game.pck`. No pack is auto-selected.
+  If the Windows export supports [Godot 4.3+ Direct3D 12](https://godotengine.org/releases/4.3/),
+  choose x64 DX12 and the pack option marked **+ DX12** to also request
+  `--rendering-driver d3d12` before any game arguments. The pack header
+  cannot tell us which drivers a custom export includes.
   The guest is offline and session changes are discarded. Use the
   bundled `cocoa-wayctl --json app-preview` to check the local runtime and
   storage. `cocoa_way_app_preview` provides read-only guidance, not execution.

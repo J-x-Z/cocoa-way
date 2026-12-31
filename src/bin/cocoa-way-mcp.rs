@@ -1444,6 +1444,8 @@ mod tests {
         assert_eq!(optional["large_assets"]["host_directory_shared"], false);
         assert_eq!(optional["godot_pack"]["automatic"], false);
         assert_eq!(optional["godot_pack"]["cli_suffix"], "--asset Game.pck -- --main-pack Game.pck");
+        assert_eq!(optional["godot_pack"]["dx12_cli_suffix"],
+            "--asset Game.pck -- --main-pack Game.pck --rendering-driver d3d12");
         assert!(optional["session"]["dx11"]["launch"].is_null());
         assert_eq!(optional["session"]["dx12"]["launch"], "cocoa-wayctl app-run --session dx12 FILE.exe");
         assert_eq!(optional["session"]["dx12"]["direct_composition_single_opaque_root"], false);

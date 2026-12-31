@@ -63,11 +63,14 @@ arguments. Only explicitly selected subfolders include visible files
 recursively. The same limits apply in the CLI. Never select a whole installation.
 No files, paths or arguments go to MCP. No Mac folder is mounted.
 The guest executable is named `game.exe`. For x64 Godot games with a separate
-pack, select that trusted sibling file in Add Data and check Use Godot pack
+pack, select that trusted sibling file in Add Data and choose Use Godot pack
 when offered. This adds two literal arguments before any user separator;
 do not add them twice. CLI example after the EXE:
 `--asset Game.pck -- --main-pack Game.pck`. A matching header is only a hint,
-not a compatibility check. Embedded packs do not need this option.
+not a compatibility check. For a 4.3+ pack whose Windows export supports DX12,
+choose x64 DX12 and Use Godot pack + DX12. This adds `--rendering-driver d3d12`
+before the user separator. Do not duplicate it or override a required driver.
+Embedded packs do not need a pack option.
 Both modes run FEX and Proton in a temporary offline Linux VM, not Windows.
 Up to 8 GiB total; up to 64 large data files may use read-only snapshots.
 The rest, including the EXE and SDL, must fit in 512 MiB. There are no

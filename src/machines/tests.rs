@@ -433,6 +433,7 @@ fn local_app_review_keeps_stamps_not_open_files_or_an_approval() {
 
 #[test]
 fn local_app_offers_only_one_explicit_godot_pack_and_preserves_argument_boundaries() {
+    use GodotArgs::{Manual, Pack, PackDx12};
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
     fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
@@ -453,23 +454,42 @@ fn local_app_offers_only_one_explicit_godot_pack_and_preserves_argument_boundari
     let mut app = SelectedApp::open(exe).unwrap();
     app.add_assets(vec![audio, nested], vec![]).unwrap();
     assert_eq!(app.godot_pack(""), None);
-    assert_eq!(app.approve_arguments("", true), Err(LOCAL_APP_PACK));
+    assert_eq!(app.approve_arguments("", Pack, DX12_PREVIEW), Err(LOCAL_APP_PACK));
     app.add_assets(vec![data.clone()], vec![]).unwrap();
     assert_eq!(app.godot_pack(""), Some("Night Train.PCK"));
-    app.approve_arguments("--fullscreen", false).unwrap();
+    app.approve_arguments("--fullscreen", Manual, DX12_PREVIEW).unwrap();
     assert_eq!(app.argument_text(), "--fullscreen");
     for duplicate in ["--main-pack\nnight.pck", "--main-pack=other.pck"] {
-        assert_eq!(app.approve_arguments(duplicate, true), Err(LOCAL_APP_PACK));
+        assert_eq!(app.approve_arguments(duplicate, Pack, DX12_PREVIEW), Err(LOCAL_APP_PACK));
     }
-    assert_eq!(app.approve_arguments(&"x\n".repeat(63), true), Err(LOCAL_APP_ARGS));
+    assert_eq!(app.approve_arguments(&"x\n".repeat(63), Pack, DX12_PREVIEW), Err(LOCAL_APP_ARGS));
     assert_eq!(app.argument_text(), "--fullscreen");
-    app.approve_arguments("--\n--main-pack", true).unwrap();
+    assert_eq!(app.approve_arguments("", PackDx12, DX12_PREVIEW), Err(LOCAL_APP_GODOT_DX12));
+    app.approve_arguments("--\n--main-pack", Pack, DX12_PREVIEW).unwrap();
     assert_eq!(app.argv, ["--main-pack", "Night Train.PCK", "--", "--main-pack"]);
     let mut reopened = app.review(DX12_PREVIEW).reopen().unwrap();
     assert_eq!(reopened.godot_pack(&reopened.argument_text()), None);
     assert_eq!(reopened.godot_pack(""), Some("Night Train.PCK"));
     reopened.clear_assets();
     assert_eq!(reopened.godot_pack(""), None);
+    header[12] = 7;
+    let recent = root.join("Mission.pck");
+    fs::write(&recent, header).unwrap();
+    reopened.add_assets(vec![recent], vec![]).unwrap();
+    let dx11 = LocalMode { dx12: false, ..DX12_PREVIEW };
+    assert_eq!(reopened.approve_arguments("", PackDx12, dx11), Err(LOCAL_APP_GODOT_DX12));
+    for opt in ["--rendering-driver\nvulkan", "--rendering-driver=d3d12", "--headless",
+                "--display-driver\nheadless", "--rendering-method=gl_compatibility"] {
+        assert!(!reopened.godot_dx12_available(opt));
+        assert_eq!(reopened.approve_arguments(opt, PackDx12, DX12_PREVIEW), Err(LOCAL_APP_GODOT_DX12));
+    }
+    assert_eq!(reopened.approve_arguments(&"x\n".repeat(61), PackDx12, DX12_PREVIEW), Err(LOCAL_APP_ARGS));
+    assert_eq!(reopened.argv, app.argv);
+    let text = "--fullscreen\n++\n--rendering-driver\nother";
+    reopened.approve_arguments(text, PackDx12, DX12_PREVIEW).unwrap();
+    assert_eq!(reopened.argv, ["--main-pack", "Mission.pck", "--rendering-driver", "d3d12",
+        "--fullscreen", "++", "--rendering-driver", "other"]);
+    assert!(!reopened.godot_dx12_available(&reopened.argument_text()));
     app.add_assets(vec![next], vec![]).unwrap();
     assert_eq!(app.godot_pack(""), None);
     fs::write(data, b"new").unwrap();
