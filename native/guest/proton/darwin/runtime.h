@@ -11,12 +11,14 @@
 #define CW_DISK @"runtime/base.ext4"
 #define CW_SUMS @"runtime/guest-inputs/.build/" CW_NS @"/icd-inputs.sha256"
 #define CW_LOG_LIMIT (24*MIB)
-#define CW_RESERVE 322122547200ULL
+#define CW_HOME_RESERVE (32ULL << 30)
+#define CW_EXTERNAL_RESERVE (300ULL << 30)
 #define CW_GROWTH (120*MIB)
 #define CW_MAPPED_LIMIT 64
 
 typedef struct {
-    uint64_t available, peak;
+    uint64_t available, peak, reserve;
+    dev_t kitDevice;
     int lease, base, payload;
     int mapped[CW_MAPPED_LIMIT];
     size_t mappedCount;

@@ -8,17 +8,20 @@ description: Guide virtual machine, Apple Container, application and SSH/local W
 Keep setup local, reviewable, and reversible.
 
 If `cocoa_way_app_preview.library.paired_directory` is set, keep that
-directory beside Cocoa-Way.app on the original external APFS volume. The
-Developer Preview checks that one location when no folder was selected. A
+directory beside Cocoa-Way.app in the same installation folder. The
+Developer Preview checks that one location when no folder was selected.
+Use local writable APFS storage: a private folder in the owner's home
+directory (keep 32 GiB free) or on an external drive (keep 300 GiB free).
+Installation, VM disks and temporary application files need additional space. A
 matching entry is not a validation of the game or permission to launch it.
 
-For a matching offline application runtime on an external APFS drive, the
+For a matching offline application runtime on local APFS storage, the
 owner may select the runtime root in **Windows Apps** or run
 `cocoa-wayctl app-library use DIRECTORY`. This is not a game directory.
 To show this page, use `cocoa_way_open_panel` with `page: "windows-apps"`
 or `cocoa-wayctl open-panel windows-apps`. This does not install Windows,
 choose files or run a program. No previously registered VM is needed.
-No files are copied; reconnect that drive before use. To use the runtime
+No files are copied; keep that folder available during use. To use the runtime
 beside the app again choose Reset or `cocoa-wayctl app-library reset`.
 Reload and check `cocoa_way_app_preview` again. MCP cannot change this.
 A matching entry only identifies a candidate. When `library.storage` is

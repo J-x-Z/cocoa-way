@@ -45,7 +45,7 @@ html[lang=en] .zh,html:not([lang=en]) .en{display:none}
 <section id="setup">
 <h2><span>01</span>安装与首次打开</h2>
 <ol>
-<li><b>Apple Silicon · macOS 27 或更高版本。</b>解压 ZIP，打开 <b>Install Cocoa-Way</b>。选择可写、可执行的外置 APFS 磁盘上的个人文件夹。安装器会显示空间要求，包含本开发版保留的 300 GiB；大型应用的暂存和虚拟机磁盘还需额外空间。</li>
+<li><b>Apple Silicon · macOS 27 或更高版本。</b>解压 ZIP，打开 <b>Install Cocoa-Way</b>。选择个人主目录中的文件夹（例如 <code>~/Applications</code>），或外置 APFS 盘上的个人文件夹。目录须可写、允许执行且仅本人有写权限。安装器会显示所需的可用空间，已含内置盘 32 GiB 或外置盘 300 GiB 预留。大型应用的暂存和虚拟机磁盘需另留空间。</li>
 <li>安装完成后点<b>打开 Cocoa-Way</b>。没有空白窗口是正常的。在屏幕右上方点击菜单栏图标，确认标题为 <b>Cocoa-Way 3.0 Developer Preview</b>。已运行旧版时，请先保存工作并退出旧版。</li>
 <li>应用、<code>Cocoa-Way Runtime</code> 和工具盘请放在一起。不要只把应用拖入“应用程序”。安装包只供本地预览，使用临时签名，未公证。如被系统拦截，请先确认来源；无需关闭 Gatekeeper 或 SIP。</li>
 </ol>
@@ -66,7 +66,7 @@ html[lang=en] .zh,html:not([lang=en]) .en{display:none}
 <h2><span>03</span>创建和管理持久虚拟机</h2>
 <ol>
 <li>菜单栏 → <b>虚拟机</b> → <b>新建虚拟机</b>。第一次建议选择支持 ARM64 UEFI 的 Linux 安装映像。macOS 需要匹配的 IPSW。请选择与客体架构一致的镜像，x64 ISO 不是 ARM64 安装盘。</li>
-<li>在外置盘选择虚拟机存放位置，检查 CPU、内存和磁盘容量。需要联网时检查网络选项；共享 NAT 不是 VPN 绕行。点击“创建并启动”，按系统安装界面完成安装。只操作新建的虚拟磁盘。</li>
+<li>在预览版目录之外选择空间充足的存放位置，检查 CPU、内存和磁盘容量。需要联网时检查网络选项；共享 NAT 不是 VPN 绕行。点击“创建并启动”，按系统安装界面完成安装。只操作新建的虚拟磁盘。</li>
 <li>完成后从磁盘启动。可暂停、恢复、关机。正常关机并等待停止，再更改本机新建的 Linux 或 Windows 虚拟机的“更多 → 编辑 CPU 和内存”。导入、状态不明或 macOS 虚拟机不提供此操作。</li>
 </ol>
 <p><b>Windows 系统安装另有要求：</b>面板路径需要 Homebrew 的 QEMU 和匹配的 EDK2 固件。部分 Windows 11 介质需要当前配置不具备的 TPM 2.0 或安全启动。已装好的 Windows ARM64 可以在“更多”里选择诊断工具盘，执行 <code>Graphics.cmd</code> 查看适配器。本地游戏加速不等于 Windows 虚拟机安装了硬件驱动。</p>
@@ -84,7 +84,7 @@ cd "$HOME/.local/bin"
 <section id="recovery">
 <h2><span>05</span>恢复与已知问题</h2>
 <details open><summary>安装或启动失败</summary>
-<p>检查外置盘是否仍在原位置、空间及文件权限。首次搬移后会完整校验系统盘，慢速 USB 连接可能需要数分钟。请等待进度或点击取消，不要拔盘。找不到运行库时，在“Windows 应用与游戏”中恢复默认，或重新选择同版本运行库。</p></details>
+<p>检查运行库位置、磁盘空间和文件权限。首次搬移后会完整校验系统盘，慢速 USB 连接可能需要数分钟。请等待进度或点击取消，不要拔盘。找不到运行库时，在“Windows 应用与游戏”中恢复默认，或重新选择同版本运行库。</p></details>
 <details><summary>虚拟机已创建，安装界面却没有启动</summary>
 <p>先在已有记录里重试安装或改用其他安装盘。还没有注册机器时，编辑上次设置。不要重复创建、抹掉或覆盖磁盘。“从列表移除”不删除文件，“移到废纸篓”会移动整台机器。</p></details>
 <details><summary>有菜单但关卡卡住，或声音/输入异常</summary>
@@ -100,7 +100,7 @@ cd "$HOME/.local/bin"
 <section id="install">
 <h2><span>01</span>Install and open</h2>
 <ol>
-<li>Use <b>Apple Silicon and macOS 27 or later</b>. Extract the ZIP and open <b>Install Cocoa-Way</b>. Choose a personal folder on writable external APFS storage that permits executables. The installer shows the required space, including a 300 GiB development reserve. Allow extra space for VM disks and temporary game files.</li>
+<li>Use <b>Apple Silicon and macOS 27 or later</b>. Extract the ZIP and open <b>Install Cocoa-Way</b>. Choose a folder in your home directory (for example <code>~/Applications</code>) or on an external APFS drive. Use local, executable APFS storage where only you can write. The installer includes a free space reserve of 32 GiB internally or 300 GiB externally. Allow extra space for VM disks and temporary game files.</li>
 <li>Choose <b>Open Cocoa-Way</b>. No empty window should appear. Click the icon on the right of the Mac menu bar and check for <b>Cocoa-Way 3.0 Developer Preview</b>. Save your work and quit any older instance first.</li>
 <li>Keep the app, <code>Cocoa-Way Runtime</code> and tools disc together. Do not move just the app to Applications. This private build is ad hoc signed, not notarized. If blocked, check its origin. Do not disable system security.</li>
 </ol>
@@ -121,7 +121,7 @@ cd "$HOME/.local/bin"
 <h2><span>03</span>Manage a persistent machine</h2>
 <ol>
 <li>Choose <b>Virtual Machines → New Virtual Machine</b>. Start with an ARM64 UEFI Linux installer. Match your image to the guest architecture. A macOS guest needs a compatible restore IPSW.</li>
-<li>Choose storage on your external disk and review CPU, memory, disk and network settings. Shared NAT does not guarantee bypassing a VPN. Choose <b>Create &amp; Start</b>. Install only to the new virtual disk.</li>
+<li>Choose storage outside the preview folder and review CPU, memory, disk and network settings. Shared NAT does not guarantee bypassing a VPN. Choose <b>Create &amp; Start</b>. Install only to the new virtual disk.</li>
 <li>Boot from disk after setup. You can pause, resume and shut down. Once a locally created Linux or Windows VM has stopped cleanly, use <b>More → Edit CPU &amp; Memory</b>. The editor excludes imported, uncertain and macOS machines.</li>
 </ol>
 <p>Windows VM profiles require Homebrew QEMU and matching EDK2 firmware. Some Windows 11 media need TPM 2.0 or Secure Boot not provided here. For an installed ARM64 Windows guest, attach the included diagnostics disc from More and run <code>Graphics.cmd</code>. This does not install an accelerated driver.</p>
@@ -139,7 +139,7 @@ cd "$HOME/.local/bin"
 <section id="repair">
 <h2><span>05</span>Recovery and limitations</h2>
 <details open><summary>Startup or runtime is unavailable</summary>
-<p>Check disk space, permissions and that the external drive is still mounted. The first full disk check after moving a runtime can take minutes on slow USB. Let it finish or cancel it before disconnecting the drive. Restore Default or select the matching runtime under Windows Apps.</p></details>
+<p>Check free space, permissions and the runtime location. The first full disk check after moving a runtime can take minutes on slow USB. Let it finish or cancel it before disconnecting the drive. Restore Default or select the matching runtime under Windows Apps.</p></details>
 <details><summary>The installer did not boot</summary><p>Retry the existing entry or select another installer. Use Edit Last Setup if no machine was registered. Do not recreate or erase the disk. Remove from List keeps the bundle; Move to Trash moves it.</p></details>
 <details><summary>Level loading stalls, or input or sound is lost</summary><p>Use Stop App. A Godot 4.7.2 third-person D3D12 scene completed with a modified loading policy; the original parallel loader can still stall. Do not patch your games based on this test. Display rates include loading stalls. Check sound output and window focus; reconnect the gamepad.</p></details>
 <details><summary>Report or roll back</summary><p>Include macOS version, hardware, app architecture, selected API, failing step and message. Do not share account data, private paths, disks or game files. Logs are under <code>~/Library/Logs/Cocoa-Way</code>. Shut down and back up VMs first. Install alongside a previous build in another folder. Remove only the unwanted preview folder after ensuring it contains no personal machines.</p></details>

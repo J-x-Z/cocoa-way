@@ -181,14 +181,14 @@ fn app_exit_hint(end: &serde_json::Value) -> &'static str {
     }
 }
 
-fn check_session_space(end: &serde_json::Value) -> io::Result<()> {
+fn check_session_space(end: &serde_json::Value, floor: u64) -> io::Result<()> {
     let field = |k: &str| end[k].as_u64().ok_or_else(invalid);
     let start = field("volume_free_start_bytes")?;
     let low = field("volume_free_min_bytes")?;
     if start.checked_sub(low) != Some(field("whole_volume_growth_peak")?) {
         return Err(invalid());
     }
-    if !storage_available(start, 0) || low <= EXTERNAL_FLOOR {
+    if !storage_available(start, 0, floor) || low <= floor {
         return Err(io::Error::other(SPACE_REQUIRED));
     }
     Ok(())
@@ -212,6 +212,7 @@ fn invalid() -> io::Error {
 }
 
 const EXTERNAL_FLOOR: u64 = 300 << 30;
+const HOME_FLOOR: u64 = 32 << 30;
 const PACKAGE_RESERVE: u64 = (513 << 20) + 72;
 
 // Discovery is advisory. Recheck on the actual staging directory under lease.
@@ -219,14 +220,23 @@ pub(crate) fn launch_storage(folder: &Path) -> io::Result<()> {
     storage(folder, PACKAGE_RESERVE)
 }
 
-fn storage_available(free: u64, remaining: u64) -> bool {
-    // Keep the controller's full growth budget above the external volume floor.
-    const RESERVE: u64 = EXTERNAL_FLOOR + (120 << 20);
-    free.saturating_sub(remaining) > RESERVE
+fn storage_available(free: u64, remaining: u64, floor: u64) -> bool {
+    free.saturating_sub(remaining) > floor + (120 << 20)
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn storage(folder: &Path, remaining: u64) -> io::Result<()> {
+    let (free, floor) = volume_space(folder)?;
+    if !storage_available(free, remaining, floor) {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, SPACE_REQUIRED));
+    }
+    Ok(())
+}
+
+pub(crate) const INVALID_VOLUME: &str =
+    "Use local APFS storage in your home folder or on an external drive.";
+
+#[cfg(target_os = "macos")]
+fn volume_space(folder: &Path) -> io::Result<(u64, u64)> {
     use std::os::fd::AsRawFd;
     let file = File::open(folder)?;
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -236,26 +246,23 @@ pub(super) fn storage(folder: &Path, remaining: u64) -> io::Result<()> {
     }
     let fs = unsafe { fs.assume_init() };
     let free = (fs.f_bavail as u64).saturating_mul(fs.f_bsize as u64);
-    if !folder.starts_with("/Volumes")
+    let local_home = file.metadata()?.dev() == std::fs::metadata("/Users")?.dev();
+    if !crate::game_preview::library::valid_path(folder)
+        || std::fs::canonicalize(folder)? != folder
+        || local_home != folder.starts_with("/Users")
         || fs.f_flags & libc::MNT_LOCAL as u32 == 0
-        || file.metadata()?.dev() == std::fs::metadata("/")?.dev()
+        || fs.f_flags & (libc::MNT_NOEXEC | libc::MNT_RDONLY) as u32 != 0
         || !fs
             .f_fstypename
             .starts_with(&b"apfs\0".map(|b| b as libc::c_char))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "The app preview needs its local external APFS volume.",
-        ));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, INVALID_VOLUME));
     }
-    if !storage_available(free, remaining) {
-        return Err(io::Error::new(io::ErrorKind::StorageFull, SPACE_REQUIRED));
-    }
-    Ok(())
+    Ok((free, if local_home { HOME_FLOOR } else { EXTERNAL_FLOOR }))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn storage(_: &Path, _: u64) -> io::Result<()> {
+fn volume_space(_: &Path) -> io::Result<(u64, u64)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Requires an Apple silicon Mac.",
@@ -454,7 +461,7 @@ fn graphics_failure(end: &serde_json::Value) -> Option<&'static str> {
 }
 
 pub(crate) const SPACE_REQUIRED: &str =
-    "The external drive must have 300 GiB free plus temporary app and session space.";
+    "Keep 32 GiB free on the internal disk or 300 GiB on an external drive, plus temporary app and session space.";
 
 pub(super) fn finish(
     dx12: bool,
@@ -506,11 +513,8 @@ pub(super) fn finish(
     let run = end["run"].as_str().ok_or_else(invalid)?;
     let runner = route.runner(bin, dx12)
         .ok_or_else(invalid)?;
-    fte::persisted(
-        runner.parent().and_then(Path::parent).ok_or_else(invalid)?,
-        run,
-        bytes,
-    )?;
+    let root = runner.parent().and_then(Path::parent).ok_or_else(invalid)?;
+    fte::persisted(root, run, bytes)?;
     if end["runtime_reclaimed"] != true
         || (!route.portable() && !fte::bounded_runtime(&end))
         || (end["host_status"].is_number() && end["clone_reclaimed"] != true)
@@ -520,7 +524,9 @@ pub(super) fn finish(
         ));
     }
     if route.portable() {
-        check_session_space(&end)?;
+        // Do not let a receipt choose a lower reserve for its own validation.
+        let (_, floor) = volume_space(root)?;
+        check_session_space(&end, floor)?;
     }
     if code != 0 {
         if let Some(reason) = graphics_failure(&end) {
@@ -691,14 +697,17 @@ mod tests {
 
     #[test]
     fn local_app_storage_keeps_growth_and_pending_package_above_floor() {
-        let reserve = (300_u64 << 30) + (120 << 20);
-        for remaining in [0, PACKAGE_RESERVE] {
-            assert!(!storage_available(reserve + remaining, remaining));
-            assert!(storage_available(reserve + remaining + 1, remaining));
+        for floor in [HOME_FLOOR, EXTERNAL_FLOOR] {
+            let reserve = floor + (120 << 20);
+            for remaining in [0, PACKAGE_RESERVE] {
+                assert!(!storage_available(reserve + remaining, remaining, floor));
+                assert!(storage_available(reserve + remaining + 1, remaining, floor));
+            }
+            assert!(!storage_available(reserve + 1, u64::MAX, floor));
+            assert!(!storage_available(reserve + 1, PACKAGE_RESERVE, floor));
         }
-        assert!(!storage_available(reserve + 1, u64::MAX));
-        assert!(storage_available(reserve + 1, 0));
-        assert!(!storage_available(reserve + 1, PACKAGE_RESERVE));
+        assert!(storage_available(61 << 30, PACKAGE_RESERVE, HOME_FLOOR));
+        assert!(!storage_available(61 << 30, PACKAGE_RESERVE, EXTERNAL_FLOOR));
     }
 
     #[test]
@@ -709,12 +718,16 @@ mod tests {
             "whole_volume_growth_peak": 1_u64 << 30,
             "provider_status": 125
         });
-        assert!(check_session_space(&end).is_ok());
+        assert!(check_session_space(&end, EXTERNAL_FLOOR).is_ok());
         assert_eq!(preflight_failure(&end), PROBE_STOPPED);
         end["whole_volume_growth_peak"] = json!(2_u64 << 30);
-        assert_ne!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
+        assert_ne!(check_session_space(&end, EXTERNAL_FLOOR).unwrap_err().to_string(), SPACE_REQUIRED);
         end["volume_free_min_bytes"] = json!(EXTERNAL_FLOOR);
-        assert_eq!(check_session_space(&end).unwrap_err().to_string(), SPACE_REQUIRED);
+        assert_eq!(check_session_space(&end, EXTERNAL_FLOOR).unwrap_err().to_string(), SPACE_REQUIRED);
+        assert!(check_session_space(&end, HOME_FLOOR).is_ok());
+        end["volume_free_start_bytes"] = json!(HOME_FLOOR + (2_u64 << 30));
+        end["volume_free_min_bytes"] = json!(HOME_FLOOR);
+        assert_eq!(check_session_space(&end, HOME_FLOOR).unwrap_err().to_string(), SPACE_REQUIRED);
     }
 
     #[test]

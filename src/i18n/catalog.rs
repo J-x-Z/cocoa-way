@@ -265,7 +265,7 @@ chinese_catalog! {
     "Key pairs: {keys}   GPU frames: {gpu}   Display timestamps: {shown}" => "按键配对：{keys}   GPU 完成帧：{gpu}   有显示时间的帧：{shown}",
     "No input recorded. Click the game window before playing." => "未检测到输入。请先点按游戏窗口。",
     "The game preview is already running." => "试玩正在运行。",
-    "Reconnect the external APFS volume used for app previews." => "请重新连接用于应用预览的外置 APFS 卷。",
+    "Check the local APFS folder used for app previews." => "请检查应用预览使用的本机 APFS 文件夹。",
     "Not enough free space on the app preview volume." => "应用预览所在卷的可用空间不足。",
     "The runtime or selected files changed. Refresh and select the files again." => "运行环境或所选文件已更改。请刷新后重新选择文件。",
     "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB." => "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。",

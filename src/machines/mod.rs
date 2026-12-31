@@ -1677,8 +1677,8 @@ fn app_start_failure(error: &io::Error) -> &'static str {
         "Missing or invalid 32-bit DX11 runtime. Select a matching library built with --include-wow64." => {
             LOCAL_APP_X86_UNAVAILABLE
         }
-        "The app preview needs its local external APFS volume." => {
-            "Reconnect the external APFS volume used for app previews."
+        crate::game_session::local_app::INVALID_VOLUME => {
+            "Check the local APFS folder used for app previews."
         }
         crate::game_session::local_app::SPACE_REQUIRED
         | "Insufficient free space for a temporary app preview." => {

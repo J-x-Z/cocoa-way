@@ -9,7 +9,7 @@ use std::{
 };
 
 const INVALID: &str =
-    "Choose a compatible Cocoa-Way app runtime folder on the external APFS drive.";
+    "Choose a compatible Cocoa-Way app runtime folder on local APFS storage.";
 const OFFLINE: &str = "The selected app runtime is offline or invalid. Reconnect it, select another folder or reset it.";
 
 pub(crate) fn select(folder: Option<&Path>) -> io::Result<()> {

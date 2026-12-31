@@ -157,9 +157,10 @@ static int session(Session *s, NSString *kit, NSDictionary *begin, NSMutableDict
     if (s->lease < 0) return 3;
     if (flock(s->lease, LOCK_EX | LOCK_NB)) return errno == EWOULDBLOCK ? 4 : 3;
     struct stat lock, src;
-    if (fstat(s->lease, &lock) || fstat(s->base, &src) || lock.st_dev != src.st_dev) return 3;
+    if (fstat(s->lease, &lock) || fstat(s->base, &src) || lock.st_dev != src.st_dev ||
+        lock.st_dev != s->kitDevice || !s->reserve) return 3;
     s->available = freeBytes(s->lease);
-    if (s->available <= CW_RESERVE + CW_GROWTH) return 7;
+    if (s->available <= s->reserve + CW_GROWTH) return 7;
     if (!privateDirectory(runs, NO) ||
         !privateDirectory(dir, YES) || !recordJSON(CW_JOIN(dir, @"begin.json"), begin)) return 3;
     cwPanelStep(s, CW_STAGE);
@@ -204,7 +205,7 @@ int main(int argc, char **argv) {
         }
         if (nullfd != STDIN_FILENO) close(nullfd);
         Session s = {.payload=payload, .digest=run ? argv[3] : NULL, .lease=-1, .base=-1, .parent=getppid()};
-        NSString *kit = kitDirectory();
+        NSString *kit = kitDirectory(&s);
         const char *panel = run ? getenv("CW_PANEL_STAGES") : NULL;
         s.panel = panel && !strcmp(panel, "1");
         NSMutableDictionary *info = [@{@"id":@"local-app", @"schema":@1, @"profile":@READY_PROFILE, @"route":@READY_ROUTE, @"engine":CW_DX12 ? @"dx12" : @"dx11",

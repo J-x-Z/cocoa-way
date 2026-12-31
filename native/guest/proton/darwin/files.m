@@ -25,7 +25,7 @@ BOOL privateDirectory(NSString *p, BOOL fresh) {
     return directory(p, YES);
 }
 
-NSString *kitDirectory(void) {
+NSString *kitDirectory(Session *s) {
     char path[PATH_MAX];
     uint32_t n = sizeof(path);
     if (_NSGetExecutablePath(path, &n) || getuid() != geteuid() || !getuid()) return nil;
@@ -35,16 +35,26 @@ NSString *kitDirectory(void) {
         strlen(CW_PATH(binary)) > PATH_MAX - 256 || ![binary.lastPathComponent isEqual:@"cw-fte"]) return nil;
     NSString *kit = binary.stringByDeletingLastPathComponent;
     NSString *root = kit.stringByDeletingLastPathComponent;
-    struct stat self;
+    struct stat self, users;
     struct statfs fs;
     NSNumber *internal = nil;
     NSURL *url = [NSURL fileURLWithPath:kit isDirectory:YES];
     if (![kit.lastPathComponent isEqual:@"kit"] || ![root.lastPathComponent isEqual:@"FTEReady"] ||
         !directory(kit, NO) || !directory(root, NO) || lstat(CW_PATH(binary), &self) || !safe(self, 0500) ||
         statfs(CW_PATH(kit), &fs) || strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL) ||
-        (fs.f_flags & (MNT_RDONLY | MNT_NOEXEC)) || strncmp(fs.f_mntonname, "/Volumes/", 9) ||
+        (fs.f_flags & (MNT_RDONLY | MNT_NOEXEC)) || stat("/Users", &users) ||
         ![url getResourceValue:&internal forKey:NSURLVolumeIsInternalKey error:NULL] ||
-        !internal || internal.boolValue) return nil;
+        !internal) return nil;
+    if (internal.boolValue) {
+        NSString *home = NSHomeDirectoryForUser(NSUserName());
+        if (![home.stringByDeletingLastPathComponent isEqual:@"/Users"] ||
+            ![kit hasPrefix:[home stringByAppendingString:@"/"]] || self.st_dev != users.st_dev) return nil;
+        s->reserve = CW_HOME_RESERVE;
+    } else {
+        if (strncmp(fs.f_mntonname, "/Volumes/", 9) || self.st_dev == users.st_dev) return nil;
+        s->reserve = CW_EXTERNAL_RESERVE;
+    }
+    s->kitDevice = self.st_dev;
     return kit;
 }
 

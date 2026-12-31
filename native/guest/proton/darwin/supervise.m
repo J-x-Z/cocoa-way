@@ -181,7 +181,7 @@ BOOL budget(Session *s) {
     if (s->available > now && s->available - now > s->peak) s->peak = s->available - now;
     // Other builds on this volume are not writes by the guest. Keep their
     // effect observable, but gate admission on real free space.
-    return now > CW_RESERVE;
+    return s->reserve && now > s->reserve;
 }
 
 static int abovePorts(int fd) {

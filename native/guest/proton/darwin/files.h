@@ -1,6 +1,6 @@
 #import "runtime.h"
 
-NSString *kitDirectory(void);
+NSString *kitDirectory(Session *s);
 NSDictionary *preflight(NSString *kit, Session *s, BOOL full, NSMutableDictionary *stamps);
 BOOL unchanged(NSString *kit, NSDictionary *stamps);
 BOOL privateDirectory(NSString *path, BOOL fresh);

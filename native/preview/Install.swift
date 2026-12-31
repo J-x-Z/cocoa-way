@@ -7,7 +7,8 @@ private let cn = Locale.preferredLanguages.first?.hasPrefix("zh") == true
 private func t(_ en: String, _ zh: String) -> String { cn ? zh : en }
 private let folder = "Cocoa-Way 3.0 Developer Preview"
 private let gib: Int64 = 1 << 30
-private let reserve = 300 * gib
+private let homeReserve: Int64 = 32
+private let externalReserve: Int64 = 300
 private let files = FileManager.default
 
 private struct Problem: LocalizedError {
@@ -57,42 +58,60 @@ private struct Installer {
         blobs = resources.appendingPathComponent("Payload")
     }
 
-    var minimumGiB: Int64 { (expanded + reserve + 2 * gib - 1) / gib }
+    private var installGiB: Int64 { (expanded + 2 * gib - 1) / gib }
+    var spaceHint: String {
+        t("Allow \(installGiB + homeReserve) GiB in your home folder or \(installGiB + externalReserve) GiB on an external APFS drive.",
+          "在个人主目录安装需 \(installGiB + homeReserve) GiB 可用空间，外置 APFS 盘需 \(installGiB + externalReserve) GiB。")
+    }
 
-    private func destination(_ parent: URL) throws -> URL {
+    private func destination(_ parent: URL) throws -> (URL, Int64, dev_t) {
         let dir = parent.standardizedFileURL
         let values = try dir.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey])
         var fs = statfs()
-        var s = stat()
-        guard dir.path.hasPrefix("/Volumes/"), !dir.path.contains(":"),
+        var s = stat(), users = stat()
+        let invalid = Problem(t("Choose a private, writable APFS folder in your home directory or on an external drive.",
+                                "请在个人主目录或外置盘上选择可写、仅本人有写权限的 APFS 文件夹。"))
+        guard !dir.path.contains(":"),
               !dir.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               dir.resolvingSymlinksInPath().path == dir.path,
-              values.volumeIsInternal == false, values.volumeIsLocal == true,
+              values.volumeIsLocal == true, let internalDisk = values.volumeIsInternal,
               statfs(dir.path, &fs) == 0, fs.f_flags & UInt32(MNT_NOEXEC | MNT_RDONLY) == 0,
               withUnsafeBytes(of: fs.f_fstypename, { $0.prefix(5).elementsEqual("apfs\0".utf8) }),
-              lstat(dir.path, &s) == 0, s.st_uid == geteuid(), s.st_mode & 0o7022 == 0,
-              access(dir.path, W_OK | X_OK) == 0 else {
-            throw Problem(t("Choose a personal folder on an external APFS drive. Create a new folder if needed.",
-                            "请选择外置 APFS 磁盘上的个人目录。可先在磁盘上新建一个文件夹。"))
+              lstat(dir.path, &s) == 0, s.st_mode & S_IFMT == S_IFDIR,
+              s.st_uid == geteuid(), s.st_mode & 0o7022 == 0,
+              access(dir.path, W_OK | X_OK) == 0, stat("/Users", &users) == 0
+        else { throw invalid }
+        let device = s.st_dev
+        if internalDisk {
+            guard let home = files.homeDirectory(forUser: NSUserName()),
+                  home.deletingLastPathComponent().path == "/Users",
+                  dir.pathComponents.starts(with: home.pathComponents),
+                  device == users.st_dev else { throw invalid }
+        } else {
+            guard dir.path.hasPrefix("/Volumes/"), device != users.st_dev else { throw invalid }
         }
+        let reserveGiB = internalDisk ? homeReserve : externalReserve
+        let minimumGiB = installGiB + reserveGiB
         let result = dir.appendingPathComponent(folder, isDirectory: true)
         guard lstat(result.path, &s) != 0 && errno == ENOENT else {
             throw Problem(t("A preview is already here. Choose a different folder to keep both.",
                             "这里已安装预览版。请选择其他目录，原版本会保留。"))
         }
         guard Int64(fs.f_bavail) * Int64(fs.f_bsize) >= minimumGiB * gib else {
-            throw Problem(t("This build requires \(minimumGiB) GiB available, including a 300 GiB reserve.",
-                            "此预览版需要 \(minimumGiB) GiB 可用空间，含 300 GiB 预留。"))
+            throw Problem(t("This location requires \(minimumGiB) GiB available, including a \(reserveGiB) GiB reserve.",
+                            "在此处安装需 \(minimumGiB) GiB 可用空间，含 \(reserveGiB) GiB 预留。"))
         }
-        return result
+        return (result, reserveGiB * gib, device)
     }
 
     func install(at parent: URL, progress: Progress) throws -> URL {
-        let to = try destination(parent)
+        let (to, reserve, device) = try destination(parent)
         let root = to.deletingLastPathComponent()
         let parentFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
         guard parentFD >= 0 else { throw POSIXError(.EACCES) }
         defer { close(parentFD) }
+        var opened = stat()
+        guard fstat(parentFD, &opened) == 0, opened.st_dev == device else { throw POSIXError(.EXDEV) }
         let stage = root.appendingPathComponent(".cw-install-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: stage, withIntermediateDirectories: false,
                                   attributes: [.posixPermissions: 0o700])
@@ -205,10 +224,9 @@ private struct SetupView: View {
             picker.canChooseFiles = false
             picker.canChooseDirectories = true
             picker.canCreateDirectories = true
-            picker.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+            picker.directoryURL = files.homeDirectoryForCurrentUser
             picker.prompt = t("Install Here", "安装到这里")
-            picker.message = t("Choose a folder on external APFS storage with \(installer.minimumGiB) GiB free. A new folder will be created.",
-                               "选择外置 APFS 磁盘上的目录，需有 \(installer.minimumGiB) GiB 可用空间。安装器将新建文件夹。")
+            picker.message = installer.spaceHint
             guard picker.runModal() == .OK, let root = picker.url else { return }
             let progress = Progress(totalUnitCount: installer.expanded)
             delegate.active = progress
@@ -262,15 +280,15 @@ private struct SetupView: View {
                         t("Installing and verifying files…", "正在安装和校验文件…")).font(.headline)
                 ProgressView(progress).progressViewStyle(.linear)
                 HStack {
-                    Text(t("Keep the drive connected.", "请保持外置盘连接。")).foregroundStyle(.secondary)
+                    Text(t("Keep the Mac awake and the drive connected.", "请保持 Mac 唤醒及磁盘连接。")).foregroundStyle(.secondary)
                     Spacer()
                     Button(t("Cancel", "取消")) { stopping = true; progress.cancel() }.disabled(stopping)
                 }
             } else {
-                Label(t("Install on an external APFS drive", "安装到外置 APFS 磁盘"),
-                      systemImage: "externaldrive").font(.headline)
-                Text(t("The app, tools and offline runtime stay together. The preview reserves 300 GiB of free space. Existing installations and disks are not replaced.",
-                       "应用、工具和离线运行环境安装在同一目录，保留 300 GiB 空闲空间。不覆盖已有版本或虚拟磁盘。"))
+                Label(t("Choose where to install", "选择安装位置"),
+                      systemImage: "folder").font(.headline)
+                Text(t("Install in your home folder or on an external APFS drive. The app, tools and runtime stay together. Keep \(homeReserve) GiB free on internal storage or \(externalReserve) GiB externally. No existing installation is replaced.",
+                       "可安装在个人主目录或外置 APFS 盘。应用、工具和离线运行库放在同一目录，不覆盖已有版本。内置盘预留 \(homeReserve) GiB，外置盘预留 \(externalReserve) GiB。"))
                     .fixedSize(horizontal: false, vertical: true)
                 if let issue {
                     Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)

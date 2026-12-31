@@ -1756,32 +1756,32 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
     if let Some(kind) = view.app_storage_error {
         return match kind {
             std::io::ErrorKind::StorageFull => app_text(
-                "Windows runtime found. Free up space on its drive for the temporary session, then reload the library.",
-                "已找到 Windows 应用运行包，临时会话空间不足。请在运行库所在盘腾出空间后重载。",
+                "Windows runtime found. Allow 32 GiB free internally or 300 GiB externally, plus space for this session.",
+                "已找到 Windows 应用运行包，空间不足。除临时文件外，内置盘需留 32 GiB，外置盘需留 300 GiB。",
             ),
             _ => app_text(
-                "Windows runtime found, but its storage is unavailable. Check the external APFS drive and reload the library.",
-                "已找到 Windows 应用运行包，但存储不可用。请检查外置 APFS 盘后重载运行库。",
+                "Windows runtime found, but its storage is unavailable. Check the local APFS folder and reload the library.",
+                "已找到 Windows 应用运行包，但存储不可用。请检查本机 APFS 文件夹后重载运行库。",
             ),
         };
     }
     let detected = view.heaven.is_some() || view.x86.is_some() || view.local_apps.iter().any(Option::is_some);
     match (view.app_library_selected, detected) {
         (false, false) => app_text(
-            "Windows apps · No matching runtime. Choose a separately prepared offline Proton library on an external APFS drive. No automatic download.",
-            "Windows 应用 · 未找到匹配的运行包。请选择外置 APFS 盘上另行准备的离线 Proton 运行库，不会自动下载。",
+            "Windows apps · No matching runtime. Choose the matching offline Proton library on local APFS storage. No automatic download.",
+            "Windows 应用 · 未找到匹配的运行包。请选择本机 APFS 磁盘上配套的离线 Proton 运行库，不会自动下载。",
         ),
         (true, false) => app_text(
-            "Windows apps · Selected library offline or incompatible. Reconnect the original drive and reload, or choose another library.",
-            "Windows 应用 · 已选运行库离线或不匹配。请接回原盘并重载，或选择其他运行库。",
+            "Windows apps · Selected library offline or incompatible. Check the folder and reload, or choose another library.",
+            "Windows 应用 · 已选运行库离线或不匹配。请检查目录并重载，或选择其他运行库。",
         ),
         (false, true) => app_text(
             "A compatible runtime is available in the default library.",
             "已在默认位置找到兼容的运行库。",
         ),
         (true, true) => app_text(
-            "Using the selected external drive. Keep it connected during play.",
-            "使用所选外置盘上的运行库。运行期间请保持连接。",
+            "Using the selected runtime. Keep its folder available during play.",
+            "已使用所选运行库。运行期间请保持目录可用。",
         ),
     }
 }
@@ -1789,8 +1789,8 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
 fn app_library_layout(portable: bool) -> &'static str {
     if portable {
         app_text(
-            "On the original external APFS drive, select the parent of LocalSession-*, LocalX86-*, LocalWow64-* or LocalProton-*. Self-contained kits use their own assets/runtime. Other kits also need FTEPayload3 beside them. No copying, installation or launch.",
-            "请选择原外置 APFS 盘上 LocalSession-*、LocalX86-*、LocalWow64-* 或 LocalProton-* 的上级目录。独立包自带 assets/runtime，其他包还需同级的 FTEPayload3。不会复制、安装或启动。",
+            "On local APFS storage, select the parent of LocalSession-*, LocalX86-*, LocalWow64-* or LocalProton-*. Self-contained kits use their own assets/runtime. Other kits also need FTEPayload3 beside them. No copying, installation or launch.",
+            "请选择本机 APFS 磁盘上 LocalSession-*、LocalX86-*、LocalWow64-* 或 LocalProton-* 的上级目录。独立包自带 assets/runtime，其他包还需同级的 FTEPayload3。不会复制、安装或启动。",
         )
     } else {
         app_text(
@@ -1804,12 +1804,12 @@ fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
     use std::io::ErrorKind;
     match kind {
         ErrorKind::NotFound => app_text(
-            "Library or required files not found. Reconnect the drive and check the folder.",
-            "找不到运行库或所需文件。请接回外置盘并检查所选目录。",
+            "Library or required files not found. Check the drive and the selected folder.",
+            "找不到运行库或所需文件。请检查所选磁盘与目录。",
         ),
         ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::Unsupported => app_text(
-            "Invalid library. Select the folder containing the matching runtime folders on the external APFS drive, not an individual runtime.",
-            "运行库无效。请选择外置 APFS 盘上包含匹配运行包的上级目录，不要选择单个运行包。",
+            "Invalid library. Select the folder containing the matching runtime folders on local APFS storage, not an individual runtime.",
+            "运行库无效。请选择本机 APFS 磁盘上包含匹配运行包的上级目录，不要选择单个运行包。",
         ),
         ErrorKind::StorageFull => app_text(
             "Not enough free space on that drive. Free up space and choose the library again.",

@@ -43,8 +43,34 @@ pub(crate) fn read_at(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(selection)
 }
 
+// HOME may point at a disposable settings directory. Resolve the account's
+// actual home once, independently of a caller's settings or launch environment.
+fn account_home() -> Option<&'static Path> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [0_u8; 16384];
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found = std::ptr::null_mut();
+        // SAFETY: getpwuid_r writes to entry and buf. Copy the path before
+        // either goes out of scope; failure disables only the home location.
+        unsafe {
+            if libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(), buf.as_mut_ptr().cast(),
+                                buf.len(), &mut found) != 0
+                || found.is_null() || (*found).pw_dir.is_null()
+            {
+                return None;
+            }
+            let name = std::ffi::CStr::from_ptr((*found).pw_dir);
+            let home = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            (home.parent() == Some(Path::new("/Users"))).then_some(home)
+        }
+    }).as_deref()
+}
+
 pub(crate) fn valid_path(path: &Path) -> bool {
-    path.starts_with("/Volumes")
+    (path.starts_with("/Volumes")
+        || (path.starts_with("/Users") && account_home().is_some_and(|home| path.starts_with(home))))
         && path.components().count() > 3
         && path
             .components()
@@ -83,7 +109,7 @@ fn sibling(bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
     valid_path(&path).then_some(path)
 }
 
-/// Only an explicitly paired, externally stored preview can suggest this
+/// Only an explicitly paired, locally stored preview can suggest this
 /// sibling. This is a build identity, not an assertion about file contents.
 pub(crate) fn windows_tools() -> Option<(PathBuf, &'static str)> {
     let pin = super::WINDOWS_TOOLS?;
@@ -229,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn default_preview_only_checks_one_bound_external_sibling() {
+    fn default_preview_only_checks_one_bound_local_sibling() {
         let name = Some("Cocoa-Way Runtime");
         let bin = Path::new("/Volumes/A/Preview/Cocoa-Way.app/Contents/MacOS");
         assert_eq!(
@@ -237,6 +263,14 @@ mod tests {
             Some(Path::new("/Volumes/A/Preview/Cocoa-Way Runtime"))
         );
         assert!(sibling(bin, None).is_none());
+        if let Some(home) = account_home() {
+            let install = home.join("Applications/Cocoa-Way 3.0 Developer Preview");
+            let local = install.join("Cocoa-Way.app/Contents/MacOS");
+            assert_eq!(sibling(&local, name), Some(install.join("Cocoa-Way Runtime")));
+            assert!(!valid_path(&home.join("../Shared/Cocoa-Way Runtime")));
+            assert!(!valid_path(&home.with_extension("other").join("Preview/Runtime")));
+        }
+        assert!(!valid_path(Path::new("/Users/Shared/Preview/Runtime")));
         assert!(
             sibling(
                 Path::new("/Applications/Cocoa-Way.app/Contents/MacOS"),

@@ -22,8 +22,12 @@ driver in existing containers or replaces the Waypipe SSH path.
 
 The [offline guide](native/preview/DeveloperPreview.html) covers first launch,
 VM setup, Windows app import, independent Linux windows, sound, input and recovery.
-The full paired preview needs Apple Silicon, macOS 27 or later and a writable,
-executable external APFS volume. This does not change the stable app's requirements.
+The full paired preview needs Apple Silicon, macOS 27 or later and writable,
+executable local APFS storage. Choose your own folder in your home directory
+(for example `~/Applications`) or on an external drive. The installer includes
+a free-space reserve of 32 GiB on the internal home volume or 300 GiB on an
+external drive. Leave additional space for game files and VM disks. This does
+not change the stable app's requirements or the external build volume policy.
 
 Append `--installer` to the `prepare.py --preview-app` command below to create
 `Cocoa-Way-3.0-Developer-Preview-arm64.zip` beside the application and its library.
@@ -213,7 +217,7 @@ selecting another directory is not permission to run an arbitrary helper.
 * For an **installed** Windows ARM64 VM, build the [diagnostics CD](scripts/build-windows-tools.py)
   with `--windows-tools` alongside `--preview-app` and the Linux surface kit,
   or build the ISO separately. In the machine's **More** menu, choose
-  **Start + Diagnostics & Tools ISO…**. In a paired external preview,
+  **Start + Diagnostics & Tools ISO…**. In a paired preview,
   **Start with Included Disc** verifies the matching ISO next to the app
   before boot. Otherwise select a trusted data ISO. In Windows, manually
   run `Graphics.cmd` for a local adapter and D3D11/D3D12 report without

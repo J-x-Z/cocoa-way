@@ -72,17 +72,17 @@ pub(crate) fn app_preview(
         Some(Err(std::io::ErrorKind::StorageFull)) => ("low_space", "low",
             "Matching runtime found. Free space on its drive for the temporary session, then rerun cocoa-wayctl app-preview."),
         Some(Err(_)) => ("storage_unavailable", "unavailable",
-            "Matching runtime found. Check the external APFS drive and rerun cocoa-wayctl app-preview."),
+            "Matching runtime found. Check that the local APFS folder is writable and rerun cocoa-wayctl app-preview."),
         None if matched => ("entry_matched", "not_checked",
             "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example."),
         None if selected => ("selected_unavailable", "not_checked",
-            "Selected app runtime unavailable or incompatible. Reconnect the external drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
+            "Selected app runtime unavailable or incompatible. Check the drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
         None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
             "Local Windows apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
         None if paired.is_some() => ("paired_unavailable", "not_checked",
-            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on the original external APFS drive, or select it in Windows Apps."),
+            "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on local APFS storage, or select it in Windows Apps."),
         None => ("no_entry", "not_checked",
-            "No matching offline Proton runtime. Select a prepared runtime folder on the external APFS drive in Windows Apps or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
+            "No matching offline Proton runtime. Select a prepared runtime folder on local APFS storage in Windows Apps or with cocoa-wayctl app-library use DIRECTORY. No automatic download."),
     };
     let mut next = advice.to_owned();
     if suggest && x64 {
@@ -125,7 +125,7 @@ pub(crate) fn app_preview(
     let mut preview = json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
         "library":{"user_selected":selected, "matching_entries":matched,
-                   "paired_directory":paired, "readiness":readiness, "storage":space,
+                   "paired_directory":paired, "readiness":readiness, "storage":space, "reserve_gib":{"internal_home":32, "external":300},
                    "mcp_can_change":false,"automatic_download":false},
         "route":"Offline Linux ARM64 guest with FEX, Proton 11 and Venus; not a Windows VM",
         "godot_pack":{
@@ -458,7 +458,7 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                 "tools_iso": {
                     "panel":"More > Start + Diagnostics & Tools ISO… boots the installed system with a read-only data CD. Run the matching guest executable yourself; this neither installs drivers nor boots the CD.",
                     "paired_build":crate::game_preview::library::windows_tools().is_some(),
-                    "included":"In a paired external preview choose Start with Included Disc. The app verifies the adjacent ISO on the Mac before boot. In Windows, open Diagnostics.cmd for a report back over the signed VirtIO serial driver. Pairing does not prove the ISO is present, mounted, or that graphics are accelerated.",
+                    "included":"In a paired preview choose Start with Included Disc. The app verifies the adjacent ISO on the Mac before boot. In Windows, open Diagnostics.cmd for a report back over the signed VirtIO serial driver. Pairing does not prove the ISO is present, mounted, or that graphics are accelerated.",
                     "guest_only":{"launcher":"Graphics.cmd","requires_serial":false,"reports_to_host":false,
                         "usage":"If present, run manually in Windows to check DXGI adapters and D3D11/D3D12 device creation. Exit 0 means a report was printed, not that the host GPU was used."},
                     "preflight":"Reload Virtual Machines and check machines[].windows_diagnostics_iso_available. The helper must advertise limits.windows_diagnostics_iso. data_iso_attached confirms attachment only.",
