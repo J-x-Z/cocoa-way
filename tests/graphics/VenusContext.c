@@ -61,7 +61,45 @@ static void submit_span(void) {
 }
 #endif
 
+#ifdef CW_VENUS_WAKE
+// The host always confirms the actual fence in virgl; a hint is not a fence.
+#include "../../native/graphics/venus/darwin/VenusWake.inc"
+static void *post(void *ignored) {
+    (void)ignored;
+    cw_venus_notify(91, 1);
+    return NULL;
+}
+static void wake_hints(void) {
+    cw_venus_arm_v1(90, 0);
+    cw_venus_arm_v1(91, 1);
+    cw_venus_notify(91, 0);
+    assert(!cw_rings[0].ready && !cw_rings[1].ready);
+    cw_venus_notify(90, 0);
+    assert(cw_venus_wait_v1(91, 0, 1000) == EINVAL);
+    assert(cw_venus_wait_v1(90, 0, 1000) == 0);
+    assert(!cw_rings[0].ready);
+    cw_venus_notify(90, 0);
+    cw_venus_arm_v1(90, 0);
+    assert(!cw_rings[0].ready);
+    assert(cw_venus_wait_v1(90, 0, 100000) == ETIMEDOUT);
+    assert(cw_venus_wait_v1(90, 2, 1000) == EINVAL);
+    assert(cw_venus_wait_v1(90, 0, 20000001) == EINVAL);
+    // Either side of the poll-to-wait race is legal. A descheduled helper
+    // may run after the timeout, but its notification must not disappear.
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, post, NULL) == 0);
+    int err = cw_venus_wait_v1(91, 1, 20000000);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(err == 0 || err == ETIMEDOUT);
+    if (cw_rings[1].ready) assert(cw_venus_wait_v1(91, 1, 1000) == 0);
+    assert(!cw_rings[1].ready && !cw_rings[0].ready);
+}
+#endif
+
 int main(void) {
+#ifdef CW_VENUS_WAKE
+    wake_hints();
+#endif
 #ifdef CW_VENUS_AETHER
     submit_reply();
     submit_span();

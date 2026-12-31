@@ -138,7 +138,7 @@ def build_pad(work, env, compiler, rustc):
 
 
 def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False,
-          offline=False, preview=False):
+          offline=False, preview=False, fence_wake=False):
     """Never run the built host or viewer. The launcher binds both final hashes."""
     for name, expected in HEADERS.items():
         source = headers / name
@@ -177,12 +177,18 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
 
     lib = work / "libvirglrenderer.1.dylib"
     pins = components.pins["assets"]
+    if fence_wake:
+        # Opt-in only: pin the implementation as well as the public headers.
+        # This same assets map seals both the linker input and the runtime.
+        from renderer.build import WAKE_RENDERER
+        pins["runtime/" + lib.name] = WAKE_RENDERER
     components.stage(lib, pins["runtime/" + lib.name], 0o500)
     provider = pins["runtime/provider/libvulkan.dylib"][1]
     cc = ["/usr/bin/xcrun", "clang", "-target", TRIPLE, "-Wall", "-Wextra", "-Werror",
           "-std=c17", "-D_DARWIN_C_SOURCE", "-I", work]
     run(*cc, "-pedantic", "-O1", "-Dg2_renderer_open=g2_vee_renderer_open",
         *(["-DCW_GAME_SLOT=1"] if shared_frames else []),
+        *(["-DCW_VENUS_WAKE=1"] if fence_wake else []),
         "-c", HOST / "Shim24.c", "-o", "shim.o")
     for name in ("parent", "VeeMoltenVK"):
         run(*cc, "-O2", "-Wno-deprecated-declarations", f'-DG2_VEE_MVK_SHA256="{provider}"',

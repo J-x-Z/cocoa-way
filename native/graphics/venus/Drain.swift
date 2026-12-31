@@ -154,6 +154,9 @@ final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfi
             addressSpace.region = nil; device = nil
             g2emit("g2_venus_summary", [
                 "cw_decoder": decoder,
+                "cw_fence_checks": backend.owner.wakeChecks,
+                "cw_fence_timeouts": backend.owner.wakeTimeouts,
+                "cw_fence_sleeps": backend.owner.sleepRetries,
                 "cw_decoded": streams.reduce(0) { $0 + $1.decoded },
                 "cw_batches": streams.reduce(0) { $0 + $1.batches },
                 "cw_peak": streams.map { $0.peak }.max() ?? 0,

@@ -45,6 +45,7 @@ final class VenusWireOwner {
     private(set) var failures = 0
     private(set) var submissions = 0, gpuCompletions = 0
     private(set) var peakBytes: UInt64 = 0
+    private(set) var wakeChecks: UInt64 = 0, wakeTimeouts: UInt64 = 0, sleepRetries: UInt64 = 0
     private var asyncPins: [UInt32] = []
     private(set) var asyncToken: UInt64 = 0
     var asyncContext: UInt32 = 0
@@ -241,6 +242,9 @@ final class VenusWireOwner {
         guard actual.contexts == 0, actual.resources == 0, actual.maps == 0, actual.pins == 0 else { failures += 1; return }
         let result = g2_renderer_close(native)
         if result == 0 {
+            wakeChecks += actual.wake_checks
+            wakeTimeouts += actual.wake_timeouts
+            sleepRetries += actual.sleep_retries
             self.native = nil; nativeCloses += 1
             onQuiescent?(["renderer_closed": true, "close_result": result,
                 "contexts": actual.contexts, "resources": actual.resources, "maps": actual.maps, "pins": actual.pins,

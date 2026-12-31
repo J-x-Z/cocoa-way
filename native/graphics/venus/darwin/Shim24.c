@@ -19,14 +19,36 @@ enum { GAME_SLOT_BYTES = CW_VENUS_FRAME_BYTES };
 #else
 #define G2_GAME_SLOT 0
 #endif
+#if defined(CW_VENUS_WAKE) && defined(G2_TIMELINE)
+#error "Select one renderer wake implementation"
+#endif
 #ifdef G2_TIMELINE
 #include "Timeline.h"
+#define wait_hint(counts, context, ring, deadline, now) g2_ticket_wait(ring)
 #else
 #define g2_ticket_init() ((void)0)
-#define g2_ticket_arm(context, ring, token) ((void)0)
-#define g2_ticket_wait(ring) 0
 #define g2_ticket_done(ring) ((void)0)
 #define g2_ticket_report() ((void)0)
+#ifdef CW_VENUS_WAKE
+#include "VenusWake.h"
+#define g2_ticket_arm(context, ring, token) cw_venus_arm_v1(context, ring)
+static bool wait_hint(G2RendererCounts *counts, uint32_t context, uint32_t ring,
+                      struct timespec deadline, struct timespec now)
+{
+    // Keep the owner's monotonic deadline. Even a missed hint must let
+    // virgl poll periodically to detect a disconnected render server.
+    const long remaining = (deadline.tv_sec - now.tv_sec) * 1000000000L
+                         + deadline.tv_nsec - now.tv_nsec;
+    if (remaining <= 0) return true;
+    int err = cw_venus_wait_v1(context, ring, remaining < 20000000 ? remaining : 20000000);
+    ++counts->wake_checks;
+    if (err == ETIMEDOUT) ++counts->wake_timeouts;
+    return !err || err == ETIMEDOUT;
+}
+#else
+#define g2_ticket_arm(context, ring, token) ((void)0)
+#define wait_hint(counts, context, ring, deadline, now) 0
+#endif
 #endif
 
 enum { MAX_CONTEXTS = CW_VENUS_DRAW_CONTEXTS + G2_GAME_SLOT, MAX_RESOURCES = 16,
@@ -276,7 +298,10 @@ int g2_renderer_submit(G2Renderer *r, uint32_t context, void *stream, size_t byt
             ret = ETIMEDOUT;
             break;
         }
-        if (!g2_ticket_wait(0)) wait_for_fence(r, &step);
+        if (!wait_hint(&r->counts, context, 0, deadline, now)) {
+            ++r->counts.sleep_retries;
+            wait_for_fence(r, &step);
+        }
     }
     if (ret) r->poisoned = true;
     else r->counts.submissions++;
@@ -479,7 +504,10 @@ int g2_renderer_submit_ring(G2Renderer *r, uint32_t context, void *stream, size_
         if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
             ret = ETIMEDOUT; break;
         }
-        if (!g2_ticket_wait(1)) wait_for_fence(r, &step);
+        if (!wait_hint(&r->counts, context, 1, deadline, now)) {
+            ++r->counts.sleep_retries;
+            wait_for_fence(r, &step);
+        }
     }
     if (ret) r->poisoned = true;
     return ret;

@@ -454,6 +454,8 @@ def main():
     parser.add_argument("--offline", action="store_true",
                         help="keep all Cargo steps offline (also CARGO_NET_OFFLINE=true); "
                              "requires cached or vendored locked dependencies and local Rust targets")
+    parser.add_argument("--fence-wake", action="store_true",
+                        help="require a matching renderer/build.py --fence-wake kit for event-driven Venus fences")
     parser.add_argument("--shared-frames", action="store_true",
                         help="build paired game endpoints with a dedicated 9 MiB Venus staging slot")
     args = parser.parse_args()
@@ -467,6 +469,7 @@ def main():
         args.include_wow64 = bool(args.wow64_builds)
         args.components = args.guest_builds[0]
     require((args.arch_kit is None) == (args.arch_sha256 is None), "supply both Arch kit and receipt digest")
+    require(not args.fence_wake or args.renderer_kit, "--fence-wake needs a matching --renderer-kit")
     headers = args.renderer_kit or args.virgl_headers
     require(not args.preview_app or headers, "paired preview requires renderer inputs")
     require(headers or not (args.shared_frames or args.aether_sdk or args.engine_cache or args.guest_rustc),
@@ -523,7 +526,7 @@ def main():
             tools = args.aether_sdk.resolve(strict=True) if args.aether_sdk else None
             pins = engine.build(Path(work), cache, headers, tools, components, args.guest_rustc,
                                 shared_frames=args.shared_frames, offline=args.offline,
-                                preview=args.preview_app)
+                                preview=args.preview_app, fence_wake=args.fence_wake)
             for name, pin in pins.items():
                 components.engines[name] = Path(work) / name
                 group = components.pins["session" if name == "cw-pad" else "assets"]
@@ -542,6 +545,8 @@ def main():
             raise OSError(ctypes.get_errno(), "exclusive library publication failed")
     runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
     print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
+                      "fence_wake": args.fence_wake, "shared_frames": args.shared_frames,
+                      "topology": ("c" if args.topology_c else "aether") if args.topology else None,
                       "wow64": "wow64.pins" if args.include_wow64 else None,
                       "windows_tools_sha256": tools_pin, "surface_kit_sha256": args.surface_kit_sha256}))
 

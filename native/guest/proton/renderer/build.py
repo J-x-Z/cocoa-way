@@ -27,6 +27,7 @@ PROTON = Path(__file__).resolve().parents[1]
 SCRATCH = PROTON.parents[2] / "target/tmp"
 LIBRARY = "libvirglrenderer.1.dylib"
 RENDERER = (2606808, "be1d75a8772080dcfc5b4c94b755a51653479fff56adb47d98d44d839b86acec")
+WAKE_RENDERER = (2607048, "10eea79a961afc7f6659cc8385421460d991560aee45488a9a8f9f11bee1042f")
 PROVIDER = (10974064, "74c8b777f935ecafb87685bf1de37a95d4cf3cd0fc33a03e8cef3dd8f3ec2447")
 # ChromiumOS virglrenderer 1.3.0 (MIT), upstream venus-protocol 1.1.3 (MIT).
 VIRGL = "502822354d59757c4b0e0d2c2d6b61ff1a1abd63"
@@ -163,6 +164,23 @@ def unpack(archives, work):
     return src
 
 
+def attach_wake(src):
+    # Only the pinned in-process thread renderer shares these notices with
+    # the calling shim. Do not touch the public virgl or guest ABI.
+    native = PROTON.parents[1] / "graphics/venus/darwin"
+    for name in ("VenusWake.h", "VenusWake.inc"):
+        (src / "server" / name).write_bytes(read(native / name, limit=16384))
+    target = src / "server/render_state.c"
+    unit = target.read_text()
+    changes = (('#include "vkr_renderer.h"', '#include "VenusWake.inc"'),
+               ('render_context_update_timeline(ctx, ring_idx, seqno);',
+                '   cw_venus_notify(ctx_id, ring_idx);'))
+    for anchor, addition in changes:
+        require(unit.count(anchor) == 1, "wrong virgl timeline source")
+        unit = unit.replace(anchor, anchor + "\n" + addition)
+    target.write_text(unit)
+
+
 def build(work, src, include, jobs):
     developer = Path(os.environ.get("DEVELOPER_DIR", ""))
     brew = Path(os.environ.get("HOMEBREW_PREFIX", ""))
@@ -223,6 +241,8 @@ def verify(args, archives, include, provider=None):
     with tempfile.TemporaryDirectory(prefix="venus-build-", dir=SCRATCH) as tmp:
         work = Path(tmp)
         src = unpack(archives, work)
+        if args.fence_wake:
+            attach_wake(src)
         out = build(work, src, include, args.jobs)
         headers = {n: (out if n == "virgl-version.h" else src / "src") / n for n in HEADERS}
         for name, path in headers.items():
@@ -230,8 +250,9 @@ def verify(args, archives, include, provider=None):
         library = out / LIBRARY
         data = read(library)
         actual = len(data), sha256(data).hexdigest()
-        print(f"{LIBRARY} bytes={actual[0]} sha256={actual[1]} exact={actual == RENDERER}")
-        require(actual == RENDERER, "not the approved renderer; no output retained")
+        expected = WAKE_RENDERER if args.fence_wake else RENDERER
+        print(f"{LIBRARY} bytes={actual[0]} sha256={actual[1]} exact={actual == expected}")
+        require(actual == expected, "not the approved renderer; no output retained")
         if args.keep:
             # Move only new build outputs and their corresponding public inputs.
             # No write to an existing component directory, caller or pin file.
@@ -256,8 +277,12 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true", help="build, compare to the production pin and discard")
     action.add_argument("--keep", action="store_true", help="as --verify, but retain exact results in new scratch")
+    parser.add_argument("--fence-wake", action="store_true",
+                        help="build the separately pinned thread renderer with timeline wake hints")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
+    if args.fence_wake and not (args.keep or args.verify):
+        parser.error("--fence-wake requires --keep or --verify")
     archive_only = args.provider_archive and not (args.archives or args.vulkan_headers or args.keep or args.verify)
     if not archive_only and not (args.archives and args.vulkan_headers):
         parser.error("renderer checks and builds require both --archives and --vulkan-headers")

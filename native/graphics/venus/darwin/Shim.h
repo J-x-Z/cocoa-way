@@ -14,6 +14,7 @@ typedef struct {
 typedef struct {
     unsigned contexts, resources, maps, pins;
     uint64_t bytes, submissions, consumed_fences;
+    uint64_t wake_checks, wake_timeouts, sleep_retries;
 } G2RendererCounts;
 
 /* All calls except the internal fence callback require one serial owner. */
