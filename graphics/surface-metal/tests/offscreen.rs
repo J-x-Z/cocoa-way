@@ -293,6 +293,10 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
     receive(&mut scene); // create
     receive(&mut scene);
     let mut gpu = MetalReceiver::new().unwrap();
+    #[cfg(feature = "linear-game")]
+    let linear = MetalReceiver::linear_game_frames;
+    #[cfg(not(feature = "linear-game"))]
+    let linear = |_: &MetalReceiver| 0_u64;
     let mut retry = UploadRetry::default();
     let first = scene.image(key).unwrap().lease().acquire().unwrap();
     let sub = gpu
@@ -300,15 +304,19 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         .unwrap()
         .unwrap();
     assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
+    let first_linear = linear(&gpu);
     receive(&mut scene); // one pixel while the previous reader holds a lease
     assert_eq!(first.bytes(), vec![1; len]);
-    check(&mut gpu, &first, true);
+    check(&mut gpu, &first, first_linear == 0);
     let second = scene.image(key).unwrap();
     let sub = gpu
         .poll_ordered(second, &Damage::Pixels(vec![patch]), &mut retry)
         .unwrap()
         .unwrap();
-    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, 4));
+    // A sampled snapshot is immutable; the first patch must rebuild the base.
+    let bytes = if first_linear != 0 { len } else { 4 };
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, bytes));
+    assert_eq!(linear(&gpu), first_linear);
     check(&mut gpu, second, true);
     receive(&mut scene); // a full rectangle, still a delta on the wire
     let third = scene.image(key).unwrap();
@@ -317,7 +325,8 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         .unwrap()
         .unwrap();
     assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
-    check(&mut gpu, third, true);
+    let third_linear = linear(&gpu) != first_linear;
+    check(&mut gpu, third, !third_linear);
     let held = third.lease().acquire().unwrap();
     receive(&mut scene);
     let fourth = scene.image(key).unwrap();
@@ -329,7 +338,8 @@ fn shared_receive_preserves_in_flight_pixels_and_rebases_the_next_frame() {
         .poll_ordered(fourth, &Damage::Pixels(vec![middle]), &mut retry)
         .unwrap()
         .unwrap();
-    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, 120 * 1280));
+    let bytes = if third_linear { len } else { 120 * 1280 };
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, bytes));
     check(&mut gpu, fourth, true);
     receive(&mut scene);
     let fifth = scene.image(key).unwrap();

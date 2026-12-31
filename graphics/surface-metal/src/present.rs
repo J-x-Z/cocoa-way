@@ -242,6 +242,8 @@ impl MetalReceiver {
             slots: Default::default(),
             frame: None,
             serial: 0,
+            #[cfg(feature = "linear-game")]
+            linear_game_frames: 0,
             presenter: self.presenter.as_ref().map(|p| Presenter {
                 pipeline: p.pipeline.clone(),
                 overlay_pipeline: p.overlay_pipeline.clone(),
@@ -449,8 +451,7 @@ impl Presenter {
         if overlays.len() > MAX_OVERLAYS {
             return Err(Error::new(ErrorKind::InvalidInput, "too many overlays"));
         }
-        // Validate even fully clipped sources. Only borrow textures here:
-        // the normal (retaining) command buffer owns them once encoded.
+        // Validate even fully clipped sources. Pin only frames actually drawn.
         let mut draws = None;
         for (i, layer) in overlays.iter_mut().enumerate() {
             check_logical(layer.logical)?;
@@ -463,7 +464,7 @@ impl Presenter {
             let frame = source.frame.as_ref().ok_or(ErrorKind::NotFound)?;
             if let Some(quad) = quad {
                 let visible = draws.get_or_insert([None; MAX_OVERLAYS]);
-                visible[i] = Some((&frame.texture, quad));
+                visible[i] = Some((frame, quad));
             }
         }
         let (w, h) = (target.width(), target.height());
@@ -496,6 +497,12 @@ impl Presenter {
             .ok_or_else(|| Error::other("Metal present encoder"))?;
         encoder.setRenderPipelineState(&self.pipeline);
         encoder.setViewport(viewport(logical, w, h));
+        // Metal retains the texture, but the receive pool also needs an
+        // immutable CPU lease for each command, including every redraw.
+        #[cfg(feature = "linear-game")]
+        if let Some(owner) = &frame.linear {
+            ReceivePixels::pin(owner, &command);
+        }
         // SAFETY: The command retains the tracked shader-readable texture on
         // the upload queue. The vertex function uses only IDs 0..4, no buffers.
         unsafe {
@@ -504,7 +511,11 @@ impl Presenter {
         }
         if let Some(draws) = &draws {
             encoder.setRenderPipelineState(&self.overlay_pipeline);
-            for (texture, quad) in draws.iter().flatten() {
+            for (source, quad) in draws.iter().flatten() {
+                #[cfg(feature = "linear-game")]
+                if let Some(owner) = &source.linear {
+                    ReceivePixels::pin(owner, &command);
+                }
                 // SAFETY: Metal copies the two float4s into vertex buffer 0.
                 // The same viewport and tracked queue apply to every draw.
                 unsafe {
@@ -513,7 +524,7 @@ impl Presenter {
                         size_of_val(quad),
                         0,
                     );
-                    encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                    encoder.setFragmentTexture_atIndex(Some(&source.texture), 0);
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         MTLPrimitiveType::TriangleStrip,
                         0,

@@ -96,6 +96,8 @@ struct Frame {
     key: Key,
     desc: Buffer,
     texture: Metal<dyn MTLTexture>,
+    #[cfg(feature = "linear-game")]
+    linear: Option<Arc<ReceivePixels>>,
     slot: Option<usize>,
     reserved: Option<Arc<Blocked>>,
 }
@@ -120,6 +122,8 @@ pub struct MetalReceiver {
     slots: [Slot; IN_FLIGHT],
     frame: Option<Frame>,
     serial: u64,
+    #[cfg(feature = "linear-game")]
+    linear_game_frames: u64,
     #[cfg(feature = "present")]
     presenter: Option<present::Presenter>,
 }
@@ -249,10 +253,19 @@ impl MetalReceiver {
                 slots: Default::default(),
                 frame: None,
                 serial: 0,
+                #[cfg(feature = "linear-game")]
+                linear_game_frames: 0,
                 #[cfg(feature = "present")]
                 presenter: None,
             })
         })
+    }
+
+    /// Full snapshots accepted as linear textures on this receiver. Redraws,
+    /// GPU completions and display feedback do not increment this counter.
+    #[cfg(feature = "linear-game")]
+    pub fn linear_game_frames(&self) -> u64 {
+        self.linear_game_frames
     }
 
     fn texture(&self, size: Size) -> Result<Metal<dyn MTLTexture>> {
@@ -359,6 +372,28 @@ impl MetalReceiver {
             let free = self.available()?;
             let size = image.desc.pixels;
             let full = [size.rect()];
+            #[cfg(feature = "linear-game")]
+            if let Some(owner) = source
+                && (matches!(damage, Damage::Full)
+                    || matches!(damage, Damage::Pixels(rs) if rs.as_slice() == full))
+                && let Some(texture) = ReceivePixels::linear_texture(owner, &self.device, &image)
+            {
+                self.frame = Some(Frame {
+                    key: image.key,
+                    desc: image.desc,
+                    texture,
+                    linear: Some(owner.clone()),
+                    slot: None,
+                    reserved: None,
+                });
+                self.serial = image.serial;
+                self.linear_game_frames += 1;
+                return Ok(Some(Submission {
+                    serial: self.serial,
+                    uploaded_bytes: 0,
+                    shared_bytes: image.bytes.len(),
+                }));
+            }
             let rects = match (damage, &previous) {
                 (Damage::Pixels(rs), Some(old))
                     if old.key == image.key && old.desc == image.desc =>
@@ -391,6 +426,15 @@ impl MetalReceiver {
                 }
                 return Ok(None);
             };
+            // Keep the previous lease through backpressure or empty damage,
+            // but never patch it. The new Image already includes every delta.
+            #[cfg(feature = "linear-game")]
+            let (rects, previous) =
+                if slot.is_some() && previous.as_ref().is_some_and(|f| f.linear.is_some()) {
+                    (full.as_slice(), None)
+                } else {
+                    (rects, previous)
+                };
             // Two successive updates can cover the same large viewport. Merge
             // before capping, otherwise a repeated rectangle forces full staging.
             let total: usize = rects.iter().map(|r| (r.w * r.h * 4) as usize).sum();
@@ -401,6 +445,8 @@ impl MetalReceiver {
             } else {
                 (rects, bytes)
             };
+            #[cfg(feature = "linear-game")]
+            let linear = previous.as_ref().and_then(|f| f.linear.clone());
             let texture = match previous {
                 Some(old) if old.desc.pixels == size => old.texture,
                 _ => self.texture(size)?,
@@ -424,6 +470,8 @@ impl MetalReceiver {
                 key: image.key,
                 desc: image.desc,
                 texture,
+                #[cfg(feature = "linear-game")]
+                linear,
                 slot,
                 reserved: None,
             });
@@ -575,6 +623,13 @@ impl MetalReceiver {
                     region,
                     0,
                 );
+            }
+            // getBytes reads storage, not the fragment sampler's alpha swizzle.
+            #[cfg(feature = "linear-game")]
+            if frame.linear.is_some() && frame.desc.format == Format::Xrgb8888 {
+                for pixel in bgra.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
             }
             self.frame = Some(frame);
             Ok(Readback {

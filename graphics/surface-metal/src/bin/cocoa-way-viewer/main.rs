@@ -1099,6 +1099,8 @@ fn main() -> io::Result<()> {
     #[cfg(feature = "game-slot")]
     {
         let (frames, bytes) = snapshots.totals();
+        let (copy_ns, longest_ns) = snapshots.copy_time();
+        println!("CW_SNAPSHOT frames={frames} copy_ns={copy_ns} longest_ns={longest_ns}");
         println!(r#"{{"event":"g2_shared_frames","frames":{frames},"bytes":{bytes}}}"#);
     }
     if let Some(report) = viewer.receipt.take() {

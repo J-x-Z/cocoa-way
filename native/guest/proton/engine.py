@@ -138,7 +138,7 @@ def build_pad(work, env, compiler, rustc):
 
 
 def build(work, cache, headers, compiler, components, rustc, *, shared_frames=False,
-          offline=False, preview=False, fence_wake=False):
+          linear_frames=False, offline=False, preview=False, fence_wake=False):
     """Never run the built host or viewer. The launcher binds both final hashes."""
     for name, expected in HEADERS.items():
         source = headers / name
@@ -163,7 +163,9 @@ def build(work, cache, headers, compiler, components, rustc, *, shared_frames=Fa
         subprocess.run(cmd, cwd=work, env=env, timeout=timeout, check=True)
 
     features = "game-slot" if shared_frames else "game-session"
-    host_args = ["--features", features, "--target", HOST_TARGET]
+    if linear_frames and not shared_frames:
+        raise ValueError("linear frames need the shared-frame transport")
+    host_args = ["--features", "linear-game" if linear_frames else features, "--target", HOST_TARGET]
     guest_args = ["--features", features, "--target", GUEST_TARGET]
     linux = guest_environment(env, rustc)
     if env.get("CARGO_NET_OFFLINE") == "true":

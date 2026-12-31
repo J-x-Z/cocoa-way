@@ -202,6 +202,8 @@ impl Mapping {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        #[cfg(feature = "game-slot")]
+        let start = std::time::Instant::now();
         // SAFETY: copy only the locally admitted payload. Never borrow
         // guest-controlled memory as a Rust slice or parse it in place.
         unsafe {
@@ -211,6 +213,8 @@ impl Mapping {
                 bytes.len(),
             );
         }
+        #[cfg(feature = "game-slot")]
+        let elapsed = start.elapsed().as_nanos() as u64;
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.word(1).load(Ordering::Acquire) != serial.to_le() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -218,6 +222,11 @@ impl Mapping {
         if let Some(stats) = request.stats() {
             stats.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             stats.frames.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "game-slot")]
+            {
+                stats.copy_ns.fetch_add(elapsed, Ordering::Relaxed);
+                stats.longest_ns.fetch_max(elapsed, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -274,10 +283,22 @@ fn guest_writer(mut map: Mapping, resource: u32) -> io::Result<Slot> {
 pub struct Snapshots {
     frames: AtomicU64,
     bytes: AtomicU64,
+    #[cfg(feature = "game-slot")]
+    copy_ns: AtomicU64,
+    #[cfg(feature = "game-slot")]
+    longest_ns: AtomicU64,
 }
 
 #[cfg(target_os = "macos")]
 impl Snapshots {
+    #[cfg(feature = "game-slot")]
+    pub fn copy_time(&self) -> (u64, u64) {
+        (
+            self.copy_ns.load(Ordering::Relaxed),
+            self.longest_ns.load(Ordering::Relaxed),
+        )
+    }
+
     // One image worker, sampled only after draining the session.
     pub fn totals(&self) -> (u64, u64) {
         (

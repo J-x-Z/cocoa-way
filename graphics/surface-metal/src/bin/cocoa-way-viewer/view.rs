@@ -828,6 +828,12 @@ impl Drop for View {
                 l.shared_frames,
                 l.shared_bytes
             );
+            #[cfg(feature = "linear-game")]
+            let _ = writeln!(
+                io::stdout(),
+                "CW_LINEAR primary_frames={}",
+                self.gpu.linear_game_frames()
+            );
             #[cfg(feature = "game-slot")]
             let _ = writeln!(
                 io::stdout(),

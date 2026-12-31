@@ -166,6 +166,52 @@ impl ReceivePixels {
         Some(&slot.0)
     }
 
+    #[cfg(feature = "linear-game")]
+    pub(super) fn linear_texture(
+        owner: &Arc<Self>,
+        device: &ProtocolObject<dyn MTLDevice>,
+        image: &Raster<'_>,
+    ) -> Option<Metal<dyn MTLTexture>> {
+        // input proves this is the entire completed host allocation, starting
+        // at offset zero. Never construct a view over arbitrary raster bytes.
+        let buffer = Self::input(owner, device, image)?;
+        let format = MTLPixelFormat::BGRA8Unorm;
+        if !device.supportsFamily(MTLGPUFamily::Apple7)
+            || buffer.storageMode() != MTLStorageMode::Shared
+        {
+            return None;
+        }
+        let alignment = device.minimumLinearTextureAlignmentForPixelFormat(format);
+        let pitch = image.desc.stride as usize;
+        let Size { w, h } = image.desc.pixels;
+        if alignment == 0
+            || !pitch.is_multiple_of(alignment)
+            || pitch != w as usize * 4
+            || pitch.checked_mul(h as usize)? != buffer.length()
+        {
+            return None;
+        }
+        // SAFETY: try_upload validated both extents and the packed byte count.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, w as usize, h as usize, false,
+            )
+        };
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        desc.setAllowGPUOptimizedContents(false);
+        if image.desc.format == Format::Xrgb8888 {
+            desc.setSwizzle(MTLTextureSwizzleChannels {
+                red: MTLTextureSwizzle::Red,
+                green: MTLTextureSwizzle::Green,
+                blue: MTLTextureSwizzle::Blue,
+                alpha: MTLTextureSwizzle::One,
+            });
+        }
+        let texture = buffer.newTextureWithDescriptor_offset_bytesPerRow(&desc, 0, pitch)?;
+        (texture.swizzle() == desc.swizzle()).then_some(texture)
+    }
+
     pub(super) fn pin(owner: &Arc<Self>, command: &ProtocolObject<dyn MTLCommandBuffer>) {
         // The command can outlive the window. Retain CPU ownership too, not
         // just Metal's buffer reference, until the GPU has stopped reading.

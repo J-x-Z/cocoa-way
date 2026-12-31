@@ -272,6 +272,139 @@ fn read_pixels(target: &ProtocolObject<dyn MTLTexture>) -> Vec<[u8; 4]> {
     pixels
 }
 
+#[cfg(feature = "linear-game")]
+#[test]
+fn linear_game_redraws_pin_every_reader_and_rebase_patches() {
+    let mut root = MetalReceiver::new().unwrap();
+    root.prepare_present().unwrap();
+    let mut popup = root.overlay().unwrap();
+    let mut pool = ReceivePool::new(true);
+    let size = Size { w: 256, h: 128 };
+    let len = (size.w * size.h * 4) as usize;
+    let mut snapshot = |color: [u8; 4]| {
+        let mut pixels = pool.allocate(len, true);
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&color);
+        }
+        Arc::new(pixels)
+    };
+    let base = snapshot([20, 40, 60, 0]);
+    let top = snapshot([100, 10, 5, 128]);
+    let image = Raster {
+        key: Key::new(1, 1).unwrap(),
+        serial: 1,
+        desc: Buffer {
+            pixels: size,
+            stride: size.w * 4,
+            format: Format::Xrgb8888,
+            storage: Storage::Copy,
+        },
+        bytes: &base,
+    };
+    let upper = Raster {
+        desc: Buffer {
+            format: Format::Argb8888,
+            ..image.desc
+        },
+        bytes: &top,
+        ..image
+    };
+    assert!(ReceivePixels::linear_texture(&top, root.device(), &image).is_none());
+    for (gpu, raster, owner, damage) in [
+        (&mut root, image, &base, Damage::Full),
+        (&mut popup, upper, &top, Damage::Pixels(vec![size.rect()])),
+    ] {
+        let sub = gpu
+            .try_upload(raster, &damage, None, Some(owner))
+            .unwrap()
+            .unwrap();
+        assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (0, len));
+        if !gpu.device().supportsFamily(MTLGPUFamily::Apple7) {
+            assert_eq!(gpu.linear_game_frames(), 0);
+            return;
+        }
+        assert_eq!(gpu.linear_game_frames(), 1);
+        assert!(gpu.slots.iter().all(|s| s.command.is_none()));
+        let tex = &gpu.frame.as_ref().unwrap().texture;
+        assert_eq!(tex.usage(), MTLTextureUsage::ShaderRead);
+        assert_eq!((tex.bufferOffset(), tex.bufferBytesPerRow()), (0, 1024));
+        assert!(std::ptr::eq(
+            &*tex.buffer().unwrap(),
+            ReceivePixels::input(owner, gpu.device(), &raster).unwrap()
+        ));
+    }
+    let empty = root
+        .try_upload(
+            Raster { serial: 2, ..image },
+            &Damage::Pixels(vec![]),
+            None,
+            Some(&base),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((empty.uploaded_bytes, empty.shared_bytes), (0, 0));
+    let read = root.readback_blocking().unwrap();
+    assert_eq!(read.gpu_ns, None);
+    assert_eq!(&read.bgra[..4], &[20, 40, 60, 255]);
+
+    // Deliberately defer both commits until the receiver no longer owns
+    // either texture. Metal resource retention alone cannot protect the pool.
+    let logical = Size { w: 4, h: 2 };
+    let draws = [8, 16].map(|w| {
+        let dst = target(&root, w, w / 2);
+        let cmd = root
+            .presenter
+            .as_ref()
+            .unwrap()
+            .encode(
+                &root.queue,
+                root.frame.as_ref().unwrap(),
+                &dst,
+                logical,
+                &mut [Overlay {
+                    source: &mut popup,
+                    x: 2,
+                    y: 0,
+                    logical: Size { w: 2, h: 2 },
+                }],
+            )
+            .unwrap();
+        (cmd, dst)
+    });
+    drop(popup);
+    let mut changed = base.to_vec();
+    changed[4..8].copy_from_slice(&[77, 55, 33, 0]);
+    let update = Raster {
+        serial: 3,
+        bytes: &changed,
+        ..image
+    };
+    let sub = root.submit_raster(update, &patch(1)).unwrap();
+    assert_eq!((sub.uploaded_bytes, sub.shared_bytes), (len, 0));
+    assert_eq!(root.linear_game_frames(), 1);
+    assert!(root.frame.as_ref().unwrap().linear.is_none());
+    for (i, (cmd, dst)) in draws.into_iter().enumerate() {
+        for owner in [&base, &top] {
+            assert_eq!(Arc::strong_count(owner), 3 - i);
+        }
+        cmd.commit();
+        // SAFETY: only this test waits on its own committed offscreen reads.
+        unsafe { cmd.waitUntilCompleted() };
+        assert_eq!(cmd.status(), Status::Completed);
+        for row in read_pixels(&dst).chunks_exact(dst.width()) {
+            let (left, right) = row.split_at(dst.width() / 2);
+            assert!(left.iter().all(|p| *p == [20, 40, 60, 255]));
+            assert!(right.iter().all(|p| *p == [110, 30, 35, 255]));
+        }
+    }
+    assert_eq!((Arc::strong_count(&base), Arc::strong_count(&top)), (1, 1));
+    assert_eq!(&base[4..8], &[20, 40, 60, 0]);
+    for pixel in changed.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    assert_eq!(root.readback_blocking().unwrap().bgra, changed);
+}
+
 #[test]
 fn scaled_premultiplied_bgra_and_letterbox() {
     let mut gpu = MetalReceiver::new().unwrap();
