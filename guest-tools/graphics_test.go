@@ -8,6 +8,65 @@ import (
 
 const graphicsQuery = `{"v":1,"id":4,"method":"status","diagnostics":"graphics"}`
 
+func TestLocalGraphicsOption(t *testing.T) {
+	args := []string{"--graphics-local"}
+	if !localGraphicsOption("windows", "arm64", args) || !localGraphicsOption("windows", "amd64", args) ||
+		localGraphicsOption("linux", "arm64", args) || localGraphicsOption("windows", "386", args) ||
+		virtioOption("windows", "arm64", args) {
+		t.Fatal("wrong local graphics scope")
+	}
+	for _, bad := range [][]string{nil, {diagnosticsD3D12Flag}, {"--graphics-local=1"},
+		{localGraphicsFlag, serialFlag}, {localGraphicsFlag, "--allow-charmap"}} {
+		if localGraphicsOption("windows", "arm64", bad) {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestLocalGraphicsReport(t *testing.T) {
+	available := true
+	calls := 0
+	got := localGraphicsReport(func() graphicsStatus {
+		calls++
+		return graphicsStatus{Execution: "native", DXGI: true, D3D11: true, D3D12: &available,
+			Enumeration: "failed", HRESULT: "0x80004005", Adapters: []graphicsAdapter{
+				{Kind: "candidate", VendorID: 12345, DeviceID: 23456, DriverVersion: "private",
+					DeviceTest: "failed", HRESULT: "0x887a0005", D3D12Test: "created"},
+				{Index: 1, Kind: "candidate", DeviceTest: "11_1", D3D12Test: "failed", D3D12HRESULT: "0x887a0004"},
+				{Index: 2, Kind: "software", DeviceTest: "not_tested", D3D12Test: "not_tested"},
+				{Index: 3, Kind: "descriptor_failed", HRESULT: "0x80070057"},
+			}}
+	})
+	if calls != 1 || strings.Contains(got, "12345") || strings.Contains(got, "23456") || strings.Contains(got, "private") {
+		t.Fatalf("calls=%d report=%q", calls, got)
+	}
+	for _, want := range []string{"Not a benchmark or a driver", "enumeration failed", "0x80004005",
+		"D3D11: creation failed 0x887a0005; D3D12: device created",
+		"D3D11: 11_1; D3D12: creation failed 0x887a0004", "Adapter 2: software; not tested",
+		"could not read adapter description", "0x80070057"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
+func TestLocalGraphicsUnavailable(t *testing.T) {
+	available := false
+	r := graphicsStatus{Execution: "native", D3D12: &available, Enumeration: "complete"}
+	probe := func() graphicsStatus { return r }
+	if got := localGraphicsReport(probe); !strings.Contains(got, "no adapters") ||
+		!strings.Contains(got, "D3D12CreateDevice unavailable") {
+		t.Fatal(got)
+	}
+	available = true
+	r.Execution = "emulated"
+	r.Adapters = []graphicsAdapter{{Kind: "candidate", DeviceTest: "not_tested", D3D12Test: "not_tested"}}
+	if got := localGraphicsReport(probe); !strings.Contains(got, "native execution required") ||
+		strings.Contains(got, "device created") {
+		t.Fatal(got)
+	}
+}
+
 func TestGraphicsNegotiation(t *testing.T) {
 	calls := 0
 	g := guest{graphics: func() graphicsStatus {

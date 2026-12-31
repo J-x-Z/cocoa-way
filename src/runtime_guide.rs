@@ -455,7 +455,9 @@ pub fn machine(name: Option<&str>) -> Result<Value, String> {
                 "tools_iso": {
                     "panel":"More > Start + Diagnostics & Tools ISO… boots the installed system with a read-only data CD. Run the matching guest executable yourself; this neither installs drivers nor boots the CD.",
                     "paired_build":crate::game_preview::library::windows_tools().is_some(),
-                    "included":"In a paired external preview choose Start with Included Disc. The app verifies the adjacent ISO on the Mac before boot. In Windows, manually open Diagnostics.cmd. Pairing does not prove the ISO is present, mounted, or that graphics are accelerated.",
+                    "included":"In a paired external preview choose Start with Included Disc. The app verifies the adjacent ISO on the Mac before boot. In Windows, open Diagnostics.cmd for a report back over the signed VirtIO serial driver. Pairing does not prove the ISO is present, mounted, or that graphics are accelerated.",
+                    "guest_only":{"launcher":"Graphics.cmd","requires_serial":false,"reports_to_host":false,
+                        "usage":"If present, run manually in Windows to check DXGI adapters and D3D11/D3D12 device creation. Exit 0 means a report was printed, not that the host GPU was used."},
                     "preflight":"Reload Virtual Machines and check machines[].windows_diagnostics_iso_available. The helper must advertise limits.windows_diagnostics_iso. data_iso_attached confirms attachment only.",
                     "mcp_can_attach":false, "read_only":true, "persistent":false
                 },

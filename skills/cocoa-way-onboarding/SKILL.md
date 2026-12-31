@@ -133,6 +133,12 @@ under Proton, not native focus changes. Offer it only when present, never
 as a Play fallback. `audio_qa.packet_to_discard_p*_ns` starts after a full
 host packet arrives; it excludes game, transport and speaker latency.
 Neither diagnostic can be started by MCP.
+
+For an installed Windows ARM64 VM with the matching tools disc, check
+`guest_diagnostics.tools_iso`. In Windows, open `Graphics.cmd` if present
+for a guest-only D3D report (no serial driver or return to the Mac).
+Use `Diagnostics.cmd` for the Mac panel with the signed VirtIO serial driver.
+Neither device creation nor a successful script exit proves acceleration.
 The separate `windows_sopwith` developer entry uses a prepared temporary
 Windows clone. The window route needs manual start and shutdown even in QA.
 The optional `owner_qa` route is for a developer at a foreground terminal:

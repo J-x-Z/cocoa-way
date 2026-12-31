@@ -182,8 +182,10 @@ selecting another directory is not permission to run an arbitrary helper.
   **Start + Diagnostics & Tools ISO…**. In a paired external preview,
   **Start with Included Disc** verifies the matching ISO next to the app
   before boot. Otherwise select a trusted data ISO. In Windows, manually
-  run `Diagnostics.cmd` inside Windows. The CD does not install a serial
-  driver; see [Guest Tools](guest-tools/) for the prerequisites.
+  run `Graphics.cmd` for a local adapter and D3D11/D3D12 report without
+  a serial driver. To send results to the Mac use `Diagnostics.cmd` instead;
+  see [Guest Tools](guest-tools/) for the signed driver requirement. Neither
+  command installs a driver or establishes hardware acceleration.
 * To build a cooperative x64 Windows application, link
   `CocoaWay::NeptuneClient` directly into the EXE with `CW_NPT_CLOSE_PORT`
   and `CW_NPT_START_GATE`. Follow the [single-owner lifetime contract](native/guest/d3d12/neptune_client.h).

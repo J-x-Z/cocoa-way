@@ -1627,6 +1627,10 @@ mod tests {
         assert_eq!(diagnostics["tools_iso"]["read_only"], true);
         assert_eq!(diagnostics["tools_iso"]["paired_build"], crate::game_preview::library::windows_tools().is_some());
         assert!(diagnostics["tools_iso"]["included"].as_str().unwrap().contains("Diagnostics.cmd"));
+        let local = &diagnostics["tools_iso"]["guest_only"];
+        assert_eq!(local["launcher"], "Graphics.cmd");
+        assert_eq!(local["requires_serial"], false);
+        assert_eq!(local["reports_to_host"], false);
         assert_eq!(diagnostics["tools_iso"]["persistent"], false);
         assert!(diagnostics["tools_iso"]["preflight"].as_str().unwrap()
             .contains("windows_diagnostics_iso_available"));

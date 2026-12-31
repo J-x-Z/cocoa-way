@@ -35,6 +35,70 @@ type graphicsAdapter struct {
 	D3D12HRESULT  string `json:"d3d12_hresult,omitempty"`
 }
 
+// Format only probe-defined classifications and error codes, never the raw
+// adapter record. API availability and device creation are distinct results.
+func localGraphicsReport(probe func() graphicsStatus) string {
+	r := probe()
+	var out strings.Builder
+	out.WriteString("Local graphics check only. Not a benchmark or a driver.\n")
+	out.WriteString("Device creation does not prove host GPU acceleration.\n")
+	fmt.Fprintf(&out, "Execution: %s\n", r.Execution)
+	available12 := r.D3D12 != nil && *r.D3D12
+	if available12 {
+		out.WriteString("D3D12 API available. Device check requests feature level 11_0.\n")
+	} else {
+		out.WriteString("D3D12 not tested: D3D12CreateDevice unavailable.\n")
+	}
+	switch r.Enumeration {
+	case "unavailable":
+		out.WriteString("No adapter check: DXGI CreateDXGIFactory1 unavailable.\n")
+	case "factory_failed":
+		fmt.Fprintln(&out, "DXGI factory creation failed.", r.HRESULT)
+	case "failed":
+		fmt.Fprintln(&out, "DXGI adapter enumeration failed; list may be incomplete.", r.HRESULT)
+	case "limited":
+		fmt.Fprintf(&out, "Showing only the first %d adapters.\n", maxAdapters)
+	case "complete":
+		if len(r.Adapters) == 0 {
+			out.WriteString("DXGI found no adapters.\n")
+		}
+	}
+	for _, a := range r.Adapters {
+		fmt.Fprintf(&out, "Adapter %d: ", a.Index)
+		switch {
+		case a.Kind == "descriptor_failed":
+			fmt.Fprintln(&out, "not tested; could not read adapter description.", a.HRESULT)
+		case a.Kind != "candidate":
+			fmt.Fprintf(&out, "%s; not tested (not a candidate).\n", a.Kind)
+		case r.Execution != "native":
+			out.WriteString("candidate; not tested (native execution required).\n")
+		default:
+			fmt.Fprintf(&out, "candidate; D3D11: %s; D3D12: %s\n",
+				deviceResult(a.DeviceTest, a.HRESULT, r.D3D11),
+				deviceResult(a.D3D12Test, a.D3D12HRESULT, available12))
+		}
+	}
+	return out.String()
+}
+
+func deviceResult(test, hr string, available bool) string {
+	if !available {
+		return "not tested (API unavailable)"
+	}
+	switch test {
+	case "11_0", "11_1":
+		return test
+	case "created":
+		return "device created"
+	case "failed":
+		return "creation failed " + hr
+	case "invalid_result":
+		return "invalid device result"
+	default:
+		return "not tested"
+	}
+}
+
 // Only the model IDs cross the pipe. Name and LUID are local exclusion hints,
 // consistent with experiments/windows-graphics/probe, not proof of hardware.
 func adapterKind(name string, vendor, device, flags uint32, luid uint64) string {

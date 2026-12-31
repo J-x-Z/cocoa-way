@@ -26,7 +26,13 @@ const (
 	serialFlag           = "--virtio-serial"
 	diagnosticsFlag      = "--virtio-diagnostics"
 	diagnosticsD3D12Flag = "--virtio-diagnostics-d3d12"
+	localGraphicsFlag    = "--graphics-local"
 )
+
+func localGraphicsOption(platform, arch string, args []string) bool {
+	return platform == "windows" && (arch == "arm64" || arch == "amd64") &&
+		len(args) == 1 && args[0] == localGraphicsFlag
+}
 
 func virtioOption(platform, arch string, args []string) bool {
 	return platform == "windows" && arch == "arm64" && len(args) == 1 &&
@@ -35,6 +41,17 @@ func virtioOption(platform, arch string, args []string) bool {
 
 func main() {
 	args := os.Args[1:]
+	if localGraphicsOption(runtime.GOOS, runtime.GOARCH, args) {
+		timer := time.AfterFunc(30*time.Second, func() {
+			fmt.Fprintln(os.Stderr, "Local graphics check timed out after 30 seconds.")
+			os.Exit(3)
+		})
+		defer timer.Stop()
+		if _, err := fmt.Fprint(os.Stdout, localGraphicsReport(probeGraphicsD3D12)); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if virtioOption(runtime.GOOS, runtime.GOARCH, args) {
 		if args[0] != serialFlag {
 			// The Windows driver can block inside a synchronous read. This

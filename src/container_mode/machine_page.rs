@@ -1501,8 +1501,8 @@ fn choose_windows_diagnostics_iso(entry: Entry) {
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(&title));
             alert.setInformativeText(&NSString::from_str(app_text(
-                "Start installed Windows with diagnostics and the matching read-only tools disc for this boot. In Windows, open Diagnostics.cmd to check D3D11 and D3D12. No drivers are installed.",
-                "从已安装的 Windows 启动并启用诊断，仅本次挂载配套的只读工具盘。进入 Windows 后打开 Diagnostics.cmd，检查 D3D11 和 D3D12。不会安装驱动。",
+                "Attach the read-only disc for this boot. In Windows, run Graphics.cmd to check D3D11 and D3D12 locally, or Diagnostics.cmd to send results here via a signed VirtIO serial driver. Neither installs drivers.",
+                "仅本次挂载只读光盘。进入 Windows 后，双击 Graphics.cmd 在虚拟机内查看 D3D11 和 D3D12 检测结果。要将结果传回此处，请运行 Diagnostics.cmd（需要已签名的 VirtIO 串口驱动）。两者都不会安装驱动。",
             )));
             alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
             alert.addButtonWithTitle(&NSString::from_str(app_text("Start with Included Disc", "使用随附工具盘启动")));

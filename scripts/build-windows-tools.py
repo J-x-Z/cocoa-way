@@ -15,13 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 TMP = ROOT / "target" / "tmp"
 EXE = "cocoa-way-guest-windows-arm64.exe"
 FLAG = "--virtio-diagnostics-d3d12"
+GRAPHICS_FLAG = "--graphics-local"
 TAR = "/usr/bin/bsdtar"
 BLOCK = 2048
 
-CMD = f"""@echo off
+CMD = """@echo off
 setlocal EnableExtensions DisableDelayedExpansion
 set "ERRORLEVEL="
-"%~dp0{EXE}" {FLAG}
+"%~dp0{exe}" {flag}
 set "status=%ERRORLEVEL%"
 echo Guest Tools exit code: %status%
 pause
@@ -30,11 +31,16 @@ exit /b %status%
 README = """Cocoa-Way Guest Tools for Windows ARM64
 
 Use Start + Diagnostics & Tools ISO with an installed Windows ARM64 guest.
-The signed VirtIO serial driver and permission to use the port are required.
-Double-click Diagnostics.cmd once. Nothing is installed or started automatically.
+Nothing is installed or started automatically. Choose one:
 
+Graphics.cmd: Double-click to check adapters and D3D11/D3D12 in Windows only.
+No VirtIO serial driver needed. Nothing is saved or sent to Cocoa-Way.
+This is not a benchmark or a driver. Exit 0 means the report was printed.
+
+Diagnostics.cmd: Double-click to send D3D11/D3D12 results to Cocoa-Way.
+Requires the signed VirtIO serial driver and permission to use the port.
 0 = exchange completed; 1 = port or protocol error; 2 = bad option; 3 = timeout.
-Read the D3D11/D3D12 results in Cocoa-Way. Exit 0 does not prove GPU acceleration.
+Neither check proves host GPU acceleration.
 """
 
 
@@ -42,9 +48,10 @@ def guest(work: Path, env: dict) -> bytes:
     path = work / EXE
     src = ROOT / "guest-tools"
     # Go can lower argument comparisons to immediate instructions on ARM64.
-    if not re.search(r'^\s*diagnosticsD3D12Flag\s*=\s*"' + re.escape(FLAG) + r'"\s*$',
-                     (src / "main.go").read_text(encoding="utf-8"), re.MULTILINE):
-        raise ValueError("Guest Tools no longer declare the expected diagnostics option.")
+    main = (src / "main.go").read_text(encoding="utf-8")
+    for name, flag in (("diagnosticsD3D12Flag", FLAG), ("localGraphicsFlag", GRAPHICS_FLAG)):
+        if not re.search(r'^\s*' + name + r'\s*=\s*"' + re.escape(flag) + r'"\s*$', main, re.MULTILINE):
+            raise ValueError(f"Guest Tools no longer declare the expected option: {flag}")
     go = dict(env, GOOS="windows", GOARCH="arm64", CGO_ENABLED="0", GOMAXPROCS="1",
               GOENV="off", GOWORK="off", GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local",
               GOTMPDIR=str(work), GOCACHE=str(work / "cache"), GOPATH=str(work / "go"),
@@ -59,6 +66,8 @@ def guest(work: Path, env: dict) -> bytes:
         raise ValueError("Expected a Windows ARM64 PE32+ console executable.")
     if b"CW_WINDOWS_D3D12_V1\n" not in data or b"graphics_d3d12" not in data:
         raise ValueError("Missing Windows D3D12 diagnostics protocol.")
+    if b"Local graphics check only." not in data:
+        raise ValueError("Missing local Windows graphics report.")
     return data
 
 
@@ -120,8 +129,12 @@ def build(output: Path) -> Path:
     TMP.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="windows-tools-build-", dir=TMP) as folder:
         env = dict(PATH=os.environ.get("PATH", os.defpath), LC_ALL="C", HOME=folder, TMPDIR=folder)
+        def command(flag):
+            return CMD.format(exe=EXE, flag=flag).replace("\n", "\r\n").encode("ascii")
+
         files = {EXE: guest(Path(folder), env),
-                 "Diagnostics.cmd": CMD.replace("\n", "\r\n").encode("ascii"),
+                 "Diagnostics.cmd": command(FLAG),
+                 "Graphics.cmd": command(GRAPHICS_FLAG),
                  "README.txt": README.replace("\n", "\r\n").encode("ascii")}
         source = io.BytesIO()
         with tarfile.open(fileobj=source, mode="w") as archive:

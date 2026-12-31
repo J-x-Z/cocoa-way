@@ -82,8 +82,15 @@ To copy the tool without networking, use the separate **Cocoa-Way Windows ARM64 
 next to a preview assembled with `--windows-tools`. To build just the image, run
 `python3 -IBS scripts/build-windows-tools.py --output "$PWD/target/Windows-tools.iso"`
 from an external checkout with Go installed and an existing target directory.
-The disc includes the executable and an optional `Diagnostics.cmd` to request
-both D3D11 and D3D12 results. Neither runs automatically.
+Nothing runs automatically. Double-click **Graphics.cmd** in Windows for a
+one-time local adapter and D3D11/D3D12 check without VirtIO serial. It runs
+`--graphics-local` (Windows ARM64 or x64 binaries only), prints the results
+in that window and pauses. Nothing is installed, saved or sent to the host.
+Exit 0 means a report was printed, not that a device was created; 3 is a
+30-second timeout. This is not a driver or a benchmark.
+
+For results in Cocoa-Way instead, use **Diagnostics.cmd** with the signed
+VirtIO serial driver and the diagnostic port described below.
 
 If the executable is on a data CD, choose **More > Start + Diagnostics & Tools ISO…**
 instead. This boots the same installed system, attaches the CD read-only and
