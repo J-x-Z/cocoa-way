@@ -7,7 +7,7 @@ with --cargo-sources DIR in prepare.py or build-surface-kit.py. No user config,
 credentials, local path crates or build products are included.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
@@ -115,17 +115,41 @@ def arguments(parser):
     parser.add_argument("--cargo-sources-sha256", help="approved tree digest from scripts/cargo_sources.py")
 
 
+def source_flags(directory, guest):
+    # Keep package/file/line in panics without embedding the developer's home,
+    # checkout or temporary vendor location. Cargo's encoded form keeps spaces.
+    current = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
+    flags = current.split("\x1f") if current else []
+    if current is None:
+        flags.extend(arg for arg in os.environ.get("RUSTFLAGS", "").split(" ") if arg)
+    cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    rustup = Path(os.environ.get("RUSTUP_HOME", Path.home() / ".rustup"))
+    roots = [(ROOT, "src"), (directory or cargo / "registry/src", "crates"),
+             (rustup / "toolchains", "rust")]
+    if guest:
+        roots.append((guest.parent.parent, "guest-rust"))
+    # rustc gives the last matching prefix priority.
+    for path, name in sorted(roots, key=lambda pair: len(pair[0].parts)):
+        if not path.is_absolute() or path == Path("/"):
+            continue
+        require("\x1f" not in str(path), "invalid Cargo path separator")
+        flags.append(f"--remap-path-prefix={path}=/cocoa-way/{name}")
+    return "\x1f".join(flags)
+
+
 @contextmanager
 def selected(args):
     root, pin = args.cargo_sources, args.cargo_sources_sha256
-    if root is None and pin is None:
-        yield
-        return
-    require(root and pin and re.fullmatch("[0-9a-f]{64}", pin), "supply --cargo-sources and --cargo-sources-sha256")
-    directory = root.absolute()
-    require(fingerprint(directory, *inventory()) == pin, "Cargo source tree or workspace locks changed")
-    with tempfile.TemporaryDirectory(dir=scratch(), prefix=".cw-cargo-home-") as tmp:
-        settings = cargo_env(Path(tmp), directory)
+    with ExitStack() as stack:
+        directory = root.absolute() if root else None
+        settings = {}
+        if directory or pin is not None:
+            require(directory and pin and re.fullmatch("[0-9a-f]{64}", pin),
+                    "supply --cargo-sources and --cargo-sources-sha256")
+            require(fingerprint(directory, *inventory()) == pin, "Cargo source tree or workspace locks changed")
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=scratch(), prefix=".cw-cargo-home-"))
+            settings.update(cargo_env(Path(tmp), directory))
+        settings["CARGO_ENCODED_RUSTFLAGS"] = source_flags(directory, args.guest_rustc)
         previous = {k: os.environ.get(k) for k in settings}
         try:
             os.environ.update(settings)
