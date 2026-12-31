@@ -485,14 +485,14 @@ static BOOL actionClosed(NSDictionary *e, BOOL quiet, unsigned n) {
 // The renderer can outlive a context. CTX_CREATE/DESTROY delimit generations;
 // only a balanced zero-resource notification closes a renderer epoch.
 typedef cw_venus_context Context;
-typedef struct { uint64_t size; BOOL device; } Blob;
 typedef struct {
     unsigned opens, closes, pending, begins, ends, active, probes, games, concurrent, frameContexts;
     unsigned waiting, attachDue, resources;
-    uint32_t displayOwner;
+    uint32_t displayOwner, displayResource, retiringID;
     BOOL displayBound, capsetRead;
     Context context[CW_VENUS_DRAW_CONTEXTS + CW_GAME_SLOT];
-    Blob queue[32];
+    cw_venus_blob_book blobs;
+    uint64_t callbackSerial, callbackSize, callbackOffset;
     BOOL finalUnref;
     uint64_t maps, mapReplies, unmaps, mappedDevice, peakDevice;
     uint64_t bytesLive, retiring, peakBytes, accounted, completed, finalSyncs, setupFences;
@@ -513,11 +513,12 @@ static BOOL actionSpan(Epoch *p, NSDictionary *e, uint64_t *submissions, uint64_
     for (size_t i=0; i<sizeof p->context/sizeof *p->context; ++i) {
         Context *c=&p->context[i];
         if (!c->active || c->id!=id64) continue;
-        if (!cw_venus_submit_order(c,p->pending,p->retiring,p->resources,p->mappedDevice,24))
+        BOOL mapped=cw_venus_device_mapped(&p->blobs,c);
+        if (!cw_venus_submit_order(c,p->pending,p->retiring,p->resources,mapped,24))
             return NO;
         Context next=*c;
         for (size_t k=0; k<n; ++k)
-            if (!cw_venus_submit(&next,(bits[k/8]>>(k%8))&1,56,24,p->mappedDevice!=0)) return NO;
+            if (!cw_venus_submit(&next,(bits[k/8]>>(k%8))&1,56,24,mapped)) return NO;
         *fences+=next.fences-c->fences;
         *submissions+=n;
         *c=next;
@@ -536,6 +537,10 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
         if (cmd!=519 || (op!=CW_VN_CREATE && op!=CW_VN_DESTROY) ||
             !ordinal || ordinal>CW_VN_RINGS) return NO;
     }
+    BOOL resourceCmd=cmd==268 || cmd==520 || cmd==521 || cmd==514 || cmd==515 || cmd==258;
+    uint64_t resource=number(e[@"resource"]);
+    if ((resourceCmd ? (!resource || resource>UINT32_MAX) : e[@"resource"]!=nil) ||
+        (cmd!=520 && e[@"map_offset"]) || (op!=CW_VN_CREATE && e[@"vn_resource"])) return NO;
     if (ctx>UINT32_MAX || ring>1 || number(e[@"generation"]) || !boolean(e[@"fenced"],ring==1 || (cmd==519 && bytes==48)) ||
         (ring && cmd!=519) || fences>submissions || (p->finalUnref && cmd!=258) ||
         (cmd!=519 && !cw_venus_reply_order(p->pending,cmd,p->retiring,p->resources))) return NO;
@@ -564,17 +569,20 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
             if (p->resources || p->active || p->bytesLive || p->retiring) return NO;
             ++p->opens;
         }
-        *c=(Context){.active=YES,.id=(uint32_t)ctx};
+        *c=(Context){.active=YES,.id=(uint32_t)ctx,.lifetime=p->begins+1};
         ++p->begins;
         ++p->active;
         p->concurrent=MAX(p->active,p->concurrent);
         return YES;
     }
+    cw_venus_blob *blob=resourceCmd ? cw_venus_blob_find(&p->blobs,resource) : NULL;
     if (cmd==258) {
         if (ctx || bytes!=32 || !p->resources || p->pending!=258) return NO;
-        if (!p->retiring || p->retiring>p->bytesLive) return NO;
+        if (!p->retiring || p->retiring>p->bytesLive || resource!=p->retiringID ||
+            !blob || blob->bytes!=p->retiring || !cw_venus_blob_unref(blob)) return NO;
         p->bytesLive-=p->retiring;
         p->retiring=0;
+        p->retiringID=0;
         --p->resources;
         p->pending=0;
         p->finalUnref=NO;
@@ -583,8 +591,26 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
     if (p->opens!=p->closes+1) return NO;
     if (cmd==520 || cmd==521) {
         if (ctx || p->pending!=cmd || bytes!=(cmd==520 ? 40 : 32)) return NO;
-        if (cmd==520) { ++p->mapReplies; ++p->attachDue; }
-        else ++p->unmaps;
+        if (cmd==520) {
+            if (!p->waiting || number(e[@"map_offset"])!=p->callbackOffset ||
+                !cw_venus_blob_map(blob,p->callbackSerial,p->callbackSize)) return NO;
+            --p->waiting;
+            ++p->mapReplies;
+            ++p->attachDue;
+            if (blob->device) {
+                p->mappedDevice+=blob->bytes;
+                p->peakDevice=MAX(p->peakDevice,p->mappedDevice);
+            }
+        } else {
+            if (!blob || p->retiring || blob->bytes>p->bytesLive ||
+                (blob->device && blob->bytes>p->mappedDevice) ||
+                !cw_venus_blob_unmap(blob,p->callbackSerial,p->callbackSize)) return NO;
+            if (blob->device) p->mappedDevice-=blob->bytes;
+            p->retiring=blob->bytes;
+            p->retiringID=blob->id;
+            ++p->unmaps;
+        }
+        p->callbackSerial=p->callbackSize=p->callbackOffset=0;
         p->pending=cmd==520 ? 0 : 258;
         return YES;
     }
@@ -593,41 +619,42 @@ static BOOL actionReply(Epoch *p, NSDictionary *e, uint64_t submissions, uint64_
     switch (cmd) {
         case 268: {
             uint64_t n=number(e[@"blob_size"]);
-            BOOL device=number(e[@"blob_id"])!=0;
+            BOOL device=number(e[@"blob_id"])!=0, frame=!device && n==CW_VENUS_FRAME_BYTES;
             if (bytes!=56 || number(e[@"blob_flags"])!=1 || number(e[@"blob_mem"])!=2 ||
-                p->waiting>=sizeof p->queue/sizeof *p->queue || c->created!=c->attached || !n || n%16384) return NO;
-            if (!device && n==CW_VENUS_FRAME_BYTES) {
+                p->resources>=CW_VENUS_GAME_RESOURCES || blob || !n || n%16384) return NO;
+            if (frame) {
                 if (!CW_GAME_SLOT || !cw_venus_frame_create(c,n,device,
                     p->begins==1 && p->active==1 && !p->resources)) return NO;
-                c->frameSlot=true;
-                p->displayOwner=c->id;
             } else if (c->frameSlot || (c->created<2 &&
                        (device || n!=(c->created==0 ? 147456 : MIB)))) return NO;
-            if (n>192*MIB-p->bytesLive) return NO;
+            if (n>192*MIB-p->bytesLive ||
+                !cw_venus_blob_create(&p->blobs,c,resource,n,device)) return NO;
+            if (frame) {
+                c->frameSlot=true;
+                p->displayOwner=c->id;
+                p->displayResource=(uint32_t)resource;
+            }
             p->bytesLive+=n;
             p->peakBytes=MAX(p->peakBytes,p->bytesLive);
             ++p->resources;
-            ++c->created;
-            c->pendingDevice=device;
-            p->queue[p->waiting++]=(Blob){n,device};
+            ++p->waiting;
             return YES;
         }
         case 514:
-            if (bytes!=32 || !p->attachDue || c->attached>=c->created) return NO;
+            if (bytes!=32 || !p->attachDue || !cw_venus_blob_attach(blob,c)) return NO;
             --p->attachDue;
-            c->deviceBlobs+=c->pendingDevice;
-            c->pendingDevice=NO;
-            ++c->attached;
             return YES;
         case 515:
-            if (bytes!=32 || c->detached>=c->attached) return NO;
-            ++c->detached;
-            return YES;
-        case 519:
+            return bytes==32 && cw_venus_blob_detach(blob,c);
+        case 519: {
+            BOOL mapped=cw_venus_device_mapped(&p->blobs,c);
+            cw_venus_blob *backing=op==CW_VN_CREATE ?
+                cw_venus_blob_find(&p->blobs,number(e[@"vn_resource"])) : NULL;
             return cw_venus_submit_order(c,p->pending,p->retiring,p->resources,
-                                         p->mappedDevice,number(e[@"submit_bytes"])) &&
+                                         mapped,number(e[@"submit_bytes"])) &&
                    cw_venus_submit_record(c,ring,bytes,number(e[@"submit_bytes"]),
-                                          p->mappedDevice!=0,op,ordinal);
+                                          mapped,op,ordinal,backing);
+        }
         case 513:
             if (bytes!=24 || !p->active) return NO;
             switch (cw_venus_closed_role(c)) {
@@ -657,7 +684,8 @@ static BOOL actionMap(Epoch *p,NSDictionary *e,BOOL opening,BOOL begin,
     if (p->opens!=p->closes+1 || !p->resources || (opening && !p->active)) return NO;
     uint64_t size=number(e[@"bytes"]), retained=number(e[@"retained"]);
     if (begin) {
-        if (state[@"begin"] || p->pending || !boolean(e[@"success"],YES) ||
+        if (state[@"begin"] || p->pending || p->callbackSerial || (opening && !p->waiting) ||
+            !boolean(e[@"success"],YES) ||
             number(e[@"monotonic_ns"])==UINT64_MAX || retained!=live.count+opening ||
             (!opening && !live.count)) return NO;
         state[@"begin"]=e;
@@ -671,33 +699,12 @@ static BOOL actionMap(Epoch *p,NSDictionary *e,BOOL opening,BOOL begin,
         if (![initial[key] isEqual:e[key]]) return NO;
     if (!mapping(e,opening,seen,live) || retained!=live.count) return NO;
     [state removeObjectForKey:@"begin"];
-    id key=e[@"serial"];
-    if (opening) {
-        // MAP does not carry a context or resource ID. Match only the size
-        // and memory class: reject ambiguous classes, never invent ownership.
-        int match=-1;
-        for (unsigned i=0;i<p->waiting;i++) if (p->queue[i].size==size) {
-            if (match!=-1 && p->queue[match].device!=p->queue[i].device) return NO;
-            match=(int)i;
-        }
-        if (match<0) return NO;
-        BOOL device=p->queue[match].device;
-        p->queue[match]=p->queue[--p->waiting];
-        state[key]=CW_BOOL(device);
-        ++p->maps;
-        if (device) {
-            p->mappedDevice+=size;
-            p->peakDevice=MAX(p->peakDevice,p->mappedDevice);
-        }
-    } else {
-        if (!state[key] || p->retiring || size>p->bytesLive) return NO;
-        p->retiring=size;
-        if ([state[key] boolValue]) {
-            if (p->mappedDevice<size) return NO;
-            p->mappedDevice-=size;
-        }
-        [state removeObjectForKey:key];
-    }
+    // Only the following successful virtio reply identifies this mapping.
+    // Never guess its owner or memory class from a matching allocation size.
+    p->callbackSerial=number(e[@"serial"]);
+    p->callbackSize=size;
+    p->callbackOffset=number(e[@"offset"]);
+    if (opening) ++p->maps;
     p->pending=opening ? 520 : 521;
     return YES;
 }
@@ -708,7 +715,9 @@ static BOOL actionClose(Epoch *p,NSDictionary *e,uint64_t submissions,uint64_t f
         p->mappedDevice || p->waiting || p->attachDue || !p->maps || p->mapReplies!=p->maps ||
         p->unmaps!=p->maps || !actionClosed(e,YES,p->opens)) return NO;
     // The renderer closes before the last UNREF response, not after it.
-    if (!p->retiring || p->retiring!=p->bytesLive ||
+    cw_venus_blob *last=cw_venus_blob_find(&p->blobs,p->retiringID);
+    if (!last || last->phase!=CW_VN_DETACHED || last->serial || last->bytes!=p->retiring ||
+        !p->retiring || p->retiring!=p->bytesLive ||
         p->accounted!=submissions || p->completed!=fences) return NO;
     p->finalUnref=YES;
     ++p->closes;
@@ -883,7 +892,7 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
                 pos!=1 || epoch.begins!=1 || epoch.active!=1 ||
                 epoch.resources!=1 || epoch.bytesLive!=CW_VENUS_FRAME_BYTES ||
                 epoch.maps!=1 || live.count!=1 || epoch.pending || pending[@"begin"] ||
-                e.count!=4 || !id64 || id64>UINT32_MAX || number(e[@"type"])!=3 ||
+                e.count!=4 || !id64 || id64!=epoch.displayResource || number(e[@"type"])!=3 ||
                 number(e[@"bytes"])!=CW_VENUS_FRAME_BYTES) ok=NO;
             epoch.displayBound=YES;
         } else if ([name isEqual:@"g2_shared_frames"]) {
@@ -928,7 +937,8 @@ NSDictionary *CWEvidence(NSString *host, NSString *serial, NSArray<NSString *> *
             totalAt = index;
             drained = quiet && actionClosed(e, NO,epoch.closes) &&
                 !epoch.resources && !epoch.pending && !epoch.finalUnref && !epoch.active &&
-                !epoch.bytesLive && !epoch.retiring && !epoch.waiting && !epoch.attachDue &&
+                !epoch.bytesLive && !epoch.retiring && !epoch.retiringID && !epoch.callbackSerial &&
+                !epoch.waiting && !epoch.attachDue &&
                 epoch.maps==seen.count && epoch.maps==epoch.mapReplies && epoch.maps==epoch.unmaps;
             peak = number(e[@"peak_blob_bytes"]);
             if (!peak || peak!=epoch.peakBytes || peak > 192*MIB || number(e[@"replies"]) != replies ||

@@ -45,6 +45,8 @@ final class VenusWireOwner {
     private(set) var failures = 0
     private(set) var submissions = 0, gpuCompletions = 0
     private(set) var peakBytes: UInt64 = 0
+    private(set) var peakResources: UInt32 = 0
+    private(set) var refusedSlots: UInt64 = 0, refusedBytes: UInt64 = 0, refusedSize: UInt64 = 0
     private(set) var wakeChecks: UInt64 = 0, wakeTimeouts: UInt64 = 0, sleepRetries: UInt64 = 0
     private var asyncPins: [UInt32] = []
     private(set) var asyncToken: UInt64 = 0
@@ -107,7 +109,9 @@ final class VenusWireOwner {
         }
 #endif
         try require(g2_renderer_blob_create(native, context, resource, blob, size, 1), "stream-backed CREATE_BLOB")
-        peakBytes = max(peakBytes, g2_renderer_counts(native).bytes)
+        let usage = g2_renderer_counts(native)
+        peakResources = max(peakResources, usage.resources)
+        peakBytes = max(peakBytes, usage.bytes)
         var pointer: UnsafeMutableRawPointer?, bytes: UInt64 = 0, cache: UInt32 = 0
         let result = g2_renderer_blob_map(native, resource, &pointer, &bytes, &cache)
         guard result == 0, let pointer, bytes == size, cache == 1 else {
@@ -245,6 +249,9 @@ final class VenusWireOwner {
             wakeChecks += actual.wake_checks
             wakeTimeouts += actual.wake_timeouts
             sleepRetries += actual.sleep_retries
+            refusedSlots += actual.refused_slots
+            refusedBytes += actual.refused_bytes
+            refusedSize += actual.refused_size
             self.native = nil; nativeCloses += 1
             onQuiescent?(["renderer_closed": true, "close_result": result,
                 "contexts": actual.contexts, "resources": actual.resources, "maps": actual.maps, "pins": actual.pins,
@@ -421,7 +428,7 @@ final class VenusGuestBoundary {
     func confirmStopped() { generation += 1; stopped = true; lifecycle = .stopped; contexts.removeAll(); core.confirmStopped(); owner.stop() }
 }
 
-func hostBlobSlots(game: Bool) -> Int { game ? 24 : 16 }
+func hostBlobSlots(game: Bool) -> Int { game ? Int(CW_VENUS_GAME_RESOURCES) : 16 }
 
 // Per-owner value snapshot, invalidated by every write to resources. An
 // insertion in another context can also change Dictionary traversal order.

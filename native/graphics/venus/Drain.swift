@@ -165,7 +165,9 @@ final class VenusVZProvider: NSObject, G2HostProvider, VZCustomVirtioDeviceConfi
                 "cw_peak": streams.map { $0.peak }.max() ?? 0,
                 "cw_stream_bytes": streams.reduce(0) { $0 + $1.plannedBytes }, "replies": replies, "failures": failures + backend.owner.failures,
                 "submissions": backend.owner.submissions, "gpu_context_fences": backend.owner.gpuCompletions,
-                "peak_blob_bytes": backend.owner.peakBytes,
+                "peak_blob_bytes": backend.owner.peakBytes, "peak_blob_count": backend.owner.peakResources,
+                "refused_slots": backend.owner.refusedSlots, "refused_bytes": backend.owner.refusedBytes,
+                "refused_size": backend.owner.refusedSize,
                 "native_opens": backend.owner.nativeOpens, "native_closes": backend.owner.nativeCloses,
                 "actual_live_resets": 0,
                 "aliases": addressSpace.retainedCount,
@@ -306,7 +308,16 @@ extension VenusVZProvider {
         }
 #endif
         if command == 0x207, packet.length >= 32 {
-            let extra = proof.map { ",\"vn_op\":\($0.op),\"vn_ring\":\($0.ring)" } ?? ""
+            let extra = proof.map { entry -> String in
+                let fields = ",\"vn_op\":\(entry.op),\"vn_ring\":\(entry.ring)"
+#if CW_GAME_SESSION
+                if entry.op == UInt32(CW_VN_CREATE) {
+                    let id = cw_venus_ring_resource(&self.ringBook, packet.context, entry.ring)
+                    return fields + ",\"vn_resource\":\(id)"
+                }
+#endif
+                return fields
+            } ?? ""
             let line = """
                 {"code":\(status.rawValue),"command":519,"context":\(packet.context),"event":"g2_venus_reply","fenced":\(hasFence),"generation":\(generation),"request_bytes":\(packet.length),"ring":\(packet.ring),"submit_bytes":\(packet.size)\(extra)}\n
                 """
@@ -316,6 +327,18 @@ extension VenusVZProvider {
         var fields: [String: Any] = ["command": command, "code": status.rawValue,
             "fenced": hasFence, "generation": generation, "request_bytes": packet.length,
             "context": packet.context, "ring": packet.ring]
+#if CW_GAME_SESSION
+        if let request = control, request.count >= 32 {
+            switch command {
+            case 0x10c, 0x208, 0x209, 0x202, 0x203, 0x102:
+                fields["resource"] = GPUWire.u32(request, 24)
+                if command == 0x208, request.count == 40 {
+                    fields["map_offset"] = GPUWire.u64(request, 32)
+                }
+            default: break
+            }
+        }
+#endif
         if command == 0x10c, let request = control, request.count >= 56 {
             fields["blob_size"] = GPUWire.u64(request, 48)
             fields["blob_id"] = GPUWire.u64(request, 40)

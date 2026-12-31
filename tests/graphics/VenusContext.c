@@ -121,10 +121,12 @@ static void ring_commands(void) {
     assert(!cw_venus_ring_read(destroy, sizeof destroy).op);
     assert(cw_venus_ring_confirm(&book, 4, a) == 1);
     assert(cw_venus_ring_confirm(&book, 4, b) == 2);
+    assert(cw_venus_ring_resource(&book, 4, 2) == 21);
     assert(!cw_venus_ring_confirm(&book, 4, b));
     assert(!cw_venus_ring_confirm(&book, 5, d));
     assert(cw_venus_ring_confirm(&book, 5, b) == 1);
     assert(cw_venus_ring_confirm(&book, 4, d) == 2);
+    assert(!cw_venus_ring_resource(&book, 4, 2));
     assert(!cw_venus_ring_confirm(&book, 4, d));
     cw_venus_ring_forget(&book, 5, b.resource);
     assert(!cw_venus_ring_confirm(&book, 5, d));
@@ -132,32 +134,91 @@ static void ring_commands(void) {
     assert(cw_venus_ring_confirm(&book, 4, b) == 1);
 }
 
+static void interleaved_blobs(void) {
+    cw_venus_blob_book book = {0};
+    cw_venus_context a = {.active=true, .id=4, .lifetime=1};
+    cw_venus_context b = {.active=true, .id=5, .lifetime=2};
+    cw_venus_context reused = {.active=true, .id=4, .lifetime=3};
+    assert(!cw_venus_blob_create(&book, &a, 0, 32768, false));
+    assert(!cw_venus_blob_create(&book, &a, UINT64_MAX, 32768, false));
+    assert(cw_venus_blob_create(&book, &a, 31, 32768, false));
+    assert(cw_venus_blob_create(&book, &a, 32, 32768, true));
+    assert(!cw_venus_blob_create(&book, &b, 31, 32768, true));
+    assert(cw_venus_blob_create(&book, &b, 33, 32768, false));
+    cw_venus_blob *x = cw_venus_blob_find(&book, 31);
+    cw_venus_blob *y = cw_venus_blob_find(&book, 32);
+    assert(!cw_venus_blob_attach(x, &a));
+    assert(!cw_venus_blob_map(x, 24, 16384));
+    assert(cw_venus_blob_map(y, 24, 32768));
+    assert(cw_venus_blob_map(x, 25, 32768));
+    assert(!cw_venus_blob_map(y, 26, 32768));
+    assert(!cw_venus_blob_attach(x, &b));
+    assert(cw_venus_blob_attach(x, &a) && !a.deviceBlobs);
+    assert(cw_venus_blob_attach(y, &a) && a.deviceBlobs == 1);
+    assert(!cw_venus_blob_attach(y, &a));
+    assert(cw_venus_device_mapped(&book, &a) && !cw_venus_device_mapped(&book, &b));
+    assert(!cw_venus_device_mapped(&book, &reused));
+    assert(!cw_venus_blob_detach(y, &reused));
+    assert(!cw_venus_blob_unmap(y, 25, 32768));
+    assert(cw_venus_blob_unmap(y, 24, 32768));
+    assert(!cw_venus_blob_unref(y) && !cw_venus_device_mapped(&book, &a));
+    assert(cw_venus_blob_detach(y, &a) && cw_venus_blob_unref(y));
+    assert(cw_venus_blob_detach(x, &a) && !cw_venus_blob_unref(x));
+    assert(!cw_venus_blob_create(&book, &reused, 31, 32768, false));
+    assert(cw_venus_blob_unmap(x, 25, 32768) && cw_venus_blob_unref(x));
+    assert(cw_venus_blob_create(&book, &reused, 31, 32768, true));
+    x = cw_venus_blob_find(&book, 31);
+    assert(cw_venus_blob_map(x, 26, 32768) && !cw_venus_device_mapped(&book, &reused));
+    assert(cw_venus_blob_attach(x, &reused) && cw_venus_blob_detach(x, &reused));
+    assert(cw_venus_device_mapped(&book, &reused));
+    assert(cw_venus_blob_unmap(x, 26, 32768) && !cw_venus_device_mapped(&book, &reused));
+    for (unsigned i=2; i<CW_VENUS_GAME_RESOURCES; ++i)
+        assert(cw_venus_blob_create(&book, &b, 100+i, 16384, false));
+    assert(!cw_venus_blob_create(&book, &b, 999, 16384, false));
+}
+
+static cw_venus_blob *setup_ring(cw_venus_blob_book *book, cw_venus_context *c) {
+    assert(cw_venus_blob_create(book, c, 1, 147456, false));
+    cw_venus_blob *b = cw_venus_blob_find(book, 1);
+    assert(cw_venus_blob_map(b, 1, 147456) && cw_venus_blob_attach(b, c));
+    return b;
+}
+
 static void multiple_rings(void) {
-    cw_venus_context c = {.active=true, .created=2, .attached=2};
+    cw_venus_blob_book book = {0};
+    cw_venus_context c = {.active=true, .id=4, .lifetime=1};
+    cw_venus_blob *primary = setup_ring(&book, &c);
     assert(!cw_venus_submit(&c, 0, 172, 140, false));
-    assert(cw_venus_submit_record(&c, 0, 172, 140, false, CW_VN_CREATE, 1));
+    assert(cw_venus_submit_record(&c, 0, 172, 140, false, CW_VN_CREATE, 1, primary));
     assert(cw_venus_submit(&c, 0, 56, 24, false));
     c.deviceBlobs = 1;
-    c.created = c.attached = 7;
+    c.created = c.attached = 3;
     assert(cw_venus_submit(&c, 1, 56, 24, true));
+    for (unsigned i = 2; i <= 5; ++i)
+        assert(cw_venus_blob_create(&book, &c, i, 32768, false));
     for (unsigned i = 2; i <= 5; ++i) {
-        assert(!cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i + 1));
-        assert(cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i));
-        assert(!cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i));
+        cw_venus_blob *b = cw_venus_blob_find(&book, i);
+        assert(cw_venus_blob_map(b, i, 32768));
+        assert(!cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i, b));
+        assert(cw_venus_blob_attach(b, &c));
+        assert(!cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i + 1, b));
+        assert(cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i, b));
+        assert(!cw_venus_submit_record(&c, 0, 188, 156, true, CW_VN_CREATE, i + 1, b));
+        assert(!cw_venus_blob_detach(b, &c));
     }
     const unsigned order[] = {3,5,4,2};
     for (unsigned i = 0; i < 4; ++i) {
         cw_venus_context before = c;
         assert(!cw_venus_submit(&c, 0, 48, 16, false));
-        assert(!cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, 6));
-        assert(!cw_venus_submit_record(&c, 1, 48, 16, false, CW_VN_DESTROY, order[i]));
-        assert(!cw_venus_submit_record(&c, 0, 56, 24, false, CW_VN_DESTROY, order[i]));
+        assert(!cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, 6, NULL));
+        assert(!cw_venus_submit_record(&c, 1, 48, 16, false, CW_VN_DESTROY, order[i], NULL));
+        assert(!cw_venus_submit_record(&c, 0, 56, 24, false, CW_VN_DESTROY, order[i], NULL));
         assert(!memcmp(&before, &c, sizeof c));
-        assert(cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, order[i]));
-        assert(!cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, order[i]));
+        assert(cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, order[i], NULL));
+        assert(!cw_venus_submit_record(&c, 0, 48, 16, false, CW_VN_DESTROY, order[i], NULL));
         assert(!cw_venus_submit(&c, 0, 56, 24, true));
-        assert(!cw_venus_submit_record(&c, 0, 188, 156, false, CW_VN_CREATE, 6));
-        ++c.detached;
+        assert(!cw_venus_submit_record(&c, 0, 188, 156, false, CW_VN_CREATE, 6, NULL));
+        assert(cw_venus_blob_detach(cw_venus_blob_find(&book, order[i]), &c));
         cw_venus_context closed = c;
         closed.detached = closed.attached;
         assert(cw_venus_closed_role(&closed) == (i == 3 ? CW_VENUS_RENDER : CW_VENUS_INVALID));
@@ -167,6 +228,7 @@ static void multiple_rings(void) {
 
 int main(void) {
     ring_commands();
+    interleaved_blobs();
     multiple_rings();
 #ifdef CW_VENUS_WAKE
     wake_hints();
@@ -200,9 +262,11 @@ int main(void) {
     shared.submits = 1;
     assert(cw_venus_closed_role(&shared) == CW_VENUS_INVALID);
 
-    cw_venus_context setup = {.active = true, .created = 2, .attached = 2};
+    cw_venus_blob_book book = {0};
+    cw_venus_context setup = {.active=true, .id=3, .lifetime=1};
+    cw_venus_blob *primary = setup_ring(&book, &setup);
     assert(!cw_venus_submit(&setup, 1, 32, 0, false));
-    assert(cw_venus_submit_record(&setup, 0, 172, 140, false, CW_VN_CREATE, 1));
+    assert(cw_venus_submit_record(&setup, 0, 172, 140, false, CW_VN_CREATE, 1, primary));
     assert(cw_venus_submit(&setup, 0, 56, 24, false));
 
     // An adapter inquiry can synchronize its control queues before there
@@ -215,8 +279,8 @@ int main(void) {
     assert(setup.setupFences == 1 && setup.fences == 1 && setup.submits == 3);
     cw_venus_context draw = setup;
     assert(cw_venus_submit(&setup, 0, 56, 24, false));
-    assert(cw_venus_submit_record(&setup, 0, 48, 16, false, CW_VN_DESTROY, 1));
-    assert(!cw_venus_submit_record(&setup, 0, 48, 16, false, CW_VN_DESTROY, 1));
+    assert(cw_venus_submit_record(&setup, 0, 48, 16, false, CW_VN_DESTROY, 1, NULL));
+    assert(!cw_venus_submit_record(&setup, 0, 48, 16, false, CW_VN_DESTROY, 1, NULL));
     assert(!cw_venus_submit(&setup, 1, 32, 0, true));
     assert(cw_venus_closed_role(&setup) == CW_VENUS_INVALID);
     setup.detached = 4;
@@ -244,7 +308,7 @@ int main(void) {
     assert(cw_venus_submit(&draw, 1, 56, 24, false));
     assert(!cw_venus_submit_order(&draw, 258, 16384, 2, 16384, 24));
     assert(!cw_venus_submit(&draw, 1, 56, 24, false));
-    assert(cw_venus_submit_record(&draw, 0, 48, 16, false, CW_VN_DESTROY, 1));
+    assert(cw_venus_submit_record(&draw, 0, 48, 16, false, CW_VN_DESTROY, 1, NULL));
     assert(!cw_venus_submit_order(&draw, 258, 16384, 2, 16384, 24));
     draw.detached = 5;
     assert(cw_venus_closed_role(&draw) == CW_VENUS_RENDER);

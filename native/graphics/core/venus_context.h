@@ -4,10 +4,11 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "venus_limits.h"
 
 typedef struct {
-    bool active, terminal, finalSync, pendingDevice, frameSlot;
-    uint32_t id, created, attached, detached;
+    bool active, terminal, finalSync, frameSlot;
+    uint32_t id, lifetime, created, attached, detached;
     uint32_t liveRings;
     uint64_t submits, fences, setupFences, deviceBlobs;
 } cw_venus_context;
@@ -67,7 +68,7 @@ static inline cw_venus_ring_command cw_venus_ring_read(const void *payload, uint
 }
 
 // Called only after the renderer and the virtio reply both succeeded.
-// The game profile has at most 24 live resources. No allocation or hashing.
+// The ring bound is independent of the device-wide resource budget.
 static inline uint32_t cw_venus_ring_confirm(cw_venus_ring_book *book, uint32_t context,
                                               cw_venus_ring_command cmd) {
     if (!context || (cmd.op != CW_VN_CREATE && cmd.op != CW_VN_DESTROY)) return 0;
@@ -91,6 +92,15 @@ static inline uint32_t cw_venus_ring_confirm(cw_venus_ring_book *book, uint32_t 
     return ordinal;
 }
 
+static inline uint32_t cw_venus_ring_resource(const cw_venus_ring_book *book,
+                                               uint32_t context, uint32_t ordinal) {
+    for (unsigned i = 0; i < CW_VN_RINGS; ++i) {
+        const cw_venus_ring_entry *r = &book->live[i];
+        if (r->context == context && r->ordinal == ordinal) return r->resource;
+    }
+    return 0;
+}
+
 // DETACH invalidates the backing; CTX_DESTROY (resource zero) ends this
 // lifetime even if a later CTX_CREATE reuses the same numeric context ID.
 static inline void cw_venus_ring_forget(cw_venus_ring_book *book, uint32_t context, uint32_t resource) {
@@ -112,6 +122,94 @@ static inline bool cw_venus_frame_create(const cw_venus_context *c, uint64_t byt
                                          bool device, bool initial) {
     return initial && c->active && !c->created && !c->attached && !c->frameSlot &&
            !c->submits && !device && bytes == CW_VENUS_FRAME_BYTES;
+}
+
+// Global resource IDs survive CTX_DESTROY until UNREF. A reused numeric
+// context must not inherit any of the previous lifetime's attachments.
+enum cw_venus_phase { CW_VN_CREATED, CW_VN_MAPPED, CW_VN_ATTACHED, CW_VN_DETACHED };
+typedef struct {
+    uint32_t id, context, lifetime, ring;
+    uint64_t bytes, serial;
+    enum cw_venus_phase phase;
+    bool device;
+} cw_venus_blob;
+typedef struct { cw_venus_blob slots[CW_VENUS_GAME_RESOURCES]; } cw_venus_blob_book;
+
+static inline cw_venus_blob *cw_venus_blob_find(cw_venus_blob_book *book, uint64_t id) {
+    if (!id || id > UINT32_MAX) return 0;
+    for (unsigned i = 0; i < CW_VENUS_GAME_RESOURCES; ++i)
+        if (book->slots[i].id == id) return &book->slots[i];
+    return 0;
+}
+
+static inline bool cw_venus_blob_owned(const cw_venus_blob *b, const cw_venus_context *c) {
+    return b && b->id && c->active && b->context == c->id && b->lifetime == c->lifetime;
+}
+
+static inline bool cw_venus_blob_create(cw_venus_blob_book *book, cw_venus_context *c,
+                                         uint64_t id, uint64_t bytes, bool device) {
+    if (!c->active || !c->id || !c->lifetime || c->terminal || c->finalSync ||
+        !id || id > UINT32_MAX || !bytes || c->created == UINT32_MAX) return false;
+    cw_venus_blob *slot = 0;
+    for (unsigned i = 0; i < CW_VENUS_GAME_RESOURCES; ++i) {
+        if (book->slots[i].id == id) return false;
+        if (!book->slots[i].id && !slot) slot = &book->slots[i];
+    }
+    if (!slot) return false;
+    *slot = (cw_venus_blob){.id=(uint32_t)id, .context=c->id, .lifetime=c->lifetime,
+                            .bytes=bytes, .device=device, .phase=CW_VN_CREATED};
+    ++c->created;
+    return true;
+}
+
+static inline bool cw_venus_blob_map(cw_venus_blob *b, uint64_t serial, uint64_t bytes) {
+    if (!b || !b->id || b->phase != CW_VN_CREATED || !serial || b->bytes != bytes) return false;
+    b->serial = serial;
+    b->phase = CW_VN_MAPPED;
+    return true;
+}
+
+static inline bool cw_venus_blob_attach(cw_venus_blob *b, cw_venus_context *c) {
+    if (!cw_venus_blob_owned(b, c) || b->phase != CW_VN_MAPPED ||
+        c->attached >= c->created || c->terminal || c->finalSync) return false;
+    b->phase = CW_VN_ATTACHED;
+    c->deviceBlobs += b->device;
+    ++c->attached;
+    return true;
+}
+
+static inline bool cw_venus_blob_detach(cw_venus_blob *b, cw_venus_context *c) {
+    if (!cw_venus_blob_owned(b, c) || b->phase != CW_VN_ATTACHED ||
+        c->detached >= c->attached || (b->ring > 1 && (c->liveRings & (1u << (b->ring - 1)))))
+        return false;
+    b->phase = CW_VN_DETACHED;
+    ++c->detached;
+    return true;
+}
+
+static inline bool cw_venus_blob_unmap(cw_venus_blob *b, uint64_t serial, uint64_t bytes) {
+    if (!b || b->phase < CW_VN_ATTACHED || !serial || b->serial != serial || b->bytes != bytes)
+        return false;
+    b->serial = 0;
+    return true;
+}
+
+static inline bool cw_venus_blob_unref(cw_venus_blob *b) {
+    if (!b || b->phase != CW_VN_DETACHED || b->serial) return false;
+    *b = (cw_venus_blob){0};
+    return true;
+}
+
+// Only a real attachment can establish device work. DETACH alone does not
+// prove the post-UNMAP boundary for the final synchronization fence.
+static inline bool cw_venus_device_mapped(const cw_venus_blob_book *book,
+                                         const cw_venus_context *c) {
+    for (unsigned i = 0; i < CW_VENUS_GAME_RESOURCES; ++i) {
+        const cw_venus_blob *b = &book->slots[i];
+        if (b->device && b->serial && b->phase >= CW_VN_ATTACHED && cw_venus_blob_owned(b, c))
+            return true;
+    }
+    return false;
 }
 
 // After UNMAP_BLOB, a context may detach or finish teardown before the
@@ -141,7 +239,7 @@ static inline bool cw_venus_submit_order(const cw_venus_context *c, uint64_t pen
 // It must match the transport's fence count but cannot attest a draw.
 static inline bool cw_venus_submit_record(cw_venus_context *c, uint64_t ring,
                                           uint64_t request, uint64_t payload, bool mappedDevice,
-                                          uint64_t op, uint64_t ordinal) {
+                                          uint64_t op, uint64_t ordinal, cw_venus_blob *backing) {
     if (!c->active || c->frameSlot || !c->attached || c->submits == UINT64_MAX ||
         ring > 1 || payload > UINT32_MAX || request != payload + 32 ||
         (!payload && !ring) || (c->submits < 2 && (ring || request != (c->submits ? 56 : 172))) ||
@@ -152,17 +250,23 @@ static inline bool cw_venus_submit_record(cw_venus_context *c, uint64_t ring,
     // live ring is possible. A setup-only probe never earns this exception.
     if (c->terminal && (op != CW_VN_DESTROY || !c->deviceBlobs || c->fences <= c->setupFences))
         return false;
+    if (backing && op != CW_VN_CREATE) return false;
     if (request == 172 || request == 188 || request == 48) {
-        if (ring || !ordinal || ordinal > CW_VN_RINGS || c->created != c->attached ||
-            c->attached <= c->detached) return false;
+        if (ring || !ordinal || ordinal > CW_VN_RINGS || c->attached <= c->detached) return false;
         uint32_t bit = 1u << (ordinal - 1);
         if (request == 48) {
-            if (op != CW_VN_DESTROY || !(c->liveRings & bit)) return false;
+            if (op != CW_VN_DESTROY || c->created != c->attached || !(c->liveRings & bit)) return false;
             c->liveRings &= ~bit;
             c->terminal = true;
         } else {
+            // Other creates may still be waiting. This ring's exact backing
+            // must already have completed MAP and ATTACH in this lifetime.
             if (op != CW_VN_CREATE || (request == 172) != !c->submits ||
+                !cw_venus_blob_owned(backing, c) || backing->phase != CW_VN_ATTACHED ||
+                !backing->serial || backing->device || backing->ring ||
+                (request == 172 && backing->bytes != 147456) ||
                 c->liveRings != bit - 1 || c->attached - c->detached < ordinal) return false;
+            backing->ring = (uint32_t)ordinal;
             c->liveRings |= bit;
         }
     } else if (op || ordinal) return false;
@@ -189,14 +293,14 @@ static inline bool cw_venus_submit_record(cw_venus_context *c, uint64_t ring,
 
 static inline bool cw_venus_submit(cw_venus_context *c, uint64_t ring,
                                    uint64_t request, uint64_t payload, bool mappedDevice) {
-    return cw_venus_submit_record(c, ring, request, payload, mappedDevice, 0, 0);
+    return cw_venus_submit_record(c, ring, request, payload, mappedDevice, 0, 0, 0);
 }
 
 static inline enum cw_venus_role cw_venus_closed_role(const cw_venus_context *c) {
     // The primary ring can be reclaimed by context teardown. Every auxiliary
     // ring needs its own explicit, successful destroy before CTX_DESTROY.
     if (!c->active || c->created != c->attached || c->attached != c->detached ||
-        (c->liveRings & ~1u) || c->pendingDevice || c->fences < c->setupFences ||
+        (c->liveRings & ~1u) || c->fences < c->setupFences ||
         c->submits < c->fences)
         return CW_VENUS_INVALID;
     if (c->frameSlot)

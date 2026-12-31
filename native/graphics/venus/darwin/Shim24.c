@@ -52,7 +52,7 @@ static bool wait_hint(G2RendererCounts *counts, uint32_t context, uint32_t ring,
 #endif
 
 enum { MAX_CONTEXTS = CW_VENUS_DRAW_CONTEXTS + G2_GAME_SLOT, MAX_RESOURCES = 16,
-       GAME_RESOURCES = 24, VENUS_CAPSET = 4 };
+       GAME_RESOURCES = CW_VENUS_GAME_RESOURCES, VENUS_CAPSET = 4 };
 static const uint64_t budget = 1024 * 1024;
 static const uint64_t graphics_budget = 16 * 1024 * 1024;
 static const uint64_t hd_budget = 18 * 1024 * 1024;
@@ -328,7 +328,14 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
         per_blob = GAME_SLOT_BYTES;
     }
 #endif
-    if (bytes > per_blob || r->counts.bytes > r->budget - bytes) return ENOSPC;
+    if (bytes > per_blob) {
+        r->counts.refused_size++;
+        return ENOSPC;
+    }
+    if (bytes > r->budget || r->counts.bytes > r->budget - bytes) {
+        r->counts.refused_bytes++;
+        return ENOSPC;
+    }
     /* Mesa replaces the command pool before dropping the previous mapping.
      * Reserve only that one full-size zero-id allocation, not extra images. */
     if ((r->budget == bridge_1080_budget || r->budget == app_1080_budget ||
@@ -354,6 +361,7 @@ int g2_renderer_blob_create(G2Renderer *r, uint32_t context, uint32_t id,
         r->counts.bytes += bytes;
         return 0;
     }
+    r->counts.refused_slots++;
     return ENOSPC;
 }
 int g2_renderer_blob_map(G2Renderer *r, uint32_t id, void **pointer,
