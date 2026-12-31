@@ -38,7 +38,7 @@ WINDOWS = set("""
 actxprxy.dll advapi32.dll advpack.dll apisetschema.dll avrt.dll bcrypt.dll bcryptprimitives.dll
 cabinet.dll cfgmgr32.dll cmd.exe combase.dll comctl32.dll comdlg32.dll coml2.dll compstui.dll
 conhost.exe crypt32.dll cryptbase.dll cryptnet.dll cryptsp.dll cryptui.dll d2d1.dll
-d3d10_1.dll d3d10core.dll d3d11.dll d3dcompiler_47.dll dbghelp.dll dhcpcsvc.dll dinput.dll
+d3d10_1.dll d3d10core.dll d3d11.dll d3dcompiler_47.dll dbghelp.dll dcomp.dll dhcpcsvc.dll dinput.dll
 dinput8.dll dnsapi.dll dwmapi.dll dwrite.dll dxcore.dll dxgi.dll explorer.exe gdi32.dll
 gdiplus.dll glu32.dll hid.dll hidclass.sys hidparse.sys hnetcfg.dll imagehlp.dll imm32.dll
 iphlpapi.dll jsproxy.dll kerberos.dll kernel32.dll kernelbase.dll libarm64ecfex.dll
@@ -309,7 +309,7 @@ def base_files(paths, manifest, seen):
                 with gzip.GzipFile(fileobj=f, mode="rb") as source:
                     collect(files, source, UMU + "/", runtime)
                 check((len(files) - before[0], sum(map(len, files.values())) - before[1])
-                      == (397, 222461442) and sum(n.startswith(PFX) for n in files) == 94,
+                      == (398, 223116802) and sum(n.startswith(PFX) for n in files) == 94,
                       "unexpected ARM64 release subset")
             elif name == UMU + ".sha512sum":
                 check(f.read().split() == [pins[UMU + ".tar.gz"]["sha512"].encode(),
