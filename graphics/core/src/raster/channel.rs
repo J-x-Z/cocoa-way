@@ -23,6 +23,8 @@ const PREFIX: usize = 16;
 pub trait ReceiveStorage<B> {
     fn allocate(&mut self, bytes: usize, replaces: bool) -> B;
 
+    /// Return independent, unpublished storage or None. A large band may
+    /// also be an inset rectangle when the slot supports direct row reads.
     #[cfg(feature = "frame-lease")]
     fn spare(&mut self, _base: &B, _busy: bool, _large_band: bool) -> Option<B> {
         None
@@ -65,6 +67,8 @@ pub struct Channel<M, P> {
     chunk: usize,
     #[cfg(feature = "app-slot")]
     slot: Option<super::slot::Slot>,
+    #[cfg(all(feature = "app-slot", feature = "frame-lease"))]
+    managed: bool,
     failed: bool,
 }
 
@@ -81,6 +85,8 @@ impl<M, P> Channel<M, P> {
             chunk: link.max_chunk(),
             #[cfg(feature = "app-slot")]
             slot: None,
+            #[cfg(all(feature = "app-slot", feature = "frame-lease"))]
+            managed: link.managed_game(),
             failed: false,
         })
     }
@@ -229,44 +235,92 @@ impl<M: Read + Write, P: Write> Channel<M, P> {
 }
 
 impl<B: std::ops::DerefMut<Target = [u8]> + Clone> super::Offer<'_, B> {
-    fn read_into(
+    #[cfg(feature = "frame-lease")]
+    fn accept_snapshot(self, fresh: B, len: usize) -> io::Result<()> {
+        let ready = Self {
+            expected: len,
+            replaces: true,
+            ..self
+        };
+        ready.accept_pixels(fresh, None).map_err(|_| invalid())
+    }
+
+    fn read_into<M: Read + Write, P: Read>(
         self,
         storage: &mut impl ReceiveStorage<B>,
-        read: impl FnOnce(&mut [u8]) -> io::Result<()>,
+        channel: &mut Channel<M, P>,
     ) -> io::Result<()> {
+        let c = self.decoded.commit;
         #[cfg(feature = "frame-lease")]
         let spare = if !self.replaces && self.expected != 0 {
-            let c = self.decoded.commit;
             let old = self.receiver.image(c.surface).ok_or_else(invalid)?;
-            let mut damage = self.decoded.damage();
-            let band = damage
-                .next()
-                .filter(|r| r.w == c.pixels.w && damage.next().is_none());
+            let single = {
+                let mut damage = self.decoded.damage();
+                if damage.len() == 1 {
+                    damage.next()
+                } else {
+                    None
+                }
+            };
+            let base = old.bytes();
+            let len = base.len();
+            let large = self.expected >= len / 2;
+            let band = single.filter(|r| r.w == c.pixels.w);
+            let large_band = band.is_some() && large;
+            #[cfg(feature = "app-slot")]
+            let strided = if let Some(r) = single
+                && r.w < c.pixels.w
+                && large
+                && channel.managed
+                && let Some(slot) = &mut channel.slot
+                && slot.can_read_rows(self.expected)
+            {
+                Some((r, slot))
+            } else {
+                None
+            };
+            #[cfg(feature = "app-slot")]
+            let large_band = large_band || strided.is_some();
             // Strong count is only a hint. Arc::make_mut still protects against
             // a waiting consumer upgrading its lease during the receive.
             let busy = std::sync::Arc::strong_count(old.backing()) > 1;
-            let len = old.bytes().len();
-            let large_band = band.is_some() && self.expected >= len / 2;
             if let Some(mut fresh) = storage.spare(old.backing(), busy, large_band) {
-                if fresh.len() != len {
+                let dst = &mut fresh[..];
+                if dst.len() != len {
                     return Err(invalid());
                 }
-                if let Some(r) = band {
-                    // Only unchanged rows need seeding. Never patch the live
-                    // base before both the entire payload and commit succeed.
-                    let start = r.y as usize * old.desc.stride as usize;
-                    let end = start + self.expected;
-                    fresh[..start].copy_from_slice(&old.bytes()[..start]);
-                    fresh[end..].copy_from_slice(&old.bytes()[end..]);
-                    read(&mut fresh[start..end])?;
-                    let ready = Self {
-                        expected: len,
-                        replaces: true,
-                        ..self
-                    };
-                    return ready.accept_pixels(fresh, None).map_err(|_| invalid());
+                let stride = old.desc.stride as usize;
+                #[cfg(feature = "app-slot")]
+                if let Some((r, slot)) = strided {
+                    // The offer bounds this single rectangle against the exact
+                    // retained base. Its packed notice excludes all four edges.
+                    let start = r.y as usize * stride;
+                    let end = start + r.h as usize * stride;
+                    let left = r.x as usize * 4;
+                    let right = left + r.w as usize * 4;
+                    let notice = receive_notice(&mut channel.resources, &mut channel.pixels)?;
+                    let rows = &mut dst[start..end];
+                    slot.snapshot_rows(c.serial, rows, stride, left..right, notice)?;
+                    for (to, from) in rows
+                        .chunks_exact_mut(stride)
+                        .zip(base[start..end].chunks_exact(stride))
+                    {
+                        to[..left].copy_from_slice(&from[..left]);
+                        to[right..].copy_from_slice(&from[right..]);
+                    }
+                    dst[..start].copy_from_slice(&base[..start]);
+                    dst[end..].copy_from_slice(&base[end..]);
+                    return self.accept_snapshot(fresh, len);
                 }
-                fresh.copy_from_slice(old.bytes());
+                if let Some(r) = band {
+                    let start = r.y as usize * stride;
+                    let end = start + self.expected;
+                    dst[..start].copy_from_slice(&base[..start]);
+                    dst[end..].copy_from_slice(&base[end..]);
+                    channel.receive_pixels(c.serial, &mut dst[start..end])?;
+                    return self.accept_snapshot(fresh, len);
+                }
+                dst.copy_from_slice(base);
                 Some(fresh)
             } else {
                 None
@@ -280,9 +334,22 @@ impl<B: std::ops::DerefMut<Target = [u8]> + Clone> super::Offer<'_, B> {
         if data.len() != self.expected {
             return Err(invalid());
         }
-        read(&mut data)?;
+        channel.receive_pixels(c.serial, &mut data)?;
         self.accept_pixels(data, spare).map_err(|_| invalid())
     }
+}
+
+#[cfg(feature = "app-slot")]
+fn receive_notice(
+    resources: &mut Stream,
+    pixels: &mut impl Read,
+) -> io::Result<[u8; super::slot::NOTICE]> {
+    let mut notice = [0; super::slot::NOTICE];
+    let part = resources.receive(pixels, &mut notice)?;
+    if part.kind != super::slot::READY || part.length != notice.len() {
+        return Err(invalid());
+    }
+    Ok(notice)
 }
 
 impl<M: Read + Write, P: Read> Channel<M, P> {
@@ -291,11 +358,7 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
         if let Some(slot) = &mut self.slot
             && slot.eligible(data.len())
         {
-            let mut notice = [0; super::slot::NOTICE];
-            let part = self.resources.receive(&mut self.pixels, &mut notice)?;
-            if part.kind != super::slot::READY || part.length != notice.len() {
-                return Err(invalid());
-            }
+            let notice = receive_notice(&mut self.resources, &mut self.pixels)?;
             return slot.snapshot(_serial, data, notice);
         }
         for row in data.chunks_mut(self.chunk) {
@@ -386,9 +449,7 @@ impl<M: Read + Write, P: Read> Channel<M, P> {
                     return Err(invalid());
                 }
                 let commit = offer.decoded.commit;
-                offer.read_into(&mut storage, |data| {
-                    self.receive_pixels(commit.serial, data)
-                })?;
+                offer.read_into(&mut storage, self)?;
                 Change::Updated(commit)
             }
             _ => return Err(invalid()),

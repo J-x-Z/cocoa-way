@@ -32,10 +32,33 @@ impl Capacity {
 
 type Writer = dyn FnMut(u64, &[u8]) -> io::Result<()> + Send;
 type Reader = dyn FnMut(u64, &mut [u8]) -> io::Result<()> + Send;
+#[cfg(feature = "frame-lease")]
+type RowReader = dyn FnMut(u64, Rows<'_>) -> io::Result<()> + Send;
+
+/// Private destinations for one packed slot payload. Gaps are not writable
+/// through this view and do not count towards the negotiated byte length.
+#[cfg(feature = "frame-lease")]
+pub struct Rows<'a> {
+    lines: std::slice::ChunksExactMut<'a, u8>,
+    columns: std::ops::Range<usize>,
+}
+
+#[cfg(feature = "frame-lease")]
+impl<'a> Rows<'a> {
+    pub fn payload_len(&self) -> usize {
+        self.lines.len() * self.columns.len()
+    }
+
+    pub fn into_rows(self) -> impl ExactSizeIterator<Item = &'a mut [u8]> {
+        self.lines.map(move |line| &mut line[self.columns.clone()])
+    }
+}
 
 enum Access {
     Publish(Box<Writer>),
     Snapshot(Box<Reader>),
+    #[cfg(feature = "frame-lease")]
+    Rows(Box<RowReader>),
 }
 
 pub struct Slot {
@@ -67,6 +90,25 @@ impl Slot {
             capacity,
             access: Access::Snapshot(Box::new(read)),
         }
+    }
+
+    /// Only for a locally bound managed slot. Check the mapping serial once
+    /// before and once after copying all rows; packed reads use a single row.
+    #[cfg(feature = "frame-lease")]
+    pub fn row_reader(
+        id: NonZeroU64,
+        read: impl FnMut(u64, Rows<'_>) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            id,
+            capacity: Capacity::Managed,
+            access: Access::Rows(Box::new(read)),
+        }
+    }
+
+    #[cfg(feature = "frame-lease")]
+    pub(super) fn can_read_rows(&self, len: usize) -> bool {
+        matches!(self.access, Access::Rows(_)) && self.eligible(len)
     }
 
     pub(super) fn eligible(&self, len: usize) -> bool {
@@ -102,10 +144,44 @@ impl Slot {
         if notice != self.notice(serial, data.len())? {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let Access::Snapshot(read) = &mut self.access else {
+        match &mut self.access {
+            Access::Snapshot(read) => read(serial, data),
+            #[cfg(feature = "frame-lease")]
+            Access::Rows(read) => {
+                let width = data.len();
+                let rows = Rows {
+                    lines: data.chunks_exact_mut(width),
+                    columns: 0..width,
+                };
+                read(serial, rows)
+            }
+            Access::Publish(_) => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    #[cfg(feature = "frame-lease")]
+    pub(super) fn snapshot_rows(
+        &mut self,
+        serial: u64,
+        data: &mut [u8],
+        stride: usize,
+        columns: std::ops::Range<usize>,
+        notice: [u8; NOTICE],
+    ) -> io::Result<()> {
+        if columns.is_empty() || columns.end > stride || !data.len().is_multiple_of(stride) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let rows = Rows {
+            lines: data.chunks_exact_mut(stride),
+            columns,
+        };
+        if notice != self.notice(serial, rows.payload_len())? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let Access::Rows(read) = &mut self.access else {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
-        read(serial, data)
+        read(serial, rows)
     }
 }
 

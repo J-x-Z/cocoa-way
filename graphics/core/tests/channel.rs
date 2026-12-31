@@ -386,6 +386,151 @@ fn short_band_does_not_publish_a_spare_or_retire_the_previous_lease() {
     assert!(reply.output.is_empty());
 }
 
+#[cfg(all(feature = "app-slot", feature = "frame-lease"))]
+#[test]
+fn managed_slot_snapshot_preserves_borders_and_rejects_incomplete_reads() {
+    use cocoa_way_core::raster::slot::{Capacity, Slot};
+    use std::num::NonZeroU64;
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Direct,
+        BadNotice(usize),
+        Interrupted,
+        NoSpare,
+        Unmanaged,
+        PlainReader,
+    }
+    impl cocoa_way_core::raster::ReceiveStorage<Vec<u8>> for Case {
+        fn allocate(&mut self, len: usize, replaces: bool) -> Vec<u8> {
+            assert!(matches!(
+                self,
+                Self::NoSpare | Self::Unmanaged | Self::PlainReader
+            ));
+            assert!(!replaces);
+            vec![0; len]
+        }
+        fn spare(&mut self, base: &Vec<u8>, busy: bool, large: bool) -> Option<Vec<u8>> {
+            assert!(!busy);
+            assert_eq!(large, !matches!(self, Self::Unmanaged | Self::PlainReader));
+            (large && !matches!(self, Self::NoSpare)).then(|| vec![0xaa; base.len()])
+        }
+    }
+
+    let hello = Hello {
+        lanes: LIVE | TOPLEVELS | Device::ManagedSlot.required(),
+        required: LIVE,
+        session: 7,
+        max_chunk: 4096,
+    };
+    let managed = hello.agree_device(hello, Device::ManagedSlot).unwrap();
+    let id = NonZeroU64::new(1234).unwrap();
+    let format = Some(Format::Xrgb8888);
+    let full = sized(128, 80);
+    let base: Vec<_> = (0..128 * 80 * 4).map(|i| (i % 127) as u8).collect();
+    let mut c = Commit::decode(&full).unwrap().commit;
+    c.serial = 10;
+    c.full = false;
+    // Exactly half the image, with different borders on all four sides.
+    let rect = cocoa_way_core::Rect {
+        x: 13,
+        y: 5,
+        w: 80,
+        h: 64,
+    };
+    let mut packet = [0; MAX_LEN];
+    let n = c.encode(&[rect], &mut packet).unwrap();
+    let payload: Vec<_> = (0..80 * 64 * 4).map(|i| (i % 251) as u8).collect();
+    let mut expected = base.clone();
+    for (y, src) in payload.chunks_exact(80 * 4).enumerate() {
+        let at = ((y + 5) * 128 + 13) * 4;
+        expected[at..at + src.len()].copy_from_slice(src);
+    }
+    let mut meta = Duplex::new(credit(10));
+    let mut pixels = vec![];
+    Channel::new(managed, &mut meta, &mut pixels)
+        .unwrap()
+        .with_slot(Slot::writer(id, Capacity::Managed, |_, _| Ok(())))
+        .transfer(&packet[..n], 9, format, &payload)
+        .unwrap();
+
+    for case in [
+        Case::Direct,
+        Case::BadNotice(0),
+        Case::BadNotice(8),
+        Case::BadNotice(16),
+        Case::Interrupted,
+        Case::NoSpare,
+        Case::Unmanaged,
+        Case::PlainReader,
+    ] {
+        let mut notice = pixels.clone();
+        if let Case::BadNotice(offset) = case {
+            notice[32 + offset] ^= 1;
+        }
+        let mut rx = Receiver::new(7, base.len()).unwrap();
+        rx.create(SURFACE, Source::Wayland).unwrap();
+        rx.offer(&full, 0, format)
+            .unwrap()
+            .accept(base.clone())
+            .unwrap();
+        let lease = rx.image(SURFACE).unwrap().lease();
+        let src = payload.clone();
+        let read = move |serial: u64, rows: cocoa_way_core::raster::slot::Rows<'_>| {
+            assert!(!matches!(case, Case::BadNotice(_)));
+            assert_eq!(serial, 10);
+            assert_eq!(rows.payload_len(), src.len());
+            let mut rows = rows.into_rows();
+            if matches!(case, Case::NoSpare | Case::Unmanaged) {
+                assert_eq!(rows.len(), 1);
+                rows.next().unwrap().copy_from_slice(&src);
+                return Ok(());
+            }
+            assert_eq!(rows.len(), 64);
+            for (row, packed) in rows.zip(src.chunks_exact(80 * 4)) {
+                assert!(row.iter().all(|&b| b == 0xaa));
+                row.copy_from_slice(packed);
+                if matches!(case, Case::Interrupted) {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            Ok(())
+        };
+        let slot = if matches!(case, Case::PlainReader) {
+            let src = payload.clone();
+            Slot::reader(id, Capacity::Managed, move |_, dst| {
+                dst.copy_from_slice(&src);
+                Ok(())
+            })
+        } else {
+            Slot::row_reader(id, read)
+        };
+        let mut reply = Duplex::new(meta.output.clone());
+        let mode = if matches!(case, Case::Unmanaged) {
+            link()
+        } else {
+            managed
+        };
+        let mut lane = Channel::new(mode, &mut reply, notice.as_slice())
+            .unwrap()
+            .with_slot(slot);
+        let result = lane.receive_into(&mut rx, Source::Wayland, case, |change, _| Ok(change));
+        let image = rx.image(SURFACE).unwrap();
+        if matches!(case, Case::BadNotice(_) | Case::Interrupted) {
+            assert!(result.is_err());
+            assert_eq!(image.serial, 9);
+            assert_eq!(image.bytes(), base);
+            assert_eq!(lease.acquire().unwrap().bytes(), base);
+            assert!(reply.output.is_empty());
+        } else {
+            assert_eq!(result.unwrap(), Change::Updated(c));
+            assert_eq!(image.serial, 10);
+            assert_eq!(image.bytes(), expected);
+            assert_eq!(reply.output, credit(10));
+        }
+    }
+}
+
 #[test]
 fn partial_payload_never_enters_the_receiver_or_returns_credit() {
     let mut meta = Duplex::new(credit(9));

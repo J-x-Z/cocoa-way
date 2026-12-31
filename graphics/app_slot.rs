@@ -197,30 +197,46 @@ impl Mapping {
 
     #[cfg(target_os = "macos")]
     fn copy(&self, serial: u64, bytes: &mut [u8], request: &Host) -> io::Result<()> {
-        if !self.capacity.eligible(bytes.len())
-            || self.word(1).load(Ordering::Acquire) != serial.to_le()
-        {
+        self.copy_rows(serial, bytes.len(), [bytes], request)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_rows<'a>(
+        &self,
+        serial: u64,
+        len: usize,
+        rows: impl IntoIterator<Item = &'a mut [u8]>,
+        request: &Host,
+    ) -> io::Result<()> {
+        if !self.capacity.eligible(len) || self.word(1).load(Ordering::Acquire) != serial.to_le() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         #[cfg(feature = "game-slot")]
         let start = std::time::Instant::now();
-        // SAFETY: copy only the locally admitted payload. Never borrow
-        // guest-controlled memory as a Rust slice or parse it in place.
-        unsafe {
-            libc::memcpy(
-                bytes.as_mut_ptr().cast(),
-                self.base.as_ptr().add(OFFSET).cast(),
-                bytes.len(),
-            );
+        let mut copied = 0;
+        for row in rows {
+            if row.len() > len - copied {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // SAFETY: the packed source stays within the admitted mapping.
+            // Only the independent private destination is a Rust slice.
+            unsafe {
+                libc::memcpy(
+                    row.as_mut_ptr().cast(),
+                    self.base.as_ptr().add(OFFSET + copied).cast(),
+                    row.len(),
+                );
+            }
+            copied += row.len();
         }
         #[cfg(feature = "game-slot")]
         let elapsed = start.elapsed().as_nanos() as u64;
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.word(1).load(Ordering::Acquire) != serial.to_le() {
+        if self.word(1).load(Ordering::Acquire) != serial.to_le() || copied != len {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if let Some(stats) = request.stats() {
-            stats.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            stats.bytes.fetch_add(copied as u64, Ordering::Relaxed);
             stats.frames.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "game-slot")]
             {
@@ -350,6 +366,12 @@ pub fn host(request: Host) -> io::Result<Slot> {
     if id.get() >> 32 == 0 || id.get() as u32 == 0 || map.word(1).load(Ordering::Acquire) != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    #[cfg(feature = "game-slot")]
+    if matches!(request, Host::Managed(_)) {
+        return Ok(Slot::row_reader(id, move |serial, rows| {
+            map.copy_rows(serial, rows.payload_len(), rows.into_rows(), &request)
+        }));
+    }
     Ok(Slot::reader(id, map.capacity, move |serial, bytes| {
         map.copy(serial, bytes, &request)
     }))
@@ -425,5 +447,27 @@ mod tests {
         map.copy(4, &mut out, &request).unwrap();
         assert_eq!(out[0], 8);
         assert_eq!(stats.totals(), (2, 49152));
+
+        let payload: Vec<_> = (0..16384).map(|i| (i % 251) as u8).collect();
+        file.write_all_at(&payload, OFFSET as u64).unwrap();
+        let mut padded = vec![0xaa; 64 * 264];
+        let rows = padded.chunks_exact_mut(264).map(|r| &mut r[4..260]);
+        map.copy_rows(4, payload.len(), rows, &request).unwrap();
+        for (line, src) in padded.chunks_exact(264).zip(payload.chunks_exact(256)) {
+            assert_eq!(&line[..4], &[0xaa; 4]);
+            assert_eq!(&line[4..260], src);
+            assert_eq!(&line[260..], &[0xaa; 4]);
+        }
+        assert_eq!(stats.totals(), (3, 65536));
+
+        // Change the mapping serial between two rows, without timing a race.
+        let rows = padded.chunks_exact_mut(264).enumerate().map(|(i, line)| {
+            if i == 1 {
+                file.write_all_at(&5u64.to_le_bytes(), 8).unwrap();
+            }
+            &mut line[4..260]
+        });
+        assert!(map.copy_rows(4, payload.len(), rows, &request).is_err());
+        assert_eq!(stats.totals(), (3, 65536));
     }
 }
