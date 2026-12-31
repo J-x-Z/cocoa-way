@@ -355,6 +355,10 @@ for row in io.BytesIO(raw):
         seen.setdefault(line, line)
     elif swap.fullmatch(line):
         seen.setdefault(b"swap", line)
+    elif re.fullmatch(rb"err: +DxgiFactory::CreateSwapChainForComposition: Not implemented", line):
+        seen.setdefault(b"composition", b"CW_DXGI_COMPOSITION unsupported")
+    elif re.fullmatch(rb"warn: +DxgiFactory::CreateSwapChainForComposition: Creating dummy swap chain", line):
+        seen.setdefault(b"composition", b"CW_DXGI_COMPOSITION dummy")
     if len(seen) > 64:
         sys.exit(1)
 if not seen:
