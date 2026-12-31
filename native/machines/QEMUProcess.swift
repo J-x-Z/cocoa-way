@@ -26,7 +26,8 @@ extension QEMUMachine {
         if selectedMedia?.mode.isDataISO == true { media = .data }
         else if attachments.count == 4 { media = .installer(raw: rawInstaller != nil) }
         else { media = .none }
-        return args + Self.drives(uuid: uuid, media: media)
+        let hvfTarget = arm && preparedInodes.isEmpty ? attachments[2].last : nil
+        return args + Self.drives(uuid: uuid, media: media, hvfTarget: hvfTarget)
     }
 
     enum Removable { case none, data, installer(raw: Bool) }
@@ -38,11 +39,29 @@ extension QEMUMachine {
             (media == .windowsDiagnosticsISO && attachmentCount == 4)
     }
 
-    static func drives(uuid: UUID, media: Removable) -> [String] {
+    private static func unallocated(_ target: BundleFile) -> Bool {
+        // Creation extends the raw file without writing any blocks. Inspect the
+        // pinned NVMe descriptor, not a pathname, guest contents or a sidecar.
+        let fd = target.handle.fileDescriptor
+        var info = stat(), volume = statfs()
+        return fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+            info.st_size > 0 && info.st_blocks == 0 &&
+            info.st_flags & (UInt32(SF_DATALESS) | UInt32(UF_COMPRESSED)) == 0 &&
+            fstatfs(fd, &volume) == 0 && volume.f_flags & UInt32(MNT_LOCAL) != 0
+    }
+
+    static func drives(uuid: UUID, media: Removable, hvfTarget: BundleFile? = nil) -> [String] {
+        // Boot indices survive guest resets. On a fresh HVF disk EDK2 can
+        // fall through to setup, then prefer Windows Boot Manager on restart.
+        // Explicit repair / reinstall on an allocated disk stays USB-first.
+        var systemIndex = 2
+        if case .installer = media, let hvfTarget, unallocated(hvfTarget) {
+            systemIndex = 0
+        }
         var args = ["-drive", "if=pflash,id=firmware,unit=0,file=/dev/fdset/0,format=raw,readonly=on",
                  "-drive", "if=pflash,id=variables,unit=1,file=/dev/fdset/1,format=raw",
                  "-drive", "if=none,id=system,file=/dev/fdset/2,format=raw",
-                 "-device", "nvme,drive=system,serial=\(uuid.uuidString.prefix(18)),bootindex=2"]
+                 "-device", "nvme,drive=system,serial=\(uuid.uuidString.prefix(18)),bootindex=\(systemIndex)"]
         switch media {
         case .none: break
         case .data:
