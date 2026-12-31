@@ -145,6 +145,9 @@ pub(crate) fn app_preview(
         },
         "next":next
     });
+    preview["panel"]["review"] = json!(
+        "Optionally keep the last x64 selection and arguments in memory until quit. Review last selection rechecks the files and still requires local approval. Forget clears the selection. MCP cannot read or reuse it."
+    );
     preview["large_assets"] = json!({
         "max_inline_bytes":512 << 20, "max_read_only_assets":64,
         "host_directory_shared":false, "persistent":false

@@ -131,7 +131,10 @@ selecting another directory is not permission to run an arbitrary helper.
   `cocoa-wayctl open-panel windows-apps`. No Windows installation or
   existing VM is required. Select a Windows .exe and review its files before
   launching. A DX11/DX12 hint from the executable's imports is not a compatibility
-  test. Pick a mode manually if detection is inconclusive. For a file-only check,
+  test. Pick a mode manually if detection is inconclusive. To change modes
+  between runs, opt to keep one selection in memory until quit and use
+  **Review last selection**. Files are checked again and approval is never
+  stored. Use **Forget** to clear the draft. For a file-only check,
   use `cocoa-wayctl --json app-inspect --directx FILE.exe`.
   For x64, select only the files that belong to the app. Above 512 MiB,
   up to 64 large data files are projected as read-only snapshots. The EXE,

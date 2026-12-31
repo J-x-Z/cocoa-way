@@ -46,6 +46,10 @@ and `sdl3`. These do not cover libraries loaded dynamically. If a DX12 app
 needs DirectComposition, check `session.dx12.direct_composition_single_opaque_root`.
 Only the matching long session supports a single opaque root. A short
 preview is not a substitute. Never switch session settings automatically.
+For repeated x64 runs the owner may opt to keep one selection and its
+arguments in memory until quit. **Review last selection** still needs
+approval. If the files changed, select them anew. **Forget** clears the
+draft. Never ask for its contents or try to reuse it through MCP.
 The local CLI launch form is
 `cocoa-wayctl app-run [--session] dx11|dx12 EXE` with `--asset RELATIVE_FILE`
 or `--asset-dir SUBFOLDER` under the EXE's directory, then `--` before

@@ -1823,6 +1823,31 @@ pub(crate) struct SelectedApp {
     argv: Vec<String>,
 }
 
+// A main-thread review draft, not an approval. Keep only the original stamps;
+// retaining a PickedFile here would also keep an external volume open.
+#[derive(Clone)]
+pub(crate) struct AppReview {
+    path: PathBuf,
+    stamp: std::fs::Metadata,
+    assets: Arc<std::collections::BTreeMap<PathBuf, std::fs::Metadata>>,
+    argv: Vec<String>,
+    pub(crate) mode: LocalMode,
+}
+
+impl AppReview {
+    fn reopen(self) -> Option<SelectedApp> {
+        let mut app = SelectedApp::open(self.path)?;
+        if !PickedFile::matches(&self.stamp, &app.exe.original) {
+            return None;
+        }
+        // The worker rechecks all data on its own descriptors before packing.
+        // Do not open 2,047 files on the AppKit thread or refresh their stamps.
+        app.assets = self.assets;
+        app.argv = self.argv;
+        Some(app)
+    }
+}
+
 impl std::fmt::Debug for SelectedApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SelectedApp")
@@ -1848,6 +1873,20 @@ impl SelectedApp {
             assets: Default::default(),
             argv: Vec::new(),
         })
+    }
+
+    pub(crate) fn review(&self, mode: LocalMode) -> AppReview {
+        AppReview {
+            path: self.exe.path.clone(),
+            stamp: self.exe.original.clone(),
+            assets: self.assets.clone(),
+            argv: self.argv.clone(),
+            mode,
+        }
+    }
+
+    pub(crate) fn argument_text(&self) -> String {
+        self.argv.join("\n")
     }
 
     pub(crate) fn exe(&self) -> &Path {
@@ -2038,14 +2077,19 @@ pub(crate) fn choose_heaven(
 }
 
 pub(crate) fn choose_local_app(
+    previous: Option<AppReview>,
     choose: impl FnOnce() -> Option<PathBuf>,
     confirm: impl FnOnce(&mut SelectedApp, crate::game_session::windows_payload::ImportHints) -> Option<LocalMode>,
 ) -> Result<(), String> {
     if objc2_foundation::MainThreadMarker::new().is_none() || crate::lifecycle_producers::GLOBAL.closing() {
         return Ok(());
     }
-    let Some(path) = choose() else { return Ok(()) };
-    let mut app = SelectedApp::open(path).ok_or(LOCAL_APP_SELECTION)?;
+    let mut app = if let Some(review) = previous {
+        review.reopen().ok_or(LOCAL_APP_SELECTION)?
+    } else {
+        let Some(path) = choose() else { return Ok(()) };
+        SelectedApp::open(path).ok_or(LOCAL_APP_SELECTION)?
+    };
     if app.total_bytes() > crate::game_session::windows_payload::MAX_BYTES {
         return Err(LOCAL_APP_SIZE.into());
     }

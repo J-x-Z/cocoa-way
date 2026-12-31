@@ -359,6 +359,40 @@ impl SelectedApp {
 }
 
 #[test]
+fn local_app_review_keeps_stamps_not_open_files_or_an_approval() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let exe = root.join("example.exe");
+    let data = root.join("level.dat");
+    fs::write(&exe, b"exe").unwrap();
+    fs::write(&data, b"one").unwrap();
+    let mut app = SelectedApp::open(exe.clone()).unwrap();
+    let descriptor = Arc::downgrade(&app.exe);
+    app.set_arguments("--video\n x y \n").unwrap();
+    app.add_assets(vec![data.clone()], vec![]).unwrap();
+    let review = app.review(DX12_PREVIEW);
+    drop(app);
+    assert!(descriptor.upgrade().is_none());
+    assert_eq!(review.mode, DX12_PREVIEW);
+
+    let mut cancelled = review.clone().reopen().unwrap();
+    assert!(cancelled.unchanged());
+    cancelled.clear_assets();
+    cancelled.set_arguments("different").unwrap();
+    let again = review.clone().reopen().unwrap();
+    assert_eq!(again.argument_text(), "--video\n x y ");
+    assert_eq!(again.assets().len(), 1);
+    fs::write(root.join("replacement"), b"two").unwrap();
+    fs::rename(root.join("replacement"), data).unwrap();
+    assert!(!review.clone().reopen().unwrap().unchanged());
+    fs::write(root.join("other"), b"exe").unwrap();
+    fs::rename(root.join("other"), exe).unwrap();
+    assert!(review.reopen().is_none());
+}
+
+#[test]
 fn local_app_keeps_only_explicit_files_and_literal_arguments() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
     fs::create_dir_all(&scratch).unwrap();

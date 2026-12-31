@@ -17,6 +17,9 @@ thread_local! {
     // The page is rebuilt for every worker report. Keep only the last submitted
     // form, never a request to replay or a reference to a previous page.
     static LAST_SETUP: RefCell<Option<Draft>> = const {RefCell::new(None)};
+    // Explicit opt-in, one selection for this process only. Never retain the
+    // open file, inject a launch request or expose the contents to the panel.
+    static LAST_APP: RefCell<Option<machines::AppReview>> = const {RefCell::new(None)};
     static HAD_ERROR: Cell<bool> = const {Cell::new(false)};
     static HAD_APP_ERROR: Cell<bool> = const {Cell::new(false)};
 }
@@ -28,6 +31,8 @@ enum Action {
     RestoreAppLibrary,
     ReloadAppLibrary,
     ChooseLocalApp,
+    ReviewLocalApp,
+    ForgetLocalApp,
     ChooseHeaven,
     StopLocal(Arc<machines::PreviewToken>),
     DataIso(Entry),
@@ -344,6 +349,14 @@ impl Cards<'_> {
         let can_play = !view.working && !view.preview_busy();
         if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() || view.local_run.is_some() {
             self.local_app_preview(view, can_play && view.app_storage_error.is_none());
+        }
+        if LAST_APP.with(|last| last.borrow().is_some()) {
+            let label = app_text("Review last selection…", "复核上次选择…");
+            let available = can_play && view.app_storage_error.is_none()
+                && view.local_modes.iter().any(|m| m.session || m.preview);
+            let review = self.button(label, Action::ReviewLocalApp, available);
+            let forget = self.button(app_text("Forget", "清除记录"), Action::ForgetLocalApp, true);
+            self.button_row(&self.content.body.clone(), &[review, forget]);
         }
         let library = self.preview_card(
             app_text("Proton runtime", "Proton 运行库"),
@@ -2039,13 +2052,18 @@ fn app_text_box(parent: &NSView, frame: NSRect, value: &str, editable: bool, mtm
 
 fn confirm_local_app(
     app: &mut machines::SelectedApp,
+    previous: Option<machines::LocalMode>,
     imports: ImportHints,
     modes: &[machines::LocalMode],
     dx12_opaque_root: bool,
     available: impl Fn() -> bool,
     mtm: MainThreadMarker,
-) -> Option<machines::LocalMode> {
-    let (preferred, hint) = app_mode_hint(imports.graphics, modes);
+) -> Option<(machines::LocalMode, bool)> {
+    let (detected, hint) = app_mode_hint(imports.graphics, modes);
+    let preferred = match previous {
+        Some(mode) => modes.iter().position(|m| *m == mode),
+        None => detected,
+    };
     let limits = session_note(
         modes.iter().any(|m| !m.continuous),
         modes.iter().any(|m| m.continuous),
@@ -2055,7 +2073,8 @@ fn confirm_local_app(
     let labels: Vec<_> = items.iter().map(|(_, text)| text.as_str()).collect();
     let mut selected = preferred.unwrap_or(0);
     let mut needs_mode = false;
-    let mut args = String::new();
+    let mut args = app.argument_text();
+    let mut keep = previous.is_some();
     // One prior frozen list, local to this approval. Never rescan on undo.
     let mut undo = None;
     while available() {
@@ -2065,7 +2084,20 @@ fn confirm_local_app(
         let count = app.assets().len();
         let list_height = if count > 4 { 120. } else { 62. };
         let fields = if count == 0 { 86. } else { 118. + list_height };
-        let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., fields + 40.)) };
+        let controls_y = 26.;
+        let view = unsafe { NSView::initWithFrame(mtm.alloc(), rect(0., 0., 440., controls_y + fields + 40.)) };
+        let remember = unsafe {
+            let title = app_text("Keep files, mode and arguments in memory until quit",
+                                 "退出前记住所选文件、模式和参数（仅内存）");
+            let check = NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(title), None, None, mtm,
+            );
+            check.setState(if keep { 1 } else { 0 });
+            check.setFrame(rect(0., 0., 440., 22.));
+            view.addSubview(&check);
+            check
+        };
+        let fields = fields + controls_y;
         let picker = add_popup(&view, rect(0., fields + 8., 440., 30.), &labels, selected, mtm);
         if count != 0 {
             let label = app_text("Data files", "数据文件");
@@ -2089,11 +2121,11 @@ fn confirm_local_app(
                 .map(|p| p.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("\n");
-            app_text_box(&view, rect(0., 94., 440., list_height), &files, false, mtm);
+            app_text_box(&view, rect(0., controls_y + 94., 440., list_height), &files, false, mtm);
         }
         let label = app_text("Optional arguments · one ASCII value per line, no shell", "可选参数 · 每行一个 ASCII 参数，原样传入，不经 shell 解析");
-        add_label(&view, label, rect(0., 66., 440., 20.), mtm, TextStyle::Caption);
-        let editor = app_text_box(&view, rect(0., 0., 440., 62.), &args, true, mtm);
+        add_label(&view, label, rect(0., controls_y + 66., 440., 20.), mtm, TextStyle::Caption);
+        let editor = app_text_box(&view, rect(0., controls_y, 440., 62.), &args, true, mtm);
         let question = if needs_mode {
             app_text("Choose a mode before running", "请先选择运行模式")
         } else {
@@ -2129,13 +2161,14 @@ fn confirm_local_app(
             return None;
         }
         args = input.to_string();
+        keep = unsafe { remember.state() } == 1;
         needs_mode = reply == 1001 && mode.is_none();
         if needs_mode {
             continue;
         }
         match reply {
             1001 => match app.set_arguments(&args) {
-                Ok(()) => return mode.filter(|_| available()),
+                Ok(()) => return mode.filter(|_| available()).map(|m| (m, keep)),
                 Err(error) => show_error_alert(&machine_error(error)),
             },
             1002 => {
@@ -2242,7 +2275,7 @@ fn choose_heaven() {
     }
 }
 
-fn choose_local_app() {
+fn choose_local_app(reuse: bool) {
     // Every modal loop can deliver shutdown, navigation and worker events.
     let Some(mtm) = MainThreadMarker::new() else { return };
     let (installed, dx12_opaque_root) = {
@@ -2265,7 +2298,15 @@ fn choose_local_app() {
         return;
     }
     let title = app_text("Choose Windows .exe…", "选择 Windows .exe…");
+    let previous = if reuse {
+        let Some(review) = LAST_APP.with(|last| last.borrow().clone()) else { return };
+        Some(review)
+    } else {
+        None
+    };
+    let previous_mode = previous.as_ref().map(|last| last.mode);
     let result = machines::choose_local_app(
+        previous,
         || {
             let path = choose_panel(
                 title,
@@ -2275,7 +2316,13 @@ fn choose_local_app() {
             )?;
             available().then_some(path)
         },
-        |app, imports| confirm_local_app(app, imports, &modes, dx12_opaque_root, available, mtm),
+        |app, imports| {
+            let (mode, keep) = confirm_local_app(
+                app, previous_mode, imports, &modes, dx12_opaque_root, available, mtm,
+            )?;
+            LAST_APP.with(|last| last.replace(keep.then(|| app.review(mode))));
+            Some(mode)
+        },
     );
     if let Err(error) = result
         && !crate::lifecycle_producers::GLOBAL.closing()
@@ -2313,7 +2360,12 @@ pub(super) fn dispatch(tag: usize) {
         Action::ChooseAppLibrary | Action::RestoreAppLibrary | Action::ReloadAppLibrary => {
             change_app_library(action)
         }
-        Action::ChooseLocalApp => choose_local_app(),
+        Action::ChooseLocalApp => choose_local_app(false),
+        Action::ReviewLocalApp => choose_local_app(true),
+        Action::ForgetLocalApp => {
+            LAST_APP.with(|last| last.take());
+            super::machines_changed();
+        }
         Action::ChooseHeaven => choose_heaven(),
         Action::ViewerOptions(entry) => start_viewer_options(entry),
         Action::ViewerGuide { media, clipboard, playback } => show_viewer_guide(media, clipboard, playback),
