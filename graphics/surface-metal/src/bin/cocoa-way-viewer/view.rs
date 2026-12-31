@@ -273,6 +273,7 @@ impl View {
         drawables: usize,
         demand: bool,
         initial: (MetalReceiver, Option<Window>),
+        #[cfg(feature = "game-session")] reveal_first: bool,
         #[cfg(feature = "display-credit")] events: (&Proxy, Key),
     ) -> io::Result<Self> {
         let (gpu, prepared) = initial;
@@ -325,6 +326,14 @@ impl View {
             }
         } else {
             window.set_visible(true);
+            // A managed launch warms up in the background. Order just the
+            // first mapped root above the launcher, without taking activation
+            // or changing the window level. Input still requires real focus.
+            #[cfg(feature = "game-session")]
+            if reveal_first && let Some(ns) = view.window() {
+                // SAFETY: attached to the retained window on the AppKit thread.
+                unsafe { ns.orderFrontRegardless() };
+            }
         }
         #[cfg(feature = "display-credit")]
         let screen = if !check && matches!(link, Source::Demand(_)) {

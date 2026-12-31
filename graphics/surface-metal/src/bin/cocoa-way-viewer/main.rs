@@ -160,6 +160,8 @@ impl Seat {
 struct Viewer {
     #[cfg(feature = "game-session")]
     session: Option<viewport::Session>,
+    #[cfg(feature = "game-session")]
+    reveal_first: bool,
     first_window: Option<winit::window::Window>,
     first_gpu: Option<(cocoa_way_surface_metal::MetalReceiver, f64)>,
     demand: bool,
@@ -464,6 +466,8 @@ impl Viewer {
                         drawables,
                         self.demand,
                         (gpu, self.first_window.take()),
+                        #[cfg(feature = "game-session")]
+                        std::mem::take(&mut self.reveal_first),
                         #[cfg(feature = "display-credit")]
                         (&self.proxy, c.surface),
                     )?;
@@ -1064,6 +1068,8 @@ fn main() -> io::Result<()> {
     let mut viewer = Viewer {
         #[cfg(feature = "game-session")]
         session: None,
+        #[cfg(feature = "game-session")]
+        reveal_first: true,
         first_window: None,
         first_gpu,
         demand,
