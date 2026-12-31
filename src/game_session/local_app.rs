@@ -17,12 +17,51 @@ pub(crate) struct Stats {
     pub(crate) presented_frames: u64,
     pub(crate) pointer_protocols_advertised: bool,
     pub(crate) primitive_restart_warnings: u64,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared: Option<SharedFrames>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) playback: Option<Playback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rx_to_presented: Option<Presentation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) observed_cadence: Option<super::cadence::Rate>,
+}
+
+// Slot traffic counts payloads, not presentations or copies avoided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SharedFrames {
+    frame_contexts: u64,
+    shared_frames: u64,
+    shared_frame_bytes: u64,
+}
+
+impl SharedFrames {
+    fn read(end: &serde_json::Value, unique: u64) -> io::Result<Option<Self>> {
+        if ["frame_contexts", "shared_frames", "shared_frame_bytes"]
+            .iter()
+            .all(|key| end.get(*key).is_none())
+        {
+            return Ok(None);
+        }
+        let field = |key: &str| end[key].as_u64().ok_or_else(invalid);
+        let frame_contexts = field("frame_contexts")?;
+        let shared_frames = field("shared_frames")?;
+        let shared_frame_bytes = field("shared_frame_bytes")?;
+        let surfaces = end["presentation"]["surface_frames"].as_u64().ok_or_else(invalid)?;
+        // Match receipt.m: bound the full slot count before excluding the header.
+        const SLOT_BYTES: u64 = 9 << 20;
+        if frame_contexts != 1 || surfaces == u64::MAX || unique > surfaces
+            || shared_frames > surfaces || shared_frames > u64::MAX / SLOT_BYTES
+        {
+            return Err(invalid());
+        }
+        let low = shared_frames.checked_mul(16 << 10).ok_or_else(invalid)?;
+        let high = shared_frames.checked_mul(SLOT_BYTES - 16).ok_or_else(invalid)?;
+        if !(low..=high).contains(&shared_frame_bytes) {
+            return Err(invalid());
+        }
+        Ok(Some(Self { frame_contexts, shared_frames, shared_frame_bytes }))
+    }
 }
 
 // Viewer rx and Core Animation presentedTime share the host clock. This
@@ -535,6 +574,7 @@ fn summary(end: &serde_json::Value, dx12: bool, continuous: bool) -> io::Result<
         continuous,
         gpu_frames,
         presented_frames,
+        shared: SharedFrames::read(end, unique)?,
         playback: if continuous { Playback::read(&end["playback"]) } else { None },
         rx_to_presented: Presentation::read(video, unique),
         observed_cadence: observed_cadence(video, unique),
@@ -651,9 +691,8 @@ mod tests {
         assert!(observed_cadence(&video, 101).is_none());
     }
 
-    #[test]
-    fn untimed_frames_do_not_mean_the_app_failed_or_was_shown() {
-        let mut proof = json!({
+    fn untimed_receipt() -> serde_json::Value {
+        json!({
             "presentation": {"mtl_submitted":3, "presented_nonzero":0, "unique_presented":0,
                              "presented_missing":3, "receipt_pending":0,"receipt_overflow":0},
             "cw_app_api":"d3d11", "cw_app_presented":false, "presentation_valid":false,
@@ -663,7 +702,74 @@ mod tests {
             "guest_status":0, "bridge_status":0,"viewer_exit":0,
             "native_modules_verified":true,"swapchain_verified":true,
             "pointer_protocols_advertised":false,"primitive_restart_warnings":1
+        })
+    }
+
+    #[test]
+    fn local_app_shared_frames_preserve_absence_and_measured_zero_in_json() {
+        let mut proof = untimed_receipt();
+        let output = |end: &serde_json::Value| {
+            let stats = summary(end, false, false).unwrap();
+            serde_json::to_value(crate::game_session::Played::LocalApp(stats)).unwrap()
+        };
+        let old = output(&proof);
+        let keys = ["frame_contexts", "shared_frames", "shared_frame_bytes"];
+        assert!(keys.iter().all(|key| old.get(*key).is_none()));
+
+        proof["frame_contexts"] = json!(1);
+        proof["shared_frames"] = json!(0);
+        proof["shared_frame_bytes"] = json!(0);
+        assert!(summary(&proof, false, false).is_err());
+        proof["presentation"]["surface_frames"] = json!(4);
+        let measured = output(&proof);
+        for key in keys {
+            assert_eq!(measured.get(key), proof.get(key));
+            let mut partial = proof.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(summary(&partial, false, false).is_err());
+            partial[key] = serde_json::Value::Null;
+            assert!(summary(&partial, false, false).is_err());
+        }
+        proof["shared_frame_bytes"] = json!(1);
+        assert!(summary(&proof, false, false).is_err());
+        proof["shared_frames"] = json!(4);
+        proof["shared_frame_bytes"] = json!(4 * 16384);
+        let shared = output(&proof);
+        assert_eq!(shared["shared_frames"], 4);
+        assert_eq!(shared["shared_frame_bytes"], 65536);
+        assert_eq!(shared["presented_frames"], 0);
+    }
+
+    #[test]
+    fn local_app_shared_frame_bounds_match_the_native_slot() {
+        let mut proof = json!({
+            "presentation":{"surface_frames":2}, "frame_contexts":1,
+            "shared_frames":2, "shared_frame_bytes":0
         });
+        let max = 2 * ((9 << 20) - 16);
+        for (bytes, valid) in [(32767, false), (32768, true), (max, true), (max + 1, false)] {
+            proof["shared_frame_bytes"] = json!(bytes);
+            assert_eq!(SharedFrames::read(&proof, 1).is_ok(), valid);
+        }
+        proof["shared_frame_bytes"] = json!(65536);
+        for (key, bad) in [
+            ("frame_contexts", json!(2)), ("shared_frames", json!(3)),
+            ("shared_frames", json!(-1)), ("shared_frame_bytes", json!(65536.0)),
+        ] {
+            let mut changed = proof.clone();
+            changed[key] = bad;
+            assert!(SharedFrames::read(&changed, 1).is_err());
+        }
+        let overflow = u64::MAX / (9 << 20) + 1;
+        proof["presentation"]["surface_frames"] = json!(overflow);
+        proof["shared_frames"] = json!(overflow);
+        proof["shared_frame_bytes"] = json!(overflow * 16384);
+        assert!(SharedFrames::read(&proof, 1).is_err());
+    }
+
+    #[test]
+    fn untimed_frames_do_not_mean_the_app_failed_or_was_shown() {
+        let mut proof = untimed_receipt();
         let result = summary(&proof, false, false).unwrap();
         assert_eq!(result.presented_frames, 0);
         assert_eq!(result.primitive_restart_warnings, 1);
