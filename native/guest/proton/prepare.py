@@ -264,10 +264,22 @@ class Components:
             if self.verified.get(source) != (token, pin):
                 require(hashlib.file_digest(f, "sha256").hexdigest() == pin[1],
                         "component digest: " + source.name)
-                self.verified[source] = token, pin
             yield fd, src
-            require(snapshot(os.fstat(fd)) == token == snapshot(source.lstat()),
+            after = os.fstat(fd)
+            # A first APFS clone may trim unused preallocation on a newly
+            # published archive. Rehash that case only, never a sparse disk
+            # or a changed identity, mode, size or timestamp.
+            if (src.st_blocks > after.st_blocks and after.st_blocks * 512 >= src.st_size
+                    and snapshot(after) == dict(token, allocated_blocks_512=after.st_blocks)):
+                token = snapshot(after)
+                f.seek(0)
+                require(hashlib.file_digest(f, "sha256").hexdigest() == pin[1],
+                        "component digest after clone: " + source.name)
+                after = os.fstat(fd)
+            require(after.st_nlink == 1 and after.st_uid == src.st_uid
+                    and snapshot(after) == token == snapshot(source.lstat()),
                     "source component changed during use: " + source.name)
+            self.verified[source] = token, pin
 
     def stage(self, path, pin, mode=0o400):
         if self.build_layout:
