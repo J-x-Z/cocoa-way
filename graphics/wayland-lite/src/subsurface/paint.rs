@@ -143,7 +143,23 @@ pub(super) fn compose_into(
             && y.src == 0
     }) {
         visible.next();
-        copy_root(dst, base, root.format);
+        // A directly overlaid XRGB layer (e.g. a decorated swapchain)
+        // replaces every pixel inside its clipped spans, even when scaled.
+        // Leave that part of a recycled canvas untouched until draw().
+        if let Some((f, x, y)) = visible.peek()
+            && f.format == PixelFormat::Xrgb8888
+        {
+            let stride = pixels_out.w as usize;
+            let mut start = 0;
+            for row in y.dst..y.dst + y.len {
+                let end = row * stride + x.dst;
+                copy_root(&mut dst[start..end], &base[start..end], root.format);
+                start = end + x.len;
+            }
+            copy_root(&mut dst[start..], &base[start..], root.format);
+        } else {
+            copy_root(dst, base, root.format);
+        }
     } else {
         dst.fill([0; 4]);
     }
@@ -290,6 +306,33 @@ mod tests {
             .copied()
             .map(u32::from_ne_bytes)
             .collect()
+    }
+
+    #[test]
+    fn opaque_child_leaves_only_the_exposed_border_for_the_root() {
+        let mut root = frame(1, 5, &[0x8037fe33; 20]);
+        root.format = Argb8888;
+        let child = frame(2, 3, &[0xff314281; 6]);
+        let mut reference = frame(2, 3, &[0xff314281; 6]);
+        reference.format = Argb8888;
+        let mut glass = frame(3, 2, &[0x80112277, 0x00000000]);
+        glass.format = Argb8888;
+        for (x, y) in [(1, 1), (0, 2), (-1, -1), (4, 3), (5, 0)] {
+            let expected = compose(
+                &root,
+                &[at(&root, 0, 0), at(&reference, x, y), at(&glass, 2, 1)],
+            )
+            .unwrap();
+            let actual = compose_into(
+                &root,
+                &[at(&root, 0, 0), at(&child, x, y), at(&glass, 2, 1)],
+                Some(vec![0xde; root.pixels.len()]),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(actual.pixels, expected.pixels, "origin {x},{y}");
+        }
     }
 
     #[test]
