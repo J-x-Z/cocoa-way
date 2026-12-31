@@ -89,9 +89,39 @@ impl Frame {
     }
 }
 
+// One image worker timestamps updates before AppKit. Keep only the two
+// largest arrival gaps, including updates later replaced in the latch.
+#[cfg(feature = "game-session")]
+#[derive(Default)]
+struct Arrivals {
+    last: f64,
+    count: u64,
+    worst: [(f64, u64); 2],
+}
+
+#[cfg(feature = "game-session")]
+impl Arrivals {
+    fn note(&mut self, now: f64) {
+        if !now.is_finite() || now <= self.last {
+            return;
+        }
+        let gap = now - self.last;
+        if self.count > 0 && gap > self.worst[1].0 {
+            self.worst[1] = (gap, self.count);
+            if gap > self.worst[0].0 {
+                self.worst.swap(0, 1);
+            }
+        }
+        self.last = now;
+        self.count += 1;
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub counter: Counter,
+    #[cfg(feature = "game-session")]
+    arrivals: Arrivals,
     pending: Vec<(Presentation, Option<Rc<Frame>>)>,
     stats: Stats,
 }
@@ -104,6 +134,10 @@ impl Report {
 
     // Inspect once, before retain/coalescing or any Metal upload retries.
     pub fn observe(&mut self, update: &crate::Update) -> Option<u16> {
+        #[cfg(feature = "game-session")]
+        if let Some(rx) = update.received {
+            self.arrivals.note(rx);
+        }
         #[cfg(feature = "panel-lab")]
         if let Some(track) = &mut self.stats.native {
             let image = update.rx.image(update.commit.surface)?;
@@ -162,6 +196,19 @@ impl Report {
                 break;
             }
             std::thread::sleep(left.min(Duration::from_millis(1)));
+        }
+        #[cfg(feature = "game-session")]
+        if self.arrivals.count >= 2 {
+            let [(first, at), (second, other)] = self.arrivals.worst;
+            let _ = writeln!(
+                io::stdout().lock(),
+                "CW_RX_GAP observed={} after={} ns={} next_after={} next_ns={}",
+                self.arrivals.count,
+                at,
+                (first * 1e9).round() as u64,
+                other,
+                (second * 1e9).round() as u64
+            );
         }
         let _ = self.write_lines(io::stdout().lock());
     }
@@ -418,6 +465,17 @@ mod tests {
         stats.returned(None, Some(8.));
         assert_eq!((stats.nonzero, stats.unique), (6, 3));
         assert_eq!(stats.samples, [10_000_000, 20_000_000]);
+    }
+
+    #[cfg(feature = "game-session")]
+    #[test]
+    fn arrival_gaps_exclude_the_initial_clock_and_count_before_coalescing() {
+        let mut arrivals = Arrivals::default();
+        for rx in [6700.0, 6700.25, f64::NAN, 6702., 6701., 6705., 6705.5] {
+            arrivals.note(rx);
+        }
+        assert_eq!(arrivals.count, 5);
+        assert_eq!(arrivals.worst, [(3., 3), (1.75, 2)]);
     }
 
     #[cfg(feature = "game-session")]
