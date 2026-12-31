@@ -300,12 +300,15 @@ impl GameSession {
         argv: &[String],
         selected: impl Fn(&Path, &std::fs::Metadata) -> bool,
     ) -> io::Result<(Self, ChildStdout)> {
-        Self::prepare_local_mode(dx12, continuous, exe, assets, argv, selected, || true, |_| {})?.start(false)
+        let x86 = windows_payload::is_x86_exe(exe)?;
+        Self::prepare_local_mode(dx12, continuous, x86, exe, assets, argv, selected, || true, |_| {})?
+            .start(false)
     }
 
     pub(crate) fn prepare_local_mode(
         dx12: bool,
         continuous: bool,
+        x86: bool,
         exe: &Path,
         assets: &[PathBuf],
         argv: &[String],
@@ -313,9 +316,18 @@ impl GameSession {
         active: impl Fn() -> bool,
         report: impl Fn(windows_payload::PackProgress),
     ) -> io::Result<PreparedLocal> {
-        let route = if continuous { Route::Session } else { Route::Preview };
+        let route = if x86 {
+            if dx12 || !continuous {
+                return Err(io::Error::other("32-bit EXEs require app-run --session dx11."));
+            }
+            Route::X86
+        } else if continuous {
+            Route::Session
+        } else {
+            Route::Preview
+        };
         Self::prepare_package(dx12, route, &active, |root| {
-            windows_payload::pack(root, dx12, exe, assets, argv, selected, &active, report)
+            windows_payload::pack(root, dx12, x86, exe, assets, argv, selected, &active, report)
         })
     }
 
@@ -362,7 +374,11 @@ impl GameSession {
         let runtime = super::library::Lease::acquire(dir)?;
         let discover = |api| route.runner(&runtime.root, api);
         let runner = discover(dx12)
-            .ok_or_else(|| io::Error::other("Missing or invalid local Proton preview runtime."))?;
+            .ok_or_else(|| io::Error::other(if route == Route::X86 {
+                "Missing or invalid 32-bit DX11 runtime. Select a matching library built with --include-wow64."
+            } else {
+                "Missing or invalid local Proton preview runtime."
+            }))?;
         let kit = runner.parent().ok_or_else(invalid)?;
         let root = kit.parent().ok_or_else(invalid)?;
         launch_storage(root)?;
@@ -453,7 +469,7 @@ pub(super) fn finish(
         }
     };
     let continuous = route != Route::Preview;
-    let pin = route.pin(dx12);
+    let pin = route.pin(dx12).ok_or_else(invalid)?;
     let end = fte::panel_envelope(
         bytes,
         code,

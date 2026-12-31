@@ -2,6 +2,15 @@
 #if READY_QA || !READY_UMU
 #error Local applications require the interactive UMU supervisor
 #endif
+#ifndef CW_I386_GENERAL
+#define CW_I386_GENERAL 0
+#endif
+#if CW_I386_GENERAL && (CW_I386_GENERAL != 1 || CW_I386 != 1 || CW_DX12 || CW_COMPOSITION)
+#error General PE32 receipts require the WoW64 DX11 seat
+#endif
+// Only the catalog puts its native PE and DXVK modules in app/bin.
+// Both PE32 seats still require the same i386 DXVK version below.
+#define CW_I386_CATALOG (CW_I386 && !CW_I386_GENERAL)
 
 static NSArray *words(NSString *s) { return [s componentsSeparatedByString:@" "]; }
 
@@ -222,7 +231,7 @@ static BOOL appJournal(NSMutableDictionary *r, NSString *serial, NSArray *hashNa
         NSDictionary *f=appFields([body substringFromIndex:NSMaxRange(space)]);
         if (!f) return NO;
         if ([tag isEqual:@"CW_APP_PREFIX"]) {
-#if CW_I386
+#if CW_I386_CATALOG
             if (prefix || ![body isEqual:@"CW_APP_PREFIX exe=Heaven.exe version=win10 scope=AppDefaults method=user.reg seed=before-servers readback=1 reg_clients=0"]) return NO;
 #else
             if (prefix || ![body isEqual:@"CW_APP_PREFIX exe=game.exe version=win10 scope=AppDefaults method=user.reg seed=before-servers readback=1 reg_clients=0"]) return NO;
@@ -234,7 +243,7 @@ static BOOL appJournal(NSMutableDictionary *r, NSString *serial, NSArray *hashNa
             profile=YES;
         } else if ([tag isEqual:@"CW_APP_BEGIN"]) {
             if (!profile || started || ![pid isEqual:controller] ||
-#if CW_I386
+#if CW_I386_CATALOG
                 ![body isEqual:@"CW_APP_BEGIN route=umu11 profile=interactive uid=65534 net=lo ports=4 app=Heaven.exe"]) return NO;
 #else
                 ![body isEqual:@"CW_APP_BEGIN route=umu11 profile=interactive uid=65534 net=lo ports=4 app=game.exe"]) return NO;
@@ -333,7 +342,7 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
 #endif
     // Wine helpers have their own reduced Wayland globals. Identify the
     // primary Windows process by its native PE, not a fixed Wine PID.
-#if CW_I386
+#if CW_I386_CATALOG
     NSRegularExpression *image=pattern(@"(?im)^([0-9a-f]{4,8}):[0-9a-f]{4,8}:trace:loaddll:build_module Loaded L\"[^\"\\r\\n]*\\\\\\\\kit\\\\\\\\app\\\\\\\\bin\\\\\\\\Heaven\\.exe\" at [0-9a-f]+: native\\r?$");
 #else
     NSRegularExpression *image=pattern(@"(?im)^([0-9a-f]{4,8}):[0-9a-f]{4,8}:trace:loaddll:build_module Loaded L\"[^\"\\r\\n]*\\\\\\\\kit\\\\\\\\app\\\\\\\\game\\.exe\" at [0-9a-f]+: native\\r?$");
@@ -353,7 +362,7 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
                 relative |= [line containsString:@"=zwp_relative_pointer_manager_v1 version=1 id="];
             } else if ([line containsString:@":trace:loaddll:build_module Loaded "] &&
                        [line hasSuffix:@": native"]) {
-#if CW_I386
+#if CW_I386_CATALOG
                 dxgi |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\bin\\\\dxgi.dll\" at "];
 #else
                 dxgi |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\dxgi.dll\" at "];
@@ -364,7 +373,7 @@ static BOOL guest(NSMutableDictionary *r, NSString *serial, NSString *host, NSAr
 #if CW_DX12
                 api |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\d3d12.dll\" at "];
 #else
-#if CW_I386
+#if CW_I386_CATALOG
                 api |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\bin\\\\d3d11.dll\" at "];
 #else
                 api |= [line.lowercaseString containsString:@"\\\\kit\\\\app\\\\d3d11.dll\" at "];

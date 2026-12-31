@@ -70,7 +70,7 @@ pub(crate) fn app_preview(
         None if selected => ("selected_unavailable", "not_checked",
             "Selected app runtime unavailable or incompatible. Reconnect the external drive or select a matching folder in Windows Apps. Reset to check beside the app. No fallback was started."),
         None if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => ("unsupported_host", "not_checked",
-            "Local Windows x64 apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
+            "Local Windows apps require the ARM64 version of Cocoa-Way on an Apple silicon Mac."),
         None if paired.is_some() => ("paired_unavailable", "not_checked",
             "Paired runtime missing or incompatible. Keep the matching runtime folder beside the app on the original external APFS drive, or select it in Windows Apps."),
         None => ("no_entry", "not_checked",
@@ -79,11 +79,41 @@ pub(crate) fn app_preview(
     let mut next = advice.to_owned();
     if suggest && x64 {
         next.push_str(" Select the EXE locally in Windows Apps. Add data files or subfolders (up to 2,047 files, 8 GiB including the EXE), review the list and enter one literal ASCII argument per line. CLI: --asset RELATIVE_FILE or --asset-dir SUBFOLDER, then -- before app arguments. For SDL, add --asset SDL2.dll or --asset SDL3.dll only when the adjacent file matches official_x64_sdl. Only explicitly chosen subfolders under the EXE directory include visible files recursively. Up to 64 large ordinary data files use read-only snapshots. The rest, including the EXE and SDL, must fit in 512 MiB. No folder is shared. A missing presentation timestamp is not proof of a visible frame.");
-    } else if suggest {
+    }
+    if suggest && entries.x86 {
+        next.push_str(" For a 32-bit EXE select a long DX11 session in Windows Apps. Keep the EXE and data within 512 MiB. No companion DLLs.");
+    } else if suggest && !x64 {
         next.push_str(" Only the catalog runtime is available. Select the original Heaven 4.0 Basic folder in Windows Apps. The owner starts it locally.");
     }
     let sdl: Value = serde_json::from_str(include_str!("../native/guest/proton/sdl_pins.json"))
         .expect("bundled SDL inventory");
+    let any_session = session11 || session12 || entries.x86;
+    let session = json!({
+        "dx11":{"pinned_entry":session11, "launch":(suggest && session11).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
+        "dx12":{"pinned_entry":session12,
+                "direct_composition_single_opaque_root":session12 && entries.dx12_opaque_root,
+                "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
+        "x86_dx11":{"pinned_entry":entries.x86, "arch":"x86","api":"dx11","driver":"DXVK",
+                    "guest":"WoW64", "experimental":true, "max_total_bytes":536870912,
+                    "companion_dlls":false, "compatibility_verified":false,
+                    "launch":(suggest && entries.x86).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
+        "max_seconds":null, "startup_limit_seconds":140, "persistent_disk":false,
+        "audio":any_session, "microphone":false,
+        "view":{
+            "pinned_entry":any_session, "automatic_fullscreen":false,
+            "mcp_can_change":false,
+            "menu":"View > Enter Full Screen keeps the game resolution. For the next window resize, turn on Keep Game Resolution When Resizing. This is a local setting for each window."
+        },
+        "controller":{
+            "pinned_entry":any_session, "device_checked":false,
+            "enabled_by_default":false, "focus_only":true, "max_controllers":1,
+            "mcp_can_enable":false,
+            "connect":"In the game window choose Gamepad > Connect Gamepad. One extended controller, XInput preview. Losing focus releases it."
+        },
+        "playback":"Output only, 48 kHz stereo on the default Mac device. Device availability is checked at runtime. A callback counts returned samples, not measured sound.",
+        "pointer":"When the focused app requests capture, press F8. Check the window title for confirmation, failure or timeout. Esc, F8 or loss of focus releases the pointer.",
+        "stop":"Quit the app, use Stop in its panel or Ctrl-C in its launching terminal. The 78 s limit is for previews only. Disk, log and startup limits still apply."
+    });
     let mut preview = json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
         "library":{"user_selected":selected, "matching_entries":matched,
@@ -95,10 +125,10 @@ pub(crate) fn app_preview(
             "mcp_reads_files":false, "auto_run":false,
             "import_hints":{
                 "dcomp":"If the app needs DirectComposition, check session.dx12.direct_composition_single_opaque_root. Only this DX12 session supports a single opaque root, not a short preview.",
-                "sdl":"For sdl2 or sdl3, select the matching official_x64_sdl file locally beside the EXE with Add Data. No automatic search or download.",
+                "sdl":"For x64 sdl2 or sdl3, select the matching official_x64_sdl file locally beside the EXE with Add Data. No automatic search or download.",
                 "scope":"Positive import hints only. Libraries loaded at runtime may not appear."
             },
-            "panel":"Choose a Windows .exe and review the available modes. Direct and delay imports can suggest DX11 or DX12, not prove compatibility. For both or unknown, choose the API supported by the program."
+            "panel":"Choose a Windows .exe and review the available modes. 32-bit apps only have a long DX11 session. Direct and delay imports can suggest DX11 or DX12, not prove compatibility. For both or unknown, choose the API supported by the program."
         },
         "dx11":{"pinned_entry":dx11,"driver":"DXVK",
                 "launch":(suggest && dx11).then_some("cocoa-wayctl app-run dx11 FILE.exe")},
@@ -121,32 +151,11 @@ pub(crate) fn app_preview(
         "panel_stop":"Stop also cancels file preparation in Windows Apps, for both previews and sessions. Wait for cleanup before restarting.",
         "official_x64_sdl":sdl,
         "limits":"Trusted standalone x64 EXE, up to 8 GiB including data; after projecting at most 64 data files, the rest must fit in 512 MiB. Only listed SDL builds may be selected individually beside the EXE. No other DLLs, installers, account sign-in, saved changes or automatic downloads.",
-        "session":{
-            "dx11":{"pinned_entry":session11, "launch":(suggest && session11).then_some("cocoa-wayctl app-run --session dx11 FILE.exe")},
-            "dx12":{"pinned_entry":session12,
-                    "direct_composition_single_opaque_root":session12 && entries.dx12_opaque_root,
-                    "launch":(suggest && session12).then_some("cocoa-wayctl app-run --session dx12 FILE.exe")},
-            "max_seconds":null, "startup_limit_seconds":140, "persistent_disk":false,
-            "audio":session11 || session12, "microphone":false,
-            "view":{
-                "pinned_entry":session11 || session12, "automatic_fullscreen":false,
-                "mcp_can_change":false,
-                "menu":"View > Enter Full Screen keeps the game resolution. For the next window resize, turn on Keep Game Resolution When Resizing. This is a local setting for each window."
-            },
-            "controller":{
-                "pinned_entry":session11 || session12, "device_checked":false,
-                "enabled_by_default":false, "focus_only":true, "max_controllers":1,
-                "mcp_can_enable":false,
-                "connect":"In the game window choose Gamepad > Connect Gamepad. One extended controller, XInput preview. Losing focus releases it."
-            },
-            "playback":"Output only, 48 kHz stereo on the default Mac device. Device availability is checked at runtime. A callback counts returned samples, not measured sound.",
-            "pointer":"When the focused app requests capture, press F8. Check the window title for confirmation, failure or timeout. Esc, F8 or loss of focus releases the pointer.",
-            "stop":"Quit the app, use Stop in its panel or Ctrl-C in its launching terminal. The 78 s limit is for previews only. Disk, log and startup limits still apply."
-        },
+        "session":session,
         "next":next
     });
     preview["panel"]["review"] = json!(
-        "Optionally keep the last x64 selection and arguments in memory until quit. Review last selection rechecks the files and still requires local approval. Forget clears the selection. MCP cannot read or reuse it."
+        "Optionally keep the last EXE selection and arguments in memory until quit. Review last selection rechecks the files and still requires local approval. Forget clears the selection. MCP cannot read or reuse it."
     );
     preview["large_assets"] = json!({
         "max_inline_bytes":512 << 20, "max_read_only_assets":64,

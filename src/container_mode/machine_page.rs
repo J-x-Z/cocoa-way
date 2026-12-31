@@ -8,7 +8,7 @@ use super::native_layout::{self as ui, ResponsiveActions, ScrollStack};
 use super::*;
 use crate::game_session::windows_payload::{Graphics, ImportHints, PackProgress};
 use crate::machines::{self, Boot, Draft, Entry, GuestCatalog, Op, Provider, Request, Row, State, Translation};
-use crate::machines::{ViewerAction, ViewerPhase};
+use crate::machines::{ViewerAction, ViewerPhase, x86_data_allowed};
 
 thread_local! {
     static PAGE: RefCell<Option<Page>> = const {RefCell::new(None)};
@@ -349,13 +349,19 @@ impl Cards<'_> {
             ui::arranged(&self.content.body, &ui::card(&notice, mtm), true);
         }
         let can_play = !view.working && !view.preview_busy();
-        if view.local_apps.iter().any(Option::is_some) || view.heaven.is_some() || view.local_run.is_some() {
+        if view.local_apps.iter().any(Option::is_some) || view.x86.is_some()
+            || view.heaven.is_some() || view.local_run.is_some()
+        {
             self.local_app_preview(view, can_play && view.app_storage_error.is_none());
         }
-        if LAST_APP.with(|last| last.borrow().is_some()) {
+        if let Some(mode) = LAST_APP.with_borrow(|last| last.as_ref().map(|app| app.mode)) {
             let label = app_text("Review last selection…", "复核上次选择…");
-            let available = can_play && view.app_storage_error.is_none()
-                && view.local_modes.iter().any(|m| m.session || m.preview);
+            let available = if mode.x86 {
+                view.can_pick_app(machines::LocalMode::X86)
+            } else {
+                can_play && view.app_storage_error.is_none()
+                    && view.local_modes.iter().any(|m| m.session || m.preview)
+            };
             let review = self.button(label, Action::ReviewLocalApp, available);
             let forget = self.button(app_text("Forget", "清除记录"), Action::ForgetLocalApp, true);
             self.button_row(&self.content.body.clone(), &[review, forget]);
@@ -426,8 +432,8 @@ impl Cards<'_> {
         );
         if let Some((target, phase)) = &view.local_run {
             let (api, kind, limits) = match target {
-                LocalTarget::X64(mode) => (
-                    if mode.dx12 { "DX12" } else { "DX11" },
+                LocalTarget::App(mode) => (
+                    app_api(*mode),
                     app_mode_name(mode.continuous),
                     session_note(!mode.continuous, mode.continuous),
                 ),
@@ -493,7 +499,7 @@ impl Cards<'_> {
                 if let LocalPhase::Preparing(token, _) | LocalPhase::Controller(token, _) = phase
                     && !token.cancelled()
                 {
-                    if matches!(target, LocalTarget::X64(mode) if mode.continuous)
+                    if matches!(target, LocalTarget::App(mode) if mode.continuous)
                         && matches!(phase, LocalPhase::Controller(_, None | Some(AppStage::Active)))
                     {
                         let hint = app_text(
@@ -540,12 +546,23 @@ impl Cards<'_> {
                 self.local_app_result(&body, label, stats);
             }
         }
-        if api.is_some() {
+        if let Some(state) = &view.x86 {
+            self.label(&body, &format!("Windows {X86_API} · {}", app_mode_name(true)), TextStyle::Body);
+            if !view.local_modes.iter().any(|m| m.session) {
+                self.label(&body, session_note(false, true), TextStyle::Caption);
+            }
+            self.label(&body, x86_limits(), TextStyle::Caption);
+            if let Preview::Finished(stats) = state {
+                self.local_app_result(&body, X86_API, stats);
+            }
+        }
+        let has_apps = api.is_some() || view.x86.is_some();
+        if has_apps {
             let choose = app_text("Choose Windows .exe…", "选择 Windows .exe…");
             self.buttons(&body, vec![(choose, Action::ChooseLocalApp)], enabled);
         }
         if let Some(state) = &view.heaven {
-            let limits = if api.is_some() {
+            let limits = if has_apps {
                 app_text(
                     "Experimental WoW64 (DX11). Choose the original Windows installation.",
                     "实验性 WoW64（DX11），请选择原版 Windows 安装目录。",
@@ -1665,7 +1682,7 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
             ),
         };
     }
-    let detected = view.heaven.is_some() || view.local_apps.iter().any(Option::is_some);
+    let detected = view.heaven.is_some() || view.x86.is_some() || view.local_apps.iter().any(Option::is_some);
     match (view.app_library_selected, detected) {
         (false, false) => app_text(
             "Windows apps · No matching runtime. Choose a separately prepared offline Proton library on an external APFS drive. No automatic download.",
@@ -1689,8 +1706,8 @@ fn app_library_notice(view: &machines::View, arch: &str) -> &'static str {
 fn app_library_layout(portable: bool) -> &'static str {
     if portable {
         app_text(
-            "On the original external APFS drive, select the parent of LocalSession-*, LocalWow64-* or LocalProton-*. Self-contained kits use their own assets/runtime. Other kits also need FTEPayload3 beside them. No copying, installation or launch.",
-            "请选择原外置 APFS 盘上 LocalSession-*、LocalWow64-* 或 LocalProton-* 的上级目录。独立包自带 assets/runtime，其他包还需同级的 FTEPayload3。不会复制、安装或启动。",
+            "On the original external APFS drive, select the parent of LocalSession-*, LocalX86-*, LocalWow64-* or LocalProton-*. Self-contained kits use their own assets/runtime. Other kits also need FTEPayload3 beside them. No copying, installation or launch.",
+            "请选择原外置 APFS 盘上 LocalSession-*、LocalX86-*、LocalWow64-* 或 LocalProton-* 的上级目录。独立包自带 assets/runtime，其他包还需同级的 FTEPayload3。不会复制、安装或启动。",
         )
     } else {
         app_text(
@@ -1726,10 +1743,35 @@ fn app_library_error(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
-fn app_requirements() -> &'static str {
+fn app_requirements(x64: bool, x86: bool) -> &'static str {
+    if x86 && !x64 {
+        return app_text(
+            "Choose a standalone Windows x86 (32-bit) .exe, not an installer. DX11 long sessions only.",
+            "请选择独立运行的 Windows x86（32 位）.exe，不要选择安装程序。仅支持 DX11 长会话。",
+        );
+    }
+    if x86 {
+        return app_text(
+            "Choose a standalone Windows x64 or x86 .exe, not an installer. The next step shows modes for that architecture.",
+            "请选择独立运行的 Windows x64 或 x86 .exe，不要选择安装程序。下一步仅显示对应架构的模式。",
+        );
+    }
     app_text(
         "Choose a standalone Windows x64 .exe, not an installer. Next, choose a mode and optionally add data or arguments.",
         "请选择独立运行的 Windows x64 .exe，不要选择安装程序。下一步选择运行模式，可按需添加数据和参数。",
+    )
+}
+
+const X86_API: &str = "x86 · DX11";
+
+fn app_api(mode: machines::LocalMode) -> &'static str {
+    if mode.x86 { X86_API } else if mode.dx12 { "DX12" } else { "DX11" }
+}
+
+fn x86_limits() -> &'static str {
+    app_text(
+        "x86: DX11 only. Add data files only, no DLLs. Up to 512 MiB including the EXE.",
+        "x86：仅限 DX11。只可添加数据文件，不可添加 DLL。含 EXE 共限 512 MiB。",
     )
 }
 
@@ -1763,11 +1805,32 @@ fn app_modes(installed: [machines::LocalModes; 2]) -> Vec<machines::LocalMode> {
     for (dx12, kits) in [false, true].into_iter().zip(installed) {
         for continuous in [false, true] {
             if kits.supports(continuous) {
-                modes.push(machines::LocalMode { dx12, continuous });
+                modes.push(machines::LocalMode { x86: false, dx12, continuous });
             }
         }
     }
     modes
+}
+
+// Architecture is mandatory. Only the graphics API is a user-selectable hint.
+fn modes_for_exe(
+    x64: &[machines::LocalMode],
+    has_x86: bool,
+    imports: ImportHints,
+) -> Result<&[machines::LocalMode], &'static str> {
+    if imports.x86 {
+        if !has_x86 {
+            return Err(machines::LOCAL_APP_X86_UNAVAILABLE);
+        }
+        return Ok(&[machines::LocalMode::X86]);
+    }
+    if x64.is_empty() {
+        return Err(app_text(
+            "This EXE needs an x64 runtime. Choose a library with x64 support.",
+            "此 EXE 需要 x64 运行包。请选择支持 x64 的运行库。",
+        ));
+    }
+    Ok(x64)
 }
 
 // An explicit import is a hint, never a compatibility check or an API fallback.
@@ -1776,6 +1839,10 @@ fn app_mode_hint(graphics: Graphics, modes: &[machines::LocalMode]) -> (Option<u
         (graphics, m.dx12), (Graphics::Dx11, false) | (Graphics::Dx12, true)
     ));
     let hint = match graphics {
+        Graphics::Dx12 | Graphics::Both if modes.first().is_some_and(|m| m.x86) => app_text(
+            "DX12 import detected. Choose DX11 only if the x86 app can run without DX12.",
+            "检测到 DX12 导入。仅当此 x86 应用无需 DX12 也可运行时，才选择 DX11。",
+        ),
         Graphics::Both => app_text(
             "The EXE imports both DX11 and DX12. Choose a mode.",
             "EXE 同时导入 DX11 和 DX12，请手动选择模式。",
@@ -1809,6 +1876,9 @@ fn app_import_note<'a>(
     assets: impl Iterator<Item = &'a Path>,
     dx12_opaque_root: bool,
 ) -> String {
+    if imports.x86 {
+        return format!("\n{}", x86_limits());
+    }
     let mut note = String::new();
     if imports.dcomp {
         note.push_str(if dx12_opaque_root {
@@ -1852,7 +1922,7 @@ fn app_mode_items(modes: &[machines::LocalMode], manual: bool) -> Vec<(Option<ma
         items.push((None, app_text("Choose a mode…", "选择运行模式…").to_owned()));
     }
     for &mode in modes {
-        let api = if mode.dx12 { "DX12" } else { "DX11" };
+        let api = app_api(mode);
         items.push((Some(mode), format!("{api} · {}", app_mode_name(mode.continuous))));
     }
     items
@@ -1861,13 +1931,15 @@ fn app_mode_items(modes: &[machines::LocalMode], manual: bool) -> Vec<(Option<ma
 fn machine_error(error: &str) -> std::borrow::Cow<'_, str> {
     if crate::i18n::current_language() == Language::SimplifiedChinese {
         match error {
-            machines::LOCAL_APP_SELECTION => return "请选择本地 x64 .exe 和普通数据文件。不能使用链接，选择后请勿更改文件。".into(),
+            machines::LOCAL_APP_SELECTION => return "请选择本地 x64 或 x86 .exe 和普通数据文件。不能使用链接，选择后请勿更改文件。".into(),
             machines::LOCAL_APP_DATA => return "请选择 .exe 所在目录内的数据文件或非空子目录，最多 2,047 个不同文件。名称仅限 ASCII，不能包含链接、程序或替换用运行库。".into(),
             machines::LOCAL_APP_SIZE => return "总计最多 8 GiB。除最大的 64 个数据文件外，其余文件连同 EXE 和 SDL 不得超过 512 MiB。".into(),
             machines::LOCAL_APP_ARGS => return "参数最多 64 行，仅限可打印的 ASCII 字符，不留空行。每行最多 512 个字符，含分隔符总计不超过 8192。".into(),
             machines::LOCAL_APP_UNAVAILABLE => return "所选 DirectX 运行环境已不可用，请刷新虚拟机页面。".into(),
-            machines::LOCAL_APP_BAD_PE => return "请选择独立运行的 Windows x64 EXE。此入口不支持 32 位或 ARM64 应用。".into(),
-            machines::LOCAL_APP_START => return "无法启动应用。请检查 x64 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库）。".into(),
+            machines::LOCAL_APP_X86_UNAVAILABLE => return "没有可用的 x86 DX11 长会话运行包。请选择支持 x86 的运行库。".into(),
+            machines::LOCAL_APP_X86_DATA => return "x86 仅可添加普通数据文件，不可添加 DLL。含 EXE 共限 512 MiB。".into(),
+            machines::LOCAL_APP_BAD_PE => return "请选择独立运行的 Windows x64 或 x86 EXE。此入口不支持 ARM64 应用。".into(),
+            machines::LOCAL_APP_START => return "无法启动应用。请检查 .exe 和数据文件（数据路径仅限 ASCII，不支持替换运行库）。".into(),
             machines::LOCAL_APP_FAILED => return "应用已结束，未能验证运行结果。".into(),
             machines::LOCAL_APP_STOP_FAILED => return "无法请求停止。请重试或关闭应用窗口。".into(),
             machines::HEAVEN_SELECTION => return "请选择 Windows 原版 Heaven 4.0 Basic 安装目录（含 bin 和 data），不支持链接，选择后请勿改动。".into(),
@@ -1885,7 +1957,7 @@ struct AppDataPick {
     folders: Vec<PathBuf>,
 }
 
-fn app_data_message(issue: machines::AppDataIssue) -> String {
+fn app_data_message(issue: machines::AppDataIssue, x86: bool) -> String {
     use crate::game_session::windows_payload::assets::Issue;
     use machines::AppDataIssue::*;
 
@@ -1922,6 +1994,7 @@ fn app_data_message(issue: machines::AppDataIssue) -> String {
             "Files changed during review. Wait for updates to finish, clear any previous selection and try again.",
             "所选内容已变化。请等文件更新结束，清除之前的选择后重试。",
         ),
+        Total | Scratch if x86 => x86_limits(),
         Total => app_text(
             "Over 8 GiB including the EXE. Select fewer data files.",
             "含 EXE 的总量超过 8 GiB。请减少所选数据文件。",
@@ -1938,14 +2011,21 @@ fn app_data_message(issue: machines::AppDataIssue) -> String {
     message
 }
 
-fn pick_app_data(app: &machines::SelectedApp, mtm: MainThreadMarker) -> Result<AppDataPick, machines::AppDataIssue> {
+fn pick_app_data(app: &machines::SelectedApp, x86: bool, mtm: MainThreadMarker) -> Result<AppDataPick, machines::AppDataIssue> {
     use crate::game_session::windows_payload::assets::Issue;
     use machines::AppDataIssue::{Data, Outside};
     let root = app.exe().parent().and_then(Path::to_str).ok_or(Data(Issue::Access))?;
-    let notice = app_text(
-        "Choose data files or subfolders next to the EXE (all visible files). Up to 2,047 files, 8 GiB total. Only official x64 SDL2.dll (2.32.10) or SDL3.dll (3.4.22) may be added separately.",
-        "选择 EXE 目录内的数据文件或子目录（包含各层可见文件），最多 2,047 个，含应用共 8 GiB。仅可另选同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。",
-    );
+    let notice = if x86 {
+        app_text(
+            "Choose data files or subfolders next to the EXE (all visible files). Up to 2,047 files, 512 MiB including the EXE. No DLLs.",
+            "选择 EXE 目录内的数据文件或子目录（包含各层可见文件），最多 2,047 个，含应用共限 512 MiB。不可添加 DLL。",
+        )
+    } else {
+        app_text(
+            "Choose data files or subfolders next to the EXE (all visible files). Up to 2,047 files, 8 GiB total. Only official x64 SDL2.dll (2.32.10) or SDL3.dll (3.4.22) may be added separately.",
+            "选择 EXE 目录内的数据文件或子目录（包含各层可见文件），最多 2,047 个，含应用共 8 GiB。仅可另选同目录的官方 x64 版 SDL2.dll（2.32.10）或 SDL3.dll（3.4.22）。",
+        )
+    };
     unsafe {
         let panel = NSOpenPanel::openPanel(mtm);
         panel.setCanChooseFiles(true);
@@ -2216,7 +2296,7 @@ fn confirm_local_app(
                 Err(error) => show_error_alert(&machine_error(error)),
             },
             1002 => {
-                let result = pick_app_data(app, mtm).and_then(|pick| {
+                let result = pick_app_data(app, imports.x86, mtm).and_then(|pick| {
                     if !available() || (pick.files.is_empty() && pick.folders.is_empty()) {
                         return Ok(None);
                     }
@@ -2226,12 +2306,15 @@ fn confirm_local_app(
                     return None;
                 }
                 match result {
+                    Ok(Some(candidate)) if imports.x86 && !x86_data_allowed(
+                        candidate.total_bytes(), candidate.assets().map(PathBuf::as_path),
+                    ) => show_error_alert(&machine_error(machines::LOCAL_APP_X86_DATA)),
                     Ok(Some(candidate)) => {
                         let previous = std::mem::replace(app, candidate);
                         undo = (count != 0).then_some(previous);
                     }
                     Ok(None) => {}
-                    Err(issue) => show_error_alert(&app_data_message(issue)),
+                    Err(issue) => show_error_alert(&app_data_message(issue, imports.x86)),
                 }
             }
             1003 => {
@@ -2259,8 +2342,9 @@ fn change_app_library(action: Action) {
         Action::ChooseAppLibrary => {
             let title = app_text("Choose Windows App Library", "选择 Windows 应用运行库");
             use crate::game_preview::AppRoute;
-            let note =
-                app_library_layout(AppRoute::Session.portable() || AppRoute::Wow64.portable());
+            let note = app_library_layout(
+                AppRoute::Session.portable() || AppRoute::Wow64.portable() || AppRoute::X86.portable(),
+            );
             let prompt = app_text("Use Library", "使用运行库");
             let Some(path) = choose_panel(title, None, None, Some((note, prompt))) else { return };
             if !available() {
@@ -2322,12 +2406,12 @@ fn choose_heaven() {
 fn choose_local_app(reuse: bool) {
     // Every modal loop can deliver shutdown, navigation and worker events.
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let (installed, dx12_opaque_root) = {
+    let (installed, has_x86, dx12_opaque_root) = {
         let view = machines::snapshot();
-        (view.local_modes, view.local_modes[1].session && view.dx12_opaque_root)
+        (view.local_modes, view.x86.is_some(), view.local_modes[1].session && view.dx12_opaque_root)
     };
-    let modes = app_modes(installed);
-    if modes.is_empty() {
+    let x64 = app_modes(installed);
+    if x64.is_empty() && !has_x86 {
         return;
     }
     let available = || {
@@ -2336,7 +2420,9 @@ fn choose_local_app(reuse: bool) {
             && panel_is_visible()
             && *SELECTED_NAV.lock().unwrap() == NAV_WINDOWS_APPS
             && current.local_modes == installed
-            && modes.iter().all(|&mode| current.can_pick_app(mode))
+            && current.x86.is_some() == has_x86
+            && (!has_x86 || current.can_pick_app(machines::LocalMode::X86))
+            && x64.iter().all(|&mode| current.can_pick_app(mode))
     };
     if !available() {
         return;
@@ -2356,13 +2442,27 @@ fn choose_local_app(reuse: bool) {
                 title,
                 Some(&["exe"]),
                 None,
-                Some((app_requirements(), "Continue")),
+                Some((app_requirements(!x64.is_empty(), has_x86), "Continue")),
             )?;
             available().then_some(path)
         },
         |app, imports| {
+            if !available() {
+                return None;
+            }
+            let modes = match modes_for_exe(&x64, has_x86, imports) {
+                Ok(modes) => modes,
+                Err(error) => {
+                    show_error_alert(&machine_error(error));
+                    return None;
+                }
+            };
+            if imports.x86 && !x86_data_allowed(app.total_bytes(), app.assets().map(PathBuf::as_path)) {
+                show_error_alert(&machine_error(machines::LOCAL_APP_X86_DATA));
+                return None;
+            }
             let (mode, keep) = confirm_local_app(
-                app, previous_mode, imports, &modes, dx12_opaque_root, available, mtm,
+                app, previous_mode, imports, modes, dx12_opaque_root, available, mtm,
             )?;
             LAST_APP.with(|last| last.replace(keep.then(|| app.review(mode))));
             Some(mode)
@@ -2920,7 +3020,7 @@ mod setup_tests {
 
     #[test]
     fn app_import_note_tracks_only_selected_sdl_and_available_composition() {
-        let hints = ImportHints { graphics: Graphics::Dx12, sdl2: true, sdl3: true, dcomp: true };
+        let hints = ImportHints { x86: false, graphics: Graphics::Dx12, sdl2: true, sdl3: true, dcomp: true };
         let note = |files: &[&str], supported| {
             app_import_note(hints, files.iter().map(|s| Path::new(*s)), supported)
         };
@@ -2936,15 +3036,44 @@ mod setup_tests {
     }
 
     #[test]
+    fn app_picker_keeps_x86_separate_from_x64_modes_and_hints() {
+        use machines::{LocalMode, LocalModes};
+        let x64 = app_modes([LocalModes { preview: true, session: true }; 2]);
+        let imports = ImportHints { x86: true, graphics: Graphics::Dx11, sdl2: true, sdl3: true, dcomp: true };
+        for installed in [&[][..], x64.as_slice()] {
+            let modes = modes_for_exe(installed, true, imports).unwrap();
+            assert_eq!(modes, &[LocalMode::X86]);
+            assert_eq!(app_mode_hint(imports.graphics, modes).0, Some(0));
+            assert_eq!(app_mode_hint(Graphics::Dx12, modes).0, None);
+            let items = app_mode_items(modes, false);
+            assert_eq!(items.len(), 1);
+            assert!(items[0].1.contains(X86_API));
+        }
+        assert_eq!(modes_for_exe(&x64, false, imports), Err(machines::LOCAL_APP_X86_UNAVAILABLE));
+        assert!(modes_for_exe(&[], true, ImportHints::default()).is_err());
+        assert_eq!(modes_for_exe(&x64, true, ImportHints::default()).unwrap(), x64.as_slice());
+        let note = app_import_note(imports, std::iter::empty(), true);
+        assert!(note.contains("512 MiB") && !note.contains("SDL") && !note.contains("dcomp.dll"));
+    }
+
+    #[test]
+    fn x86_data_is_limited_to_small_packages_without_dlls() {
+        use crate::game_session::windows_payload::MAX_BYTES;
+        assert!(x86_data_allowed(MAX_BYTES, [Path::new("textures/a.bin")].into_iter()));
+        assert!(!x86_data_allowed(MAX_BYTES + 1, std::iter::empty()));
+        assert!(!x86_data_allowed(1, [Path::new("SDL2.DlL")].into_iter()));
+    }
+
+    #[test]
     fn app_mode_picker_prefers_only_a_matching_import_and_installed_preview() {
         use machines::{LocalMode, LocalModes};
         let both = LocalModes { preview: true, session: true };
         let session = LocalModes { preview: false, session: true };
         let modes = app_modes([session, both]);
         assert_eq!(modes, [
-            LocalMode { dx12: false, continuous: true },
-            LocalMode { dx12: true, continuous: false },
-            LocalMode { dx12: true, continuous: true },
+            LocalMode { x86: false, dx12: false, continuous: true },
+            LocalMode { x86: false, dx12: true, continuous: false },
+            LocalMode { x86: false, dx12: true, continuous: true },
         ]);
         assert_eq!(app_mode_hint(Graphics::Dx11, &modes).0, Some(0));
         assert_eq!(app_mode_hint(Graphics::Dx12, &modes).0, Some(1));
@@ -2979,6 +3108,9 @@ mod setup_tests {
         assert_ne!(app_library_notice(&view, "arm64"), external);
         view.app_storage_error = None;
         view.heaven = None;
+        view.x86 = Some(machines::Preview::Ready);
+        assert_eq!(app_library_notice(&view, "arm64"), external);
+        view.x86 = None;
         view.local_apps[1] = Some(machines::Preview::Ready);
         assert_eq!(app_library_notice(&view, "arm64"), external);
         view.app_library_selected = false;
@@ -2990,6 +3122,7 @@ mod setup_tests {
     #[test]
     fn app_library_layout_matches_the_supported_kits() {
         assert!(app_library_layout(true).contains("assets/runtime"));
+        assert!(app_library_layout(true).contains("LocalX86-*"));
         assert!(app_library_layout(false).contains("FTEPayload3"));
         assert!(!app_library_layout(false).contains("assets/runtime"));
         assert!(heaven_limits().contains("Basic"));

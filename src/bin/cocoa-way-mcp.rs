@@ -345,7 +345,7 @@ fn tools(allow_control: bool) -> Vec<Value> {
         read_only_tool(
             "cocoa_way_app_preview",
             "Check local Direct3D previews and sessions and catalog entries",
-            "Check optional offline DX11 and DX12 entries via Proton and FEX (silent preview or session with audio output and optional gamepad, no microphone). The separate Heaven 4.0 Basic catalog checks runtime availability, not game compatibility. Storage is not checked: run cocoa-wayctl app-preview locally. Does not take a path, inspect applications, install or launch anything.",
+            "Check optional offline DX11 and DX12 entries via Proton and FEX (silent preview or session with audio output and optional gamepad, no microphone). Standalone x86 EXEs need session.x86_dx11. The separate Heaven 4.0 Basic catalog checks runtime availability, not game compatibility. Storage is not checked: run cocoa-wayctl app-preview locally. Does not take a path, inspect applications, install or launch anything.",
             empty_schema(),
         ),
         read_only_tool(
@@ -892,7 +892,7 @@ fn onboarding(arguments: &Value, socket: &Path) -> Result<Value, String> {
             "inventory":control_data(socket,"machines")?,
             "next_steps":[
                 "Open Virtual Machines from the Cocoa-Way menu. Reload for host limits and errors. No container runtime or Waypipe is needed.",
-                "For a trusted standalone x64 EXE call cocoa_way_app_preview without arguments. The owner selects preview or session, a file and graphics API locally in Windows Apps (page: windows-apps). Never send paths, files or arguments to MCP.",
+                "For a trusted standalone x64 or x86 EXE call cocoa_way_app_preview without arguments. For x86 check session.x86_dx11 (32-bit DX11 only, 512 MiB, no DLLs). The owner selects preview or session, a file and graphics API locally in Windows Apps (page: windows-apps). Never send paths, files or arguments to MCP.",
                 "For Scene12, Sopwith or LibreQuake call cocoa_way_game_preview. Only the local panel or CLI can launch. The optional prewarmed Windows window is for interactive play only. The LibreQuake x64 sustain check requires its own kit. Sopwith via Proton is a scripted check only.",
                 "LibreQuake x64 checks FTEPayload3, FTEPayload2, FTEVenus, then FTEJournal. Each installed kit needs its own matching play and QA entries. Repair an incomplete kit before launching.",
                 "Call cocoa_way_machine_plan. Use an EFI Linux ISO for host_arch, a compatible macOS restore IPSW on Apple silicon, or a matching Windows ISO or bootable FAT32 setup disk (.raw) for an experimental offline QEMU profile. Do not select an existing system disk or OCI archive.",
@@ -1395,6 +1395,15 @@ mod tests {
                      json!({"asset_dir":"maps"}), json!({"check_storage":true})] {
             assert!(query("cocoa_way_app_preview", args).is_err());
         }
+        let pe32 = runtime_guide::app_preview(
+            game_preview::library::Entries { x86: true, ..Default::default() }, false, None,
+        );
+        assert_eq!(pe32["session"]["x86_dx11"]["pinned_entry"], true);
+        assert_eq!(pe32["session"]["x86_dx11"]["launch"], "cocoa-wayctl app-run --session dx11 FILE.exe");
+        assert!(pe32["session"]["dx11"]["launch"].is_null());
+        assert!(pe32["catalog"]["heaven-4.0"]["launch"].is_null());
+        assert!(!pe32["next"].as_str().unwrap().contains("Heaven"));
+        assert_eq!(pe32["mcp_can_launch"], false);
         let book = runtime_guide::app_preview(
             game_preview::library::Entries { heaven: true, ..Default::default() },
             false, None,

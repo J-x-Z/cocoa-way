@@ -513,6 +513,7 @@ pub(crate) fn wow64_pin() -> FtePin {
 pub(crate) enum AppRoute {
     Preview,
     Session,
+    X86,
     Wow64,
 }
 
@@ -521,6 +522,7 @@ impl AppRoute {
         match self {
             Self::Preview => None,
             Self::Session => BUILT_SESSION.map(|p| p.0),
+            Self::X86 => BUILT_X86.map(|p| p.0),
             Self::Wow64 => BUILT_WOW64.map(|p| p.0),
         }
     }
@@ -534,13 +536,14 @@ impl AppRoute {
     }
 
     fn checked_runner(self, bin: &Path, dx12: bool) -> Option<(PathBuf, Vec<u8>)> {
-        let stock = match self {
+        let name = match self {
             Self::Preview => LOCAL_PROTON,
-            Self::Session => LOCAL_SESSION,
-            Self::Wow64 if !dx12 => LOCAL_WOW64,
-            Self::Wow64 => return None,
+            Self::Session => self.built_folder().unwrap_or(LOCAL_SESSION),
+            Self::Wow64 if !dx12 => self.built_folder().unwrap_or(LOCAL_WOW64),
+            Self::X86 if !dx12 => self.built_folder()?,
+            Self::Wow64 | Self::X86 => return None,
         };
-        let generation = bin.join(self.built_folder().unwrap_or(stock));
+        let generation = bin.join(name);
         let (entry, manifest) = app_runner(&generation, dx12, self)?;
         if self.portable() {
             app_assets(&generation)?;
@@ -553,11 +556,13 @@ impl AppRoute {
         Some((entry, manifest))
     }
 
-    pub(crate) fn pin(self, dx12: bool) -> FtePin {
+    pub(crate) fn pin(self, dx12: bool) -> Option<FtePin> {
         match self {
-            Self::Preview => local_app_pin(dx12),
-            Self::Session => local_session_pin(dx12),
-            Self::Wow64 => wow64_pin(),
+            Self::Preview => Some(local_app_pin(dx12)),
+            Self::Session => Some(local_session_pin(dx12)),
+            Self::Wow64 if !dx12 => Some(wow64_pin()),
+            Self::X86 if !dx12 => BUILT_X86.map(|(_, [pin])| pin),
+            Self::Wow64 | Self::X86 => None,
         }
     }
 }
@@ -635,7 +640,7 @@ fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<(PathBuf
         return None;
     }
     let api = if dx12 { "dx12" } else { "dx11" };
-    let (runner, manifest) = journal_files(&generation.join(api), false, route.pin(dx12))?;
+    let (runner, manifest) = journal_files(&generation.join(api), false, route.pin(dx12)?)?;
     let addons = runner.parent()?.parent()?.join("addons");
     for dir in [generation, &addons] {
         let m = fs::symlink_metadata(dir).ok()?;
@@ -647,7 +652,7 @@ fn app_runner(generation: &Path, dx12: bool, route: AppRoute) -> Option<(PathBuf
         .into_iter()
         .chain(dx12.then_some(["d3d12.dll", "d3d12core.dll"]).into_iter().flatten())
         .chain((route != AppRoute::Preview).then_some(["cw-pad", "wayland-umu.tar.zst", "wayland-umu.sha256"]).into_iter().flatten())
-        .chain((route == AppRoute::Wow64).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
+        .chain(matches!(route, AppRoute::Wow64 | AppRoute::X86).then_some(["wow64.tar.gz", "d3d11.dll", "dxgi.dll", "winewayland.drv"]).into_iter().flatten())
     {
         addon_size(&addons.join(name))?;
     }

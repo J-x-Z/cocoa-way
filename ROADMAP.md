@@ -88,7 +88,7 @@ selecting another directory is not permission to run an arbitrary helper.
   Match the build flags below to your outputs.
 * For a source-built library use `--guest-builds UMU WAYLAND DATA VKD3D`
   with `--arch-kit DIR --arch-sha256 HASH --renderer-kit DIR`. Add
-  `--wow64-builds WOW64 WINE32 DXVK` for the 32-bit catalog. The directories
+  `--wow64-builds WOW64 WINE32 DXVK` for both 32-bit routes. The directories
   are the [UMU](native/guest/proton/umu/build.py), Wayland driver and data,
   VKD3D, WoW64 archive, Wine32 and DXVK build outputs, **not** an installed
   Windows or Steam directory. The UMU builder accepts `--inputs DIR` for
@@ -150,6 +150,12 @@ selecting another directory is not permission to run an arbitrary helper.
   **Review last selection**. Files are checked again and approval is never
   stored. Use **Forget** to clear the draft. For a file-only check,
   use `cocoa-wayctl --json app-inspect --directx FILE.exe`.
+  For a standalone 32-bit x86 EXE, check `session.x86_dx11.pinned_entry`
+  in `app-preview`. Use **DX11** in a long session or run
+  `cocoa-wayctl app-run --session dx11 FILE.exe`. This optional WoW64
+  route accepts up to 512 MiB including the EXE and ordinary data.
+  No DLLs, installers, DX12 or 32-bit short previews. The separate Heaven
+  catalog is not a general application runtime.
   For x64, select only the files that belong to the app. Above 512 MiB,
   up to 64 large data files are projected as read-only snapshots. The EXE,
   approved DLLs and remaining files must still fit in 512 MiB; the combined

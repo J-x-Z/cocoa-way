@@ -82,12 +82,14 @@ pub fn generate() {
         &["dx11", "dx12"],
     );
     let wow64 = binding("COCOA_WAY_WOW64_PINFILE", "LocalWow64", &["dx11"]);
+    let x86 = binding("COCOA_WAY_X86_PINFILE", "LocalX86", &["dx11"]);
     let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
     fs::write(
         Path::new(&out).join("app_pins.rs"),
         format!(
             "const BUILT_SESSION: Option<(&str, [FtePin; 2])> = {session};\n\
-             const BUILT_WOW64: Option<(&str, [FtePin; 1])> = {wow64};\n"
+             const BUILT_WOW64: Option<(&str, [FtePin; 1])> = {wow64};\n\
+             const BUILT_X86: Option<(&str, [FtePin; 1])> = {x86};\n"
         ),
     )
     .expect("write app runtime bindings");

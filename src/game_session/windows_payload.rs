@@ -205,6 +205,14 @@ fn check_tree(files: &BTreeSet<&str>, cwd: &str) -> io::Result<()> {
 }
 
 fn inventory<'a>(assets: &'a [PathBuf], argv: &[String]) -> io::Result<BTreeSet<&'a str>> {
+    selected_files(assets, argv, true)
+}
+
+fn selected_files<'a>(
+    assets: &'a [PathBuf],
+    argv: &[String],
+    allow_sdl: bool,
+) -> io::Result<BTreeSet<&'a str>> {
     arguments(argv)?;
     require(
         assets.len() < MAX_FILES,
@@ -215,7 +223,7 @@ fn inventory<'a>(assets: &'a [PathBuf], argv: &[String]) -> io::Result<BTreeSet<
         // Validate the raw spelling before Path components can normalize it.
         let name = asset.to_str().ok_or_else(|| io::Error::other(BAD_PATH))?;
         require(
-            (valid_path(name) || sdl_pin(name).is_some()) && files.insert(name),
+            (valid_path(name) || (allow_sdl && sdl_pin(name).is_some())) && files.insert(name),
             BAD_PATH,
         )?;
     }
@@ -293,21 +301,27 @@ fn unchanged(a: &Metadata, b: &Metadata) -> bool {
 }
 
 enum Layout<'a> {
-    Selected { leaf: &'a OsStr, dx12: bool },
+    X64 { leaf: &'a OsStr, dx12: bool },
+    X86 { leaf: &'a OsStr },
     Catalog(&'a catalog::Book),
 }
 
 impl Layout<'_> {
+    fn x86(&self) -> bool {
+        matches!(self, Self::X86 { .. } | Self::Catalog(_))
+    }
+
     fn entry(&self) -> &str {
         match self {
-            Self::Selected { .. } => ENTRY,
+            Self::X64 { .. } | Self::X86 { .. } => ENTRY,
             Self::Catalog(book) => &book.entry,
         }
     }
 
     fn pin(&self, name: &str) -> io::Result<Option<(u64, &str)>> {
         Ok(match self {
-            Self::Selected { .. } => sdl_pin(name).map(|pin| (pin.bytes, pin.sha256)),
+            Self::X64 { .. } => sdl_pin(name).map(|pin| (pin.bytes, pin.sha256)),
+            Self::X86 { .. } => None,
             Self::Catalog(book) => {
                 let pin = book
                     .files
@@ -320,7 +334,8 @@ impl Layout<'_> {
 
     fn binary(&self, name: &str) -> bool {
         match self {
-            Self::Selected { .. } => name == ENTRY || sdl_pin(name).is_some(),
+            Self::X64 { .. } => name == ENTRY || sdl_pin(name).is_some(),
+            Self::X86 { .. } => name == ENTRY,
             Self::Catalog(_) => catalog::binary(name),
         }
     }
@@ -328,9 +343,13 @@ impl Layout<'_> {
 
 fn source(root: &File, layout: &Layout<'_>, name: &str) -> io::Result<(File, Metadata)> {
     let path = match layout {
-        Layout::Selected { leaf, .. } if name == ENTRY => Path::new(leaf),
+        Layout::X64 { leaf, .. } | Layout::X86 { leaf } if name == ENTRY => Path::new(leaf),
         _ => Path::new(name),
     };
+    open_source(root, path, layout.binary(name))
+}
+
+fn open_source(root: &File, path: &Path, binary: bool) -> io::Result<(File, Metadata)> {
     let dir = directory(root, path.parent().unwrap())?;
     let leaf = CString::new(path.file_name().unwrap().as_bytes())?;
     let before = stat_at(&dir, &leaf)?;
@@ -345,20 +364,26 @@ fn source(root: &File, layout: &Layout<'_>, name: &str) -> io::Result<(File, Met
         CHANGED,
     )?;
     local(&file)?;
-    require(meta.mode() & 0o111 == 0 || layout.binary(name), BAD_ASSET)?;
+    require(meta.mode() & 0o111 == 0 || binary, BAD_ASSET)?;
     Ok((file, meta))
 }
 
 struct PeHeader {
+    x86: bool,
     optional_offset: u64,
     optional_bytes: u64,
     sections: u64,
 }
 
-fn check_pe(x64: bool, file: &File, base: u64, size: u64) -> io::Result<PeHeader> {
-    let (machine, magic, minimum, error) = match x64 {
-        true => (0x8664, 0x20b, 112, BAD_PE),
-        false => (0x014c, 0x10b, 96, "Expected an i386 PE32 application."),
+fn directory_offset(x86: bool) -> usize {
+    if x86 { 96 } else { 112 }
+}
+
+fn check_pe(file: &File, base: u64, size: u64, expected_x86: Option<bool>) -> io::Result<PeHeader> {
+    let error = if expected_x86 == Some(true) {
+        "Expected an i386 PE32 application."
+    } else {
+        BAD_PE
     };
     require(size >= 256, error)?;
     let mut dos = [0; 64];
@@ -373,20 +398,23 @@ fn check_pe(x64: bool, file: &File, base: u64, size: u64) -> io::Result<PeHeader
     let word = |i: usize| u16::from_le_bytes([pe[i], pe[i + 1]]);
     let sections = word(6) as u64;
     let optional = word(20) as u64;
+    let x86 = match (word(4), word(24)) {
+        (0x014c, 0x10b) => true,
+        (0x8664, 0x20b) => false,
+        _ => return Err(io::Error::other(error)),
+    };
     require(
         &pe[..4] == b"PE\0\0"
-            && word(4) == machine
+            && expected_x86.is_none_or(|expected| expected == x86)
             && (1..=96).contains(&sections)
-            && optional >= minimum
+            && optional >= directory_offset(x86) as u64
             && offset + 24 + optional + sections * 40 <= size
-            && word(22) & 0x2002 == 2
-            // The WoW64 entry must not be an IMAGE_FILE_SYSTEM image.
-            && (x64 || word(22) & 0x1000 == 0)
-            && word(24) == magic
+            && word(22) & 0x3002 == 2 // Executable, neither DLL nor system image.
             && matches!(word(92), 2 | 3),
         error,
     )?;
     Ok(PeHeader {
+        x86,
         optional_offset: base + offset + 24,
         optional_bytes: optional,
         sections,
@@ -490,8 +518,9 @@ fn manifest(
     mapped: &BTreeSet<&Path>,
 ) -> io::Result<Vec<u8>> {
     let (backend, cwd) = match layout {
-        Layout::Selected { dx12: true, .. } => ("d3d12-vkd3d32-venus", "."),
-        Layout::Selected { dx12: false, .. } => ("d3d11-dxvk26", "."),
+        Layout::X64 { dx12: true, .. } => ("d3d12-vkd3d32-venus", "."),
+        Layout::X64 { dx12: false, .. } => ("d3d11-dxvk26", "."),
+        Layout::X86 { .. } => ("d3d11-wow64-dxvk26", "."),
         Layout::Catalog(book) => ("d3d11-wow64-dxvk26", book.cwd.as_str()),
     };
     // Insert in ASCII order too, in case serde_json is built with preserve_order.
@@ -609,11 +638,32 @@ fn seal(
     Ok(sealed)
 }
 
-/// Small selections remain a single CWA1 file. Only a leased runtime may
-/// receive the read-only descriptors bound by a larger CWA2 package.
+fn exe_parts(exe: &Path) -> io::Result<(&Path, &OsStr)> {
+    let leaf = exe.file_name().ok_or_else(|| io::Error::other(BAD_PE))?;
+    require(
+        exe.as_os_str().as_bytes().ends_with(leaf.as_bytes()),
+        BAD_PE,
+    )?;
+    let parent = exe.parent().ok_or_else(|| io::Error::other(BAD_PE))?;
+    Ok((parent, leaf))
+}
+
+/// Route selection only. Packaging checks the source and sealed image again.
+pub(crate) fn is_x86_exe(exe: &Path) -> io::Result<bool> {
+    let (parent, leaf) = exe_parts(exe)?;
+    let root = directory(&File::open(".")?, parent)?;
+    local(&root)?;
+    let (file, meta) = open_source(&root, Path::new(leaf), true)?;
+    let header = check_pe(&file, 0, meta.len(), None)?;
+    require(unchanged(&meta, &file.metadata()?), CHANGED)?;
+    Ok(header.x86)
+}
+
+/// Only x64 selections can use CWA2. Generic i386 is DX11, CWA1 and data only.
 pub(crate) fn pack(
     scratch: &Path,
     dx12: bool,
+    x86: bool,
     exe: &Path,
     assets: &[PathBuf],
     argv: &[String],
@@ -621,8 +671,10 @@ pub(crate) fn pack(
     active: impl Fn() -> bool,
     report: impl Fn(PackProgress),
 ) -> Result<Package, String> {
-    assemble(scratch, dx12, exe, assets, argv, selected, active, report)
-        .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
+    assemble(
+        scratch, dx12, x86, exe, assets, argv, selected, active, report,
+    )
+    .map_err(|error| format!("Cannot prepare the Windows application: {error}"))
 }
 
 /// Only pass a reviewed include_str! catalog, never text from the selected
@@ -642,6 +694,7 @@ pub(crate) fn pack_catalog(
 fn assemble(
     scratch: &Path,
     dx12: bool,
+    x86: bool,
     exe: &Path,
     assets: &[PathBuf],
     argv: &[String],
@@ -650,22 +703,16 @@ fn assemble(
     report: impl Fn(PackProgress),
 ) -> io::Result<Package> {
     checkpoint(&active)?;
-    let names = inventory(assets, argv)?;
-    let leaf = exe.file_name().ok_or_else(|| io::Error::other(BAD_PE))?;
-    require(
-        exe.as_os_str().as_bytes().ends_with(leaf.as_bytes()),
-        BAD_PE,
-    )?;
-    let parent = exe.parent().ok_or_else(|| io::Error::other(BAD_PE))?;
+    require(!(x86 && dx12), "i386 applications require Direct3D 11.")?;
+    let names = selected_files(assets, argv, !x86)?;
+    let (parent, leaf) = exe_parts(exe)?;
+    let layout = if x86 {
+        Layout::X86 { leaf }
+    } else {
+        Layout::X64 { leaf, dx12 }
+    };
     pack_files(
-        scratch,
-        parent,
-        Layout::Selected { leaf, dx12 },
-        names,
-        argv,
-        selected,
-        active,
-        report,
+        scratch, parent, layout, names, argv, selected, active, report,
     )
 }
 
@@ -697,7 +744,8 @@ fn pack_files(
     let root = directory(&cwd, parent)?;
     local(&root)?;
     let bad_pin = match &layout {
-        Layout::Selected { .. } => BAD_SDL,
+        Layout::X64 { .. } => BAD_SDL,
+        Layout::X86 { .. } => BAD_ASSET,
         Layout::Catalog(_) => "The installation does not match the bundled catalog.",
     };
     let mut items = Vec::with_capacity(names.len());
@@ -713,12 +761,7 @@ fn pack_files(
             require(meta.len() == size, bad_pin)?;
         }
         if name == layout.entry() {
-            check_pe(
-                matches!(layout, Layout::Selected { .. }),
-                &file,
-                0,
-                meta.len(),
-            )?;
+            check_pe(&file, 0, meta.len(), Some(layout.x86()))?;
             entry = Some((items.len(), meta.len()));
         }
         total += meta.len();
@@ -730,9 +773,9 @@ fn pack_files(
     }
 
     // The approved executable and libraries must always fit in the guest.
-    // Only ordinary data can leave the inline body, and never for a catalog.
+    // Only ordinary data from a generic x64 selection can leave the inline body.
     let mapped = match layout {
-        Layout::Selected { .. } if total > MAX_BYTES => {
+        Layout::X64 { .. } if total > MAX_BYTES => {
             project::plan(items.iter().map(|i| (Path::new(i.name), i.meta.len())))?
         }
         _ => {
@@ -809,12 +852,7 @@ fn pack_files(
 
     let sealed = seal(&input, writer, bytes, &active)?;
     // Check the actual image too, independent of source timestamp granularity.
-    check_pe(
-        matches!(layout, Layout::Selected { .. }),
-        &input,
-        body + entry_start,
-        entry_len,
-    )?;
+    check_pe(&input, body + entry_start, entry_len, Some(layout.x86()))?;
     let mut verified = progress(bytes, |p| report(PackProgress::Verifying(p)));
     let sha256 = transfer(
         &mut input,
@@ -1079,6 +1117,21 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    pub(super) fn pe_image(x86: bool) -> [u8; 512] {
+        let mut pe = [0u8; 512];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60] = 64;
+        if x86 {
+            pe[64..71].copy_from_slice(b"PE\0\0L\x01\x01");
+            pe[84..90].copy_from_slice(b"\xe0\0\x02\x01\x0b\x01");
+        } else {
+            pe[64..71].copy_from_slice(b"PE\0\0d\x86\x01");
+            pe[84..90].copy_from_slice(b"\xf0\0\x02\0\x0b\x02");
+        }
+        pe[156] = 2;
+        pe
+    }
+
     #[test]
     fn cwa1_wire_read_only_and_cleanup() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1093,14 +1146,7 @@ mod tests {
         let scratch = dir.join("scratch");
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let exe = dir.join("Selected.exe");
-        // Same minimal image as native/guest/proton/test_payload.py.
-        let mut pe = [0u8; 512];
-        pe[..2].copy_from_slice(b"MZ");
-        pe[60] = 64;
-        pe[64..71].copy_from_slice(b"PE\0\0d\x86\x01");
-        pe[84..90].copy_from_slice(b"\xf0\0\x02\0\x0b\x02");
-        pe[156] = 2;
-        fs::write(&exe, pe).unwrap();
+        fs::write(&exe, pe_image(false)).unwrap();
         fs::write(dir.join("A.dat"), b"abc").unwrap();
         fs::write(dir.join("z.dat"), b"end").unwrap();
         let assets = [PathBuf::from("z.dat"), PathBuf::from("A.dat")];
@@ -1109,6 +1155,7 @@ mod tests {
         for rejected in [ENTRY, "z.dat"] {
             let result = pack(
                 &scratch,
+                false,
                 false,
                 &exe,
                 &assets,
@@ -1120,32 +1167,56 @@ mod tests {
             assert!(result.err().unwrap().contains(CHANGED));
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         }
-        let pack = |scratch: &Path, dx12, exe: &Path, assets: &[PathBuf], argv: &[String]| {
+        let prepare = |dx12, x86, files: &[PathBuf]| {
             pack(
-                scratch,
+                &scratch,
                 dx12,
-                exe,
-                assets,
-                argv,
+                x86,
+                &exe,
+                files,
+                &args,
                 |_, _| true,
                 || true,
                 |_| {},
             )
         };
-        // Independent CWA1 hashes using payload.py pack() for the two backend strings.
-        for (dx12, n, hash) in [
+        // Independent CWA1 hashes for each architecture and backend.
+        for (dx12, x86, n, hash) in [
             (
+                false,
+                true,
+                412,
+                "ed6b0ea6b2e4f46737e454758cd203f92d51f6da4ce4e5b5f7ec797e1b7430d0",
+            ),
+            (
+                false,
                 false,
                 406,
                 "f3e29d4d6a7f33a45273d71d5f7239a382542c9df7fbacd0b2832d8ee0c1e4c8",
             ),
             (
                 true,
+                false,
                 413,
                 "d7b586ae455a5c05845c5eca2dde40d8363cc40c56b00596b5f799ac8f78f8f6",
             ),
         ] {
-            let mut package = pack(&scratch, dx12, &exe, &assets, &args).unwrap();
+            let pe = pe_image(x86);
+            fs::write(&exe, pe).unwrap();
+            assert_eq!(is_x86_exe(&exe).unwrap(), x86);
+            assert!(prepare(false, !x86, &assets).is_err());
+            if x86 {
+                assert!(prepare(true, true, &assets).is_err());
+                for dll in ["SDL2.dll", "sdl3.DLL", "d3d11.dll"] {
+                    assert!(
+                        prepare(false, true, &[dll.into()])
+                            .err()
+                            .unwrap()
+                            .contains(BAD_PATH)
+                    );
+                }
+            }
+            let mut package = prepare(dx12, x86, &assets).unwrap();
             let meta = package.input.metadata().unwrap();
             assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o400, 0));
             assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
@@ -1173,18 +1244,20 @@ mod tests {
             let file = File::create(path).unwrap();
             for len in [0, pin.bytes] {
                 file.set_len(len).unwrap();
-                let wrong = pack(&scratch, false, &exe, &[name.into()], &[]);
+                let wrong = prepare(false, false, &[name.into()]);
                 assert!(wrong.err().unwrap().contains(BAD_SDL));
                 assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
             }
         }
+        let mut pe = pe_image(false);
         fs::write(dir.join("z.dat"), pe).unwrap();
-        assert!(pack(&scratch, false, &exe, &assets, &args).is_err());
+        assert!(prepare(false, false, &assets).is_err());
         symlink(dir, dir.join("alias")).unwrap();
-        assert!(pack(&scratch, false, &exe, &["alias/A.dat".into()], &[]).is_err());
+        assert!(is_x86_exe(&dir.join("alias/Selected.exe")).is_err());
+        assert!(prepare(false, false, &["alias/A.dat".into()]).is_err());
         pe[69] = 0xaa;
         fs::write(&exe, pe).unwrap();
-        assert!(pack(&scratch, false, &exe, &[], &[]).is_err());
+        assert!(prepare(false, false, &[]).is_err());
         fs::remove_dir(scratch).unwrap(); // empty after both success and partial-write failure
     }
 }

@@ -252,28 +252,37 @@ impl LocalModes {
 pub(crate) struct LocalMode {
     pub dx12: bool,
     pub continuous: bool,
+    pub x86: bool,
 }
 
 impl LocalMode {
+    pub(crate) const X86: Self = Self { dx12: false, continuous: true, x86: true };
+
     fn installed(self) -> bool {
         use crate::game_preview::{AppRoute, library};
-        let route = if self.continuous { AppRoute::Session } else { AppRoute::Preview };
+        let route = if self == Self::X86 {
+            AppRoute::X86
+        } else if self.continuous {
+            AppRoute::Session
+        } else {
+            AppRoute::Preview
+        };
         library::selection().root.is_some_and(|dir| route.runner(&dir, self.dx12).is_some())
     }
 }
 
-// Heaven uses the DX11 session transport, never the user's x64 result slot.
+// An installation selected through its catalog never shares app results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalTarget {
-    X64(LocalMode),
+    App(LocalMode),
     Heaven,
 }
 
 impl LocalTarget {
     fn mode(self) -> LocalMode {
         match self {
-            Self::X64(mode) => mode,
-            Self::Heaven => LocalMode { dx12: false, continuous: true },
+            Self::App(mode) => mode,
+            Self::Heaven => LocalMode::X86,
         }
     }
 }
@@ -352,6 +361,7 @@ pub(crate) struct View {
     pub local_apps: [Option<Preview<crate::game_session::local_app::Stats>>; 2],
     pub local_modes: [LocalModes; 2],
     pub dx12_opaque_root: bool,
+    pub x86: Option<Preview<crate::game_session::local_app::Stats>>,
     pub heaven: Option<Preview<crate::game_session::local_app::Stats>>,
     pub local_run: Option<(LocalTarget, LocalPhase)>,
     pub libre: Option<Preview<LibreStats>>,
@@ -378,6 +388,7 @@ impl View {
         matches!(self.local_run, Some((_, LocalPhase::Preparing(..))))
             || self.preview == Some(Preview::Active) || self.libre == Some(Preview::Active)
             || self.local_apps.contains(&Some(Preview::Active))
+            || self.x86 == Some(Preview::Active)
             || self.heaven == Some(Preview::Active)
             || matches!(self.fte, Some((_, Preview::Active)))
             || self.fte_sustain == Some(Preview::Active)
@@ -389,7 +400,12 @@ impl View {
     }
 
     pub(crate) fn can_pick_app(&self, mode: LocalMode) -> bool {
-        self.local_modes[usize::from(mode.dx12)].supports(mode.continuous)
+        let installed = if mode.x86 {
+            mode == LocalMode::X86 && self.x86.is_some()
+        } else {
+            self.local_modes[usize::from(mode.dx12)].supports(mode.continuous)
+        };
+        installed
             && self.app_storage_error.is_none()
             && !self.working
             && !self.preview_busy()
@@ -415,12 +431,20 @@ impl View {
             self.local_modes = Default::default();
             self.dx12_opaque_root = false;
             self.local_app_error = None;
+            self.x86 = None;
             self.heaven = None;
             self.local_run = None;
         }
         self.app_library_selected = selected;
         self.app_library_error = None;
         self.app_storage_error = None;
+    }
+
+    fn set_x86(&mut self, available: bool) {
+        self.x86 = available.then(|| self.x86.unwrap_or(Preview::Ready));
+        if !available && matches!(self.local_run, Some((LocalTarget::App(LocalMode::X86), LocalPhase::Stopped))) {
+            self.local_run = None;
+        }
     }
 
     fn set_heaven(&mut self, available: bool) {
@@ -440,8 +464,8 @@ impl View {
             }
             _ => Some(Preview::Ready),
         };
-        if let Some((LocalTarget::X64(mode), LocalPhase::Stopped)) = self.local_run
-            && mode.dx12 == dx12
+        if let Some((LocalTarget::App(mode), LocalPhase::Stopped)) = self.local_run
+            && !mode.x86 && mode.dx12 == dx12
             && !modes.supports(mode.continuous)
         {
             self.local_run = None;
@@ -486,7 +510,8 @@ impl View {
         self.local_app_error = None;
         self.local_run = Some((target, LocalPhase::Controller(token, None)));
         match target {
-            LocalTarget::X64(mode) => self.begin_preview(Game::LocalApp(mode.dx12)),
+            LocalTarget::App(LocalMode::X86) => self.x86 = Some(Preview::Active),
+            LocalTarget::App(mode) => self.begin_preview(Game::LocalApp(mode.dx12)),
             LocalTarget::Heaven => self.heaven = Some(Preview::Active),
         }
     }
@@ -550,7 +575,8 @@ impl View {
         if let Some((target, LocalPhase::Controller(..) | LocalPhase::Stopping)) = self.local_run {
             let mode = target.mode();
             let slot = match target {
-                LocalTarget::X64(_) => &mut self.local_apps[usize::from(mode.dx12)],
+                LocalTarget::App(LocalMode::X86) => &mut self.x86,
+                LocalTarget::App(_) => &mut self.local_apps[usize::from(mode.dx12)],
                 LocalTarget::Heaven => &mut self.heaven,
             };
             if self.local_app_error.as_deref() == Some(LOCAL_APP_STOP_FAILED) {
@@ -691,40 +717,43 @@ impl View {
                 || self.rows.iter().any(Row::attention_required),
         });
         if inventory {
+            let app_state = |mode: LocalMode, slot: Option<Preview<crate::game_session::local_app::Stats>>| {
+                let mut state = json!({"state":"ready"});
+                if let Some((LocalTarget::App(current), phase)) = &self.local_run
+                    && *current == mode
+                {
+                    if let LocalPhase::Controller(_, Some(step)) = phase {
+                        state["phase"] = json!(step.name());
+                        if let AppStage::Disk(percent) = step {
+                            state["base_percent"] = json!(percent);
+                        }
+                    }
+                    state["state"] = json!(match phase {
+                        LocalPhase::Preparing(token, _) if token.cancelled() => "stopping",
+                        LocalPhase::Preparing(..) => "preparing",
+                        LocalPhase::Controller(..) => "active",
+                        LocalPhase::Stopping => "stopping",
+                        LocalPhase::Stopped => "stopped",
+                    });
+                } else if let Some(Preview::Finished(stats)) = slot
+                    && stats.dx12 == mode.dx12
+                    && stats.continuous == mode.continuous
+                {
+                    state = Preview::Finished(stats).summary();
+                }
+                state
+            };
             for (index, modes) in self.local_modes.iter().enumerate() {
                 for (continuous, kind) in [(false, "preview"), (true, "session")] {
-                    if !modes.supports(continuous) {
-                        continue;
+                    if modes.supports(continuous) {
+                        let mode = LocalMode { dx12: index == 1, continuous, x86: false };
+                        summary[format!("local_dx{}_{kind}", 11 + index)] =
+                            app_state(mode, self.local_apps[index]);
                     }
-                    let mode = LocalMode {
-                        dx12: index == 1,
-                        continuous,
-                    };
-                    let mut state = json!({"state":"ready"});
-                    if let Some((LocalTarget::X64(current), phase)) = &self.local_run
-                        && *current == mode
-                    {
-                        if let LocalPhase::Controller(_, Some(step)) = phase {
-                            state["phase"] = json!(step.name());
-                            if let AppStage::Disk(percent) = step {
-                                state["base_percent"] = json!(percent);
-                            }
-                        }
-                        state["state"] = json!(match phase {
-                            LocalPhase::Preparing(token, _) if token.cancelled() => "stopping",
-                            LocalPhase::Preparing(..) => "preparing",
-                            LocalPhase::Controller(..) => "active",
-                            LocalPhase::Stopping => "stopping",
-                            LocalPhase::Stopped => "stopped",
-                        });
-                    } else if let Some(Preview::Finished(stats)) = self.local_apps[index]
-                        && stats.dx12 == mode.dx12
-                        && stats.continuous == continuous
-                    {
-                        state = Preview::Finished(stats).summary();
-                    }
-                    summary[format!("local_dx{}_{kind}", 11 + index)] = state;
                 }
+            }
+            if self.x86.is_some() {
+                summary["local_x86_dx11_session"] = app_state(LocalMode::X86, self.x86);
             }
             if let Some(preview) = self.preview {
                 summary["sopwith_preview"] = preview.summary();
@@ -907,6 +936,7 @@ impl Owner {
         let entries = library::Entries::scan(root.as_deref());
         self.view.update_app_library(selected, replaced);
         self.view.dx12_opaque_root = entries.dx12_opaque_root;
+        self.view.set_x86(entries.x86);
         self.view.set_heaven(entries.heaven);
         for (i, dx12) in [false, true].into_iter().enumerate() {
             self.view.set_local_modes(
@@ -1590,14 +1620,16 @@ pub(crate) fn snapshot() -> View {
     }
 }
 
-pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local x64 .exe and regular data files. No links or changes after selection.";
+pub(crate) const LOCAL_APP_SELECTION: &str = "Choose a local .exe and regular data files. No links or changes after selection.";
 pub(crate) const LOCAL_APP_DATA: &str = "Choose data files or nonempty data subfolders under the .exe folder. Up to 2,047 distinct files, ASCII names only. No links, programs or runtime overrides.";
 pub(crate) const LOCAL_APP_SIZE: &str = "Allow up to 8 GiB total. The EXE, SDL and data beyond the 64 largest assets must fit in 512 MiB.";
 pub(crate) const LOCAL_APP_ARGS: &str = "Use up to 64 nonempty lines of printable ASCII, 512 characters per line and 8192 including separators.";
 pub(crate) const LOCAL_APP_UNAVAILABLE: &str =
     "The selected DirectX runtime is no longer available. Refresh the Machines page.";
-pub(crate) const LOCAL_APP_BAD_PE: &str = "Choose a standalone Windows x64 EXE. This entry does not support 32-bit or ARM64 applications.";
-pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the x64 .exe and data files (ASCII paths, no runtime overrides).";
+pub(crate) const LOCAL_APP_BAD_PE: &str = "Choose a standalone Windows x64 or x86 EXE. ARM64 applications are not supported here.";
+pub(crate) const LOCAL_APP_X86_UNAVAILABLE: &str = "A 32-bit EXE needs a matching WoW64 DX11 session. Choose a runtime with 32-bit app support.";
+pub(crate) const LOCAL_APP_X86_DATA: &str = "For 32-bit apps, select only data files. No DLLs. The EXE and data must fit in 512 MiB.";
+pub(crate) const LOCAL_APP_START: &str = "Could not start the app. Check the .exe and data files (ASCII paths, no runtime overrides).";
 pub(crate) const LOCAL_APP_FAILED: &str = "The app ended without a verified result.";
 pub(crate) const LOCAL_APP_STOP_FAILED: &str =
     "Could not request a stop. Try again or close the app window.";
@@ -1614,6 +1646,9 @@ fn app_start_failure(error: &io::Error) -> &'static str {
     }
     match error.to_string().as_str() {
         "Missing or invalid local Proton preview runtime." => LOCAL_APP_UNAVAILABLE,
+        "Missing or invalid 32-bit DX11 runtime. Select a matching library built with --include-wow64." => {
+            LOCAL_APP_X86_UNAVAILABLE
+        }
         "The app preview needs its local external APFS volume." => {
             "Reconnect the external APFS volume used for app previews."
         }
@@ -1806,14 +1841,14 @@ impl SelectedHeaven {
 
 #[derive(Clone)]
 pub(crate) enum LocalSelection {
-    X64(LocalMode, Arc<SelectedApp>),
+    App(LocalMode, Arc<SelectedApp>),
     Heaven(Arc<SelectedHeaven>),
 }
 
 impl std::fmt::Debug for LocalSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::X64(_, app) => std::fmt::Debug::fmt(app, f),
+            Self::App(_, app) => std::fmt::Debug::fmt(app, f),
             Self::Heaven(_) => f.write_str("SelectedHeaven"),
         }
     }
@@ -1822,14 +1857,14 @@ impl std::fmt::Debug for LocalSelection {
 impl LocalSelection {
     fn target(&self) -> LocalTarget {
         match self {
-            Self::X64(mode, _) => LocalTarget::X64(*mode),
+            Self::App(mode, _) => LocalTarget::App(*mode),
             Self::Heaven(_) => LocalTarget::Heaven,
         }
     }
 
     fn available(&self, view: &View) -> bool {
         match self {
-            Self::X64(mode, _) => view.can_pick_app(*mode),
+            Self::App(mode, _) => view.can_pick_app(*mode),
             Self::Heaven(_) => view.can_pick_heaven(),
         }
     }
@@ -1847,7 +1882,7 @@ impl LocalSelection {
         report: impl Fn(PackProgress),
     ) -> io::Result<crate::game_session::local_app::PreparedLocal> {
         let install = match self {
-            Self::X64(mode, app) => return app.prepare(*mode, token, report),
+            Self::App(mode, app) => return app.prepare(*mode, token, report),
             Self::Heaven(install) => install,
         };
         let active = || !token.cancelled() && !crate::lifecycle_producers::GLOBAL.closing();
@@ -2091,6 +2126,7 @@ impl SelectedApp {
         GameSession::prepare_local_mode(
             mode.dx12,
             mode.continuous,
+            mode.x86,
             &self.exe.path,
             &assets,
             &self.argv,
@@ -2136,6 +2172,11 @@ pub(crate) fn choose_heaven(
     ))
 }
 
+pub(crate) fn x86_data_allowed<'a>(total: u64, mut assets: impl Iterator<Item = &'a Path>) -> bool {
+    total <= crate::game_session::windows_payload::MAX_BYTES
+        && !assets.any(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+}
+
 pub(crate) fn choose_local_app(
     previous: Option<AppReview>,
     choose: impl FnOnce() -> Option<PathBuf>,
@@ -2158,14 +2199,23 @@ pub(crate) fn choose_local_app(
     }
     let hint = crate::game_session::windows_payload::inspect_imports(&app.exe.file)
         .map_err(|_| LOCAL_APP_BAD_PE)?;
+    if hint.x86 && !snapshot().can_pick_app(LocalMode::X86) {
+        return Err(LOCAL_APP_X86_UNAVAILABLE.into());
+    }
     let Some(mode) = confirm(&mut app, hint) else {
         return Ok(());
     };
+    if mode.x86 != hint.x86 {
+        return Err(LOCAL_APP_UNAVAILABLE.into());
+    }
+    if mode.x86 && !x86_data_allowed(app.total_bytes(), app.assets().map(PathBuf::as_path)) {
+        return Err(LOCAL_APP_X86_DATA.into());
+    }
     if crate::lifecycle_producers::GLOBAL.closing() || !snapshot().can_pick_app(mode) {
         return Ok(());
     }
     request(Request::LocalApp(
-        LocalSelection::X64(mode, Arc::new(app)),
+        LocalSelection::App(mode, Arc::new(app)),
         PreviewToken::preparing(),
     ))
 }
@@ -2214,6 +2264,7 @@ fn local_app_review_rejects_whole_batches_and_keeps_previous_stamps() {
 fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     let mut view = View::default();
     let dx12 = LocalMode {
+        x86: false,
         dx12: true,
         continuous: false,
     };
@@ -2230,7 +2281,7 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
         },
     );
     assert!(!view.can_pick_app(dx11) && view.can_pick_app(dx12));
-    view.local_run = Some((LocalTarget::X64(dx12), LocalPhase::Preparing(PreviewToken::preparing(), None)));
+    view.local_run = Some((LocalTarget::App(dx12), LocalPhase::Preparing(PreviewToken::preparing(), None)));
     assert!(!view.can_pick_app(dx12) && view.preview_busy());
     assert_eq!(
         view.summary(true)["local_dx12_preview"]["state"],
@@ -2241,7 +2292,7 @@ fn local_app_requires_an_installed_kit_and_keeps_failed_selections_private() {
     view.scene12 = Some(Preview::Active);
     assert!(!view.can_pick_app(dx12));
     view.scene12 = Some(Preview::Ready);
-    view.begin_local(LocalTarget::X64(dx12), Arc::default());
+    view.begin_local(LocalTarget::App(dx12), Arc::default());
     assert!(view.preview_busy());
     assert_eq!(view.summary(true)["local_dx12_preview"]["state"], "active");
     assert!(view.summary(true).get("local_dx11_preview").is_none());

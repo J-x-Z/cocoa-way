@@ -1,4 +1,4 @@
-"""Generate the offline Heaven 4.0 PE32 guest, not a general x86 launcher."""
+"""Generate separate offline PE32 DX11 guests for Heaven or a selected EXE."""
 
 from hashlib import sha256
 import json
@@ -32,8 +32,7 @@ def _span(text, first, stop, new):
     return _replace(text, text[start:end], new)
 
 
-def scripts() -> dict[str, str]:
-    """Return the same six ASCII sources as the x64 seat, keyed by basename."""
+def _catalog():
     raw = (HERE / "catalog/heaven-4.0.json").read_bytes()
     if sha256(raw).hexdigest() != _CATALOG:
         raise ValueError("changed Heaven catalog")
@@ -42,6 +41,15 @@ def scripts() -> dict[str, str]:
     if (entry.parent.as_posix() != book["cwd"] or book["entry"] not in book["files"]
             or _digest(book["files"]) != INVENTORY):
         raise ValueError("unexpected Heaven inventory")
+    return book
+
+
+def scripts(*, catalog=True) -> dict[str, str]:
+    """Bind one inventory policy at build time, never from a guest argument."""
+    if type(catalog) is not bool:
+        raise TypeError("expected a boolean catalog selection")
+    book = _catalog() if catalog else None
+    entry = Path(book["entry"]) if catalog else None
     components = json.loads((HERE / "components.json").read_bytes())["wow64"]
     if _digest(components) != _COMPONENTS:
         raise ValueError("unexpected WoW64 components")
@@ -51,17 +59,14 @@ def scripts() -> dict[str, str]:
     src["payload.py"] = _payload(src["payload.py"], book, pins)
     src["primary.sh"] = _primary(src["primary.sh"], entry)
     src["umu.sh"] = _launcher(src["umu.sh"], entry, pins)
-    src["cold.sh"] = _replace(src["cold.sh"], "game.exe", entry.name.lower(), 2)
+    if catalog:
+        src["cold.sh"] = _replace(src["cold.sh"], "game.exe", entry.name.lower(), 2)
     if any(not 0 < len(text.encode("ascii")) <= 32768 for text in src.values()):
         raise ValueError("invalid guest source size")
     return src
 
 
-def _payload(text, book, pins):
-    dxvk = {name: pins[name] for name in ("d3d11.dll", "dxgi.dll")}
-    text = _replace(text, '"d3d11-dxvk26"', '"d3d11-wow64-dxvk26"')
-    text = _replace(text, "MAX_MAPPED = 64", "MAX_MAPPED = 0")
-    text = _span(text, "DXVK = {", "def require(", f"DXVK = {dxvk!r}\n\n\n")
+def _catalog_payload(text, book):
     text = _replace(text, 'entry == "game.exe" and cwd == "."',
                     f'entry == {book["entry"]!r} and cwd == {book["cwd"]!r}')
     # This seat accepts executable assets only as part of the exact inventory.
@@ -70,7 +75,22 @@ def _payload(text, book, pins):
     digest = subprocess.check_output([SUM], input=canonical, env={{"LC_ALL": "C"}})
     require(digest == b"{INVENTORY}  -\\n", "unapproved installation")
 ''')
-    text = _span(text, "                if first and name", "                target.write(data)", "")
+    return _span(text, "                if first and name", "                target.write(data)", "")
+
+
+def _payload(text, book, pins):
+    dxvk = {name: pins[name] for name in ("d3d11.dll", "dxgi.dll")}
+    text = _replace(text, '"d3d11-dxvk26"', '"d3d11-wow64-dxvk26"')
+    text = _replace(text, "MAX_MAPPED = 64", "MAX_MAPPED = 0")
+    # No x64 SDL exceptions in either the asset-name or the file-magic check.
+    sdl = "SDL = {}\n" if book is None else ""
+    text = _span(text, "DXVK = {", "def require(", f"DXVK = {dxvk!r}\n{sdl}\n\n")
+    if book is not None:
+        text = _catalog_payload(text, book)
+        text = _replace(text, '    cwd = app\n', '    cwd = os.path.join(app, doc["cwd"])\n')
+    else:
+        # Match the host's i386 check: executable, neither a DLL nor a system image.
+        text = _replace(text, "& 0x2002 == 2", "& 0x3002 == 2")
     compiler = {
         "files/lib/wine/i386-windows/d3dcompiler_47.dll": "3081a349ed2a64a26c700abc18d7da7776b1a9acb626bba18e4b81dd4914d00a",
         "files/lib/wine/i386-windows/wined3d.dll": "c143a525dd9bd7030253234dba63a3f3cf0ad930304964fff90a68cc4172d4da",
@@ -78,7 +98,6 @@ def _payload(text, book, pins):
     }
     text = _span(text, "    compiler = ", "    for name in compiler:", f"    compiler = {compiler!r}\n")
     text = _replace(text, 'os.path.join(kit, "dxvk26", dll)', 'os.path.join("/host/Ready", dll)')
-    text = _replace(text, '    cwd = app\n', '    cwd = os.path.join(app, doc["cwd"])\n')
     for old, new in (("def x64(path)", "def x86(path)"), ("x64(entry)", "x86(entry)"),
                      (r'PE\0\0d\x86', r'PE\0\0\x4c\x01'), (r'\x0b\x02', r'\x0b\x01'),
                      ("optional >= 112", "optional >= 96"), ("x64 PE32+", "i386 PE32")):
@@ -87,7 +106,11 @@ def _payload(text, book, pins):
 
 
 def _primary(text, entry):
-    text = _replace(text, '"$kit/app/"{game.exe,', f'"$kit/app/{entry.parent.as_posix()}/"{{{entry.name},')
+    if entry is not None:
+        text = _replace(text, '"$kit/app/"{game.exe,', f'"$kit/app/{entry.parent.as_posix()}/"{{{entry.name},')
+    else:
+        # Leave both allowed SDL paths empty: any such mapping fails the live check.
+        text = _span(text, "for file in [Ss][Dd][Ll][23].", "runner= reader=", "")
     text = _replace(text, '"$win/"{winewayland.drv,libarm64ecfex.dll}',
                     '"$kit/files/lib/wine/i386-windows/winewayland.drv" "$win/libwow64fex.dll"')
     text = _replace(text, 'winewayland,libarm64ecfex}.so', 'winewayland,libwow64fex}.so')
@@ -116,10 +139,14 @@ CW_WOW
         [[ -e $wow/${dll##*/} ]] || ln -s "$dll" "$wow/"
     done
 ''' + marker)
-    modules = " ".join((entry.parent / n).as_posix() for n in (entry.name, "d3d11.dll", "dxgi.dll"))
-    text = _replace(text, "modules=(game.exe d3d11.dll dxgi.dll)", f"modules=({modules})")
-    suffix = (entry.parent.as_posix() + "/").replace("/", "\\" * 4)
-    text = _replace(text, r"\\\\app\\\\(?:game\.exe", r"\\\\app\\\\" + suffix + "(?:" + re.escape(entry.name))
+    if entry is not None:
+        modules = " ".join((entry.parent / n).as_posix() for n in (entry.name, "d3d11.dll", "dxgi.dll"))
+        text = _replace(text, "modules=(game.exe d3d11.dll dxgi.dll)", f"modules=({modules})")
+        suffix = (entry.parent.as_posix() + "/").replace("/", "\\" * 4)
+        text = _replace(text, r"\\\\app\\\\(?:game\.exe", r"\\\\app\\\\" + suffix + "(?:" + re.escape(entry.name))
+    else:
+        text = _replace(text, 'if [[ -f $file ]]; then modules+=("$file"); fi',
+                        "[[ ! -e $file && ! -L $file ]] || fail 'unexpected SDL module'")
     text = _replace(text, "- \"$file\" <<'CW_APP_PROOF'", "- \"$file\" \"$br\" <<'CW_APP_PROOF'")
     text = _replace(text, r"DXVK: 2\.6\.0", r"DXVK: v2\.6-cwq1")
     # Failure diagnostics go to stderr only, never into the positive WLOG.
@@ -155,4 +182,4 @@ CW_WOW
         if part in modules:
             print("CW_MODULE_SEEN", part.decode("ascii"), file=sys.stderr)
 ''' + marker)
-    return _replace(text, "game.exe", entry.name, 4)
+    return _replace(text, "game.exe", entry.name, 4) if entry is not None else text

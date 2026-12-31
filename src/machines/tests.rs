@@ -7,6 +7,7 @@ const PREVIEW_ONLY: LocalModes = LocalModes {
     session: false,
 };
 const DX12_PREVIEW: LocalMode = LocalMode {
+    x86: false,
     dx12: true,
     continuous: false,
 };
@@ -15,14 +16,15 @@ const DX12_PREVIEW: LocalMode = LocalMode {
 fn quit_confirmation_covers_preparation_and_previews_without_machine_rows() {
     let mut view = View::default();
     let mode = LocalMode {
+        x86: false,
         dx12: false,
         continuous: false,
     };
     view.set_local_modes(false, PREVIEW_ONLY);
     assert!(!view.needs_quit_confirmation());
-    view.local_run = Some((LocalTarget::X64(mode), LocalPhase::Preparing(PreviewToken::preparing(), None)));
+    view.local_run = Some((LocalTarget::App(mode), LocalPhase::Preparing(PreviewToken::preparing(), None)));
     assert!(view.needs_quit_confirmation());
-    view.begin_local(LocalTarget::X64(mode), Arc::default());
+    view.begin_local(LocalTarget::App(mode), Arc::default());
     assert!(view.needs_quit_confirmation());
     view.finish_preview(Err(io::Error::other("cancelled")));
     assert!(!view.needs_quit_confirmation());
@@ -72,14 +74,14 @@ fn local_app_diagnostics_require_exact_matches_and_never_echo_details() {
         (crate::game_session::local_app::PROBE_TIMED_OUT, crate::game_session::local_app::PROBE_TIMED_OUT),
         (crate::game_session::local_app::PROBE_STOPPED, crate::game_session::local_app::PROBE_STOPPED),
     ] {
-        view.begin_local(LocalTarget::X64(mode), Arc::default());
+        view.begin_local(LocalTarget::App(mode), Arc::default());
         view.finish_preview(Err(io::Error::other(raw)));
         assert_eq!(view.local_app_error.as_deref(), Some(expected));
         assert_ne!(tr_for(Language::SimplifiedChinese, expected), expected);
         assert!(!view.summary(true).to_string().contains(expected));
         assert!(view.can_pick_app(mode));
     }
-    view.begin_local(LocalTarget::X64(mode), Arc::default());
+    view.begin_local(LocalTarget::App(mode), Arc::default());
     let unsafe_message = format!("{shutdown}\n/private/game.exe");
     view.finish_preview(Err(io::Error::other(unsafe_message)));
     assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
@@ -118,7 +120,7 @@ fn preparation_progress_coalesces_without_changing_control_or_cancellation() {
     view.set_local_modes(true, PREVIEW_ONLY);
     let token = PreviewToken::preparing();
     let updates = std::cell::RefCell::new(Vec::new());
-    let report = view.preparation_updates(LocalTarget::X64(DX12_PREVIEW), &token, |next| {
+    let report = view.preparation_updates(LocalTarget::App(DX12_PREVIEW), &token, |next| {
         let Some((_, LocalPhase::Preparing(current, step))) = &next.local_run else {
             panic!("expected a preparation snapshot");
         };
@@ -147,7 +149,7 @@ fn preparation_stop_and_spawn_have_one_winner_per_launch() {
     view.set_local_modes(true, PREVIEW_ONLY);
     let old = PreviewToken::preparing();
     view.local_run = Some((
-        LocalTarget::X64(DX12_PREVIEW),
+        LocalTarget::App(DX12_PREVIEW),
         LocalPhase::Preparing(old.clone(), Some(PackProgress::Copying(40))),
     ));
     let snapshot = view.clone();
@@ -166,7 +168,7 @@ fn preparation_stop_and_spawn_have_one_winner_per_launch() {
     assert!(!current.commit());
     // A Stop button retained across the handoff must now use the child route.
     assert!(!current.cancel_preparation());
-    view.begin_local(LocalTarget::X64(DX12_PREVIEW), current.clone());
+    view.begin_local(LocalTarget::App(DX12_PREVIEW), current.clone());
     view.stop_local(&old, || panic!("stale button"));
     view.stop_local(&current, || Ok(()));
     assert!(matches!(view.local_run, Some((_, LocalPhase::Stopping))));
@@ -191,6 +193,7 @@ fn session_stats(dx12: bool) -> crate::game_session::local_app::Stats {
 fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     let mut view = View::default();
     let mode = LocalMode {
+        x86: false,
         dx12: true,
         continuous: true,
     };
@@ -204,14 +207,14 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     assert!(view.summary(false).get("local_dx12_session").is_none());
     let stats = session_stats(true);
     let old = Arc::<PreviewToken>::default();
-    view.begin_local(LocalTarget::X64(mode), old.clone());
+    view.begin_local(LocalTarget::App(mode), old.clone());
     view.finish_preview(Ok(Played::LocalApp(stats)));
     let key = "local_dx12_session";
     assert_eq!(view.summary(true)[key]["state"], "finished");
 
     let current = Arc::<PreviewToken>::default();
     let mut owned = Some((current.clone(), ()));
-    view.begin_local(LocalTarget::X64(mode), current.clone());
+    view.begin_local(LocalTarget::App(mode), current.clone());
     assert!(take_finished(&mut owned, &old).is_none());
     assert!(!view.update_local_stage(&old, AppStage::Active));
     assert!(view.update_local_stage(&current, AppStage::Disk(30)));
@@ -244,7 +247,7 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
             session: true,
         },
     );
-    view.begin_local(LocalTarget::X64(DX12_PREVIEW), Arc::default());
+    view.begin_local(LocalTarget::App(DX12_PREVIEW), Arc::default());
     view.finish_preview(Ok(Played::LocalApp(stats)));
     assert_eq!(view.local_app_error.as_deref(), Some(LOCAL_APP_FAILED));
     assert_eq!(view.summary(true)["local_dx12_preview"]["state"], "ready");
@@ -287,10 +290,34 @@ fn app_library_switch_is_independent_of_vm_limits_and_clears_previous_results() 
 }
 
 #[test]
+fn pe32_sessions_share_the_lock_but_not_x64_or_catalog_results() {
+    let mut view = View::default();
+    let mode = LocalMode::X86;
+    view.set_heaven(true);
+    view.set_local_modes(false, LocalModes { preview: true, session: true });
+    assert!(!view.can_pick_app(mode));
+    view.set_x86(true);
+    assert!(view.can_pick_app(mode));
+    assert!(!view.can_pick_app(LocalMode { continuous: false, ..mode }));
+    assert!(!view.can_pick_app(LocalMode { dx12: true, ..mode }));
+    view.begin_local(LocalTarget::App(mode), Arc::default());
+    assert!(view.needs_quit_confirmation() && !view.can_pick_heaven());
+    assert_eq!(view.summary(true)["local_x86_dx11_session"]["state"], "active");
+    assert_eq!(view.summary(true)["local_dx11_session"]["state"], "ready");
+    view.finish_preview(Ok(Played::LocalApp(session_stats(false))));
+    assert_eq!(view.summary(true)["local_x86_dx11_session"]["state"], "finished");
+    assert_eq!(view.heaven, Some(Preview::Ready));
+    assert!(view.summary(false).get("local_x86_dx11_session").is_none());
+    view.update_app_library(true, true);
+    assert!(view.x86.is_none());
+    assert!(view.summary(true).get("local_x86_dx11_session").is_none());
+}
+
+#[test]
 fn heaven_uses_its_own_kit_and_result_but_shares_session_exclusion() {
     let mut view = View::default();
     let target = LocalTarget::Heaven;
-    let dx11 = LocalMode { dx12: false, continuous: true };
+    let dx11 = LocalMode { dx12: false, continuous: true, x86: false };
     assert!(!view.can_pick_heaven());
     view.set_heaven(true);
     assert!(view.can_pick_heaven() && !view.can_pick_app(dx11));
@@ -315,7 +342,7 @@ fn heaven_uses_its_own_kit_and_result_but_shares_session_exclusion() {
     view.finish_preview(Ok(Played::LocalApp(stats)));
     assert_eq!(view.heaven, Some(Preview::Finished(stats)));
     assert_eq!(view.summary(true)["local_dx11_session"]["state"], "ready");
-    view.begin_local(LocalTarget::X64(dx11), Arc::default());
+    view.begin_local(LocalTarget::App(dx11), Arc::default());
     assert!(!view.can_pick_heaven());
     view.finish_preview(Ok(Played::LocalApp(stats)));
     view.begin_local(target, Arc::default());
@@ -448,7 +475,7 @@ fn local_app_keeps_only_explicit_files_and_literal_arguments() {
     fs::set_permissions(&exe, mode).unwrap();
     assert!(!app.unchanged());
     let request = Request::LocalApp(
-        LocalSelection::X64(DX12_PREVIEW, Arc::new(app)),
+        LocalSelection::App(DX12_PREVIEW, Arc::new(app)),
         PreviewToken::preparing(),
     );
     let debug = format!("{request:?}");
@@ -2281,6 +2308,7 @@ fn control_snapshot_exposes_neither_paths_nor_raw_guest_details() {
         local_apps: [None, None],
         local_modes: Default::default(),
         dx12_opaque_root: false,
+        x86: None,
         heaven: None,
         local_run: None,
         windows_game: None,

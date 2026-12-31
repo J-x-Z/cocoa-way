@@ -66,7 +66,8 @@ pub(crate) fn checked(path: &Path) -> Option<PathBuf> {
 
 pub(crate) fn paired_dir() -> Option<&'static str> {
     use super::AppRoute;
-    (AppRoute::Session.portable() || AppRoute::Wow64.portable()).then_some("Cocoa-Way Runtime")
+    [AppRoute::Session, AppRoute::Wow64, AppRoute::X86]
+        .into_iter().any(AppRoute::portable).then_some("Cocoa-Way Runtime")
 }
 
 fn sibling(bin: &Path, bound: Option<&str>) -> Option<PathBuf> {
@@ -125,6 +126,7 @@ pub(crate) struct Entries {
     pub preview: [bool; 2],
     pub session: [bool; 2],
     pub dx12_opaque_root: bool,
+    pub x86: bool,
     pub heaven: bool,
 }
 
@@ -163,12 +165,13 @@ impl Entries {
             session: [AppRoute::Session.runner(root, false).is_some(), dx12.is_some()],
             dx12_opaque_root: AppRoute::Session.portable()
                 && dx12.is_some_and(|(runner, manifest)| supports_opaque_root(&runner, &manifest)),
+            x86: AppRoute::X86.runner(root, false).is_some(),
             heaven: AppRoute::Wow64.runner(root, false).is_some(),
         }
     }
 
     pub fn any(self) -> bool {
-        self.heaven || self.preview.contains(&true) || self.session.contains(&true)
+        self.heaven || self.x86 || self.preview.contains(&true) || self.session.contains(&true)
     }
 }
 

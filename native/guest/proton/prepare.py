@@ -332,7 +332,7 @@ class Components:
             entries[name] = entry(pin, mode)
         return entries
 
-    def manifest(self, generation, assets, api, wow, topology):
+    def manifest(self, generation, assets, api, wow, topology, *, standalone=False):
         import guest_sources
 
         ready = generation / api / "FTEReady"
@@ -353,9 +353,11 @@ class Components:
         if wow:
             import guest_wow64
             require(not dx12, "WoW64 is a separate DX11 generation")
-            scripts = guest_wow64.scripts()
+            scripts = guest_wow64.scripts(catalog=not standalone)
             addons.update(self.pins["wow64"])
-            extra.update(catalog="heaven-4.0", catalog_digest=guest_wow64.INVENTORY, target="i386")
+            extra.update(target="i386")
+            if not standalone:
+                extra.update(catalog="heaven-4.0", catalog_digest=guest_wow64.INVENTORY)
         for name, pin in addons.items():
             self.stage(ready / "addons" / name, pin)
         for name, text in scripts.items():
@@ -388,27 +390,32 @@ class Components:
         kit = ready / "kit"
         write(kit / "manifest.json", spec)
         exe = build_controller(kit, spec, len(assets), sums.count("\n"), dx12, wow, self.shared_frames,
-                               composition=bool(composition))
+                               composition=bool(composition), standalone=standalone)
         return f"{api} {len(exe)} {sha(exe)} {len(spec)} {sha(spec)}"
 
-    def generation(self, library, wow, topology):
-        name = "LocalWow64" if wow else "LocalSession"
+    def generation(self, library, wow, topology, *, standalone=False):
+        # Never run a user-selected EXE on a catalog controller or vice versa.
+        require(not standalone or wow, "standalone x86 needs the i386 runtime")
+        name, pinfile = (("LocalX86", "x86.pins") if standalone else
+                         ("LocalWow64", "wow64.pins") if wow else ("LocalSession", "session.pins"))
         root = library / name
         assets = self.assets(root / "assets")
-        pins = [self.manifest(root, assets, api, wow, topology)
+        pins = [self.manifest(root, assets, api, wow, topology, standalone=standalone)
                 for api in (("dx11",) if wow else ("dx11", "dx12"))]
         ident = name + "-" + sha("\n".join(pins).encode("ascii"))[:16]
         root.rename(library / ident)
-        write(library / ("wow64.pins" if wow else "session.pins"),
+        write(library / pinfile,
               ("\n".join(["CWAPP1 " + ident, *pins]) + "\n").encode("ascii"))
 
 
-def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False, *, composition=False):
+def build_controller(kit, spec, sources, count, dx12, wow, shared_frames=False, *, composition=False,
+                     standalone=False):
     exe = kit / "cw-fte"
     flags = ["-target", "arm64-apple-macos14", "-O2", "-fno-modules", "-Wall", "-Wextra",
              "-Werror", "-Wno-deprecated-declarations", "-fobjc-arc", "-fblocks",
              f'-DCW_SEAL="{sha(spec)}"', f"-DCW_LENGTH={len(spec)}", f"-DCW_SOURCE_COUNT={sources}",
              f"-DCW_DX12={int(dx12)}", f"-DCW_I386={int(wow)}", f"-DREADY_COUNT={count}",
+             f"-DCW_I386_GENERAL={int(standalone)}",
              f"-DCW_GAME_SLOT={int(shared_frames)}",
              f"-DCW_COMPOSITION={int(composition)}",
              '-DREADY_ROUTE="umu11"', '-DREADY_PROFILE="interactive"', "-DREADY_QA=0", "-DREADY_UMU=1"]
@@ -438,8 +445,10 @@ def preview(work, library, cache, wow, surface, *, offline=False):
                COCOA_WAY_SESSION_PINFILE=str(library / "session.pins"))
     env.pop("COCOA_WAY_AETHC_CORE", None)
     env.pop("COCOA_WAY_WOW64_PINFILE", None)
+    env.pop("COCOA_WAY_X86_PINFILE", None)
     if wow:
         env["COCOA_WAY_WOW64_PINFILE"] = str(library / "wow64.pins")
+        env["COCOA_WAY_X86_PINFILE"] = str(library / "x86.pins")
     subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--bins", "-j", "3"],
                    env=env, cwd=root, check=True, timeout=1800)
     app = library.parent / "Cocoa-Way.app"
@@ -456,6 +465,7 @@ def preview(work, library, cache, wow, surface, *, offline=False):
             and state["library"]["paired_directory"] == library.name
             and state["library"]["readiness"] == "ready_for_validation"
             and all(state["session"][api]["pinned_entry"] for api in ("dx11", "dx12"))
+            and state["session"]["x86_dx11"]["pinned_entry"] == wow
             and state["catalog"]["heaven-4.0"]["pinned_entry"] == wow, "unpaired app or runtime")
 
 
@@ -498,7 +508,7 @@ def main():
     parser.add_argument("--composition-build", type=Path,
                         help="optional sealed x64 DXGI and single-window DComp build for DX12")
     parser.add_argument("--destination", type=Path, required=True, help="new app library, must not exist")
-    parser.add_argument("--include-wow64", action="store_true", help="also bind the PE32 catalog session")
+    parser.add_argument("--include-wow64", action="store_true", help="bind separate PE32 DX11 and catalog sessions")
     parser.add_argument("--arch-kit", type=Path, help="local provision.py output instead of the older fixed disk")
     parser.add_argument("--arch-sha256", help="approved SHA-256 of your provision.py arch.json")
     parser.add_argument("--preview-app", action="store_true",
@@ -613,6 +623,7 @@ def main():
         components.generation(library, False, args.topology)
         if args.include_wow64:
             components.generation(library, True, False)
+            components.generation(library, True, False, standalone=True)
         if args.preview_app:
             preview(Path(work), library, cache, args.include_wow64, surface, offline=args.offline)
         budget(product)
@@ -627,6 +638,7 @@ def main():
                       "composition": bool(args.composition_build),
                       "linear_frames": args.linear_frames,
                       "wow64": "wow64.pins" if args.include_wow64 else None,
+                      "x86": "x86.pins" if args.include_wow64 else None,
                       "windows_tools_sha256": tools_pin, "surface_kit_sha256": args.surface_kit_sha256}))
 
 

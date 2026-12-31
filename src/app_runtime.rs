@@ -105,9 +105,9 @@ pub(crate) fn regular_file(path: &Path) -> Result<File, &'static str> {
 pub fn directx(path: &Path) -> Result<Value, String> {
     let file = regular_file(path)?;
     let imports = crate::game_session::windows_payload::inspect_imports(&file)
-        .map_err(|_| "Expected a readable standalone Windows x64 executable.")?;
+        .map_err(|_| "Expected a readable standalone Windows x64 or x86 executable.")?;
     Ok(json!({
-        "format":"pe", "arch":"x86_64", "directx_imports":imports.graphics,
+        "format":"pe", "arch":if imports.x86 { "x86" } else { "x86_64" }, "directx_imports":imports.graphics,
         "import_hints":{"dcomp":imports.dcomp, "sdl2":imports.sdl2, "sdl3":imports.sdl3},
         "scope":"direct_and_delay_imports", "compatibility_verified":false,
         "executed":false

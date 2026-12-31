@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(package.sha256, format!("{:x}", Sha256::digest(&wire)));
         drop(package);
 
-        assert!(pack(&scratch, false, &exe, &[], &[], |_, _| true, || true, |_| {}).is_err());
+        assert!(pack(&scratch, false, false, &exe, &[], &[], |_, _| true, || true, |_| {}).is_err());
         assert!(pack_catalog(&scratch, &root, &book, &[], || false, |_| {}).is_err());
         for bad in [b"abd".as_slice(), b"ab"] {
             fs::write(&data, bad).unwrap();
