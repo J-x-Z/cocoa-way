@@ -152,7 +152,7 @@ fn preparation_progress_coalesces_without_changing_control_or_cancellation() {
         assert!(!next.can_pick_app(DX12_PREVIEW));
         assert_eq!(
             next.summary(true)["local_dx12_preview"],
-            serde_json::json!({"state":"preparing"})
+            serde_json::json!({"state":"preparing", "local_saves_available":false})
         );
         updates.borrow_mut().push(*step);
     });
@@ -274,7 +274,14 @@ fn local_stop_is_bound_to_one_run_and_cannot_publish_a_racing_success() {
     assert!(take_finished(&mut owned, &current).is_none());
     view.finish_preview(Ok(Played::LocalApp(stats)));
     let stopped = &view.summary(true)["local_dx12_session"];
-    assert_eq!(stopped, &serde_json::json!({"state":"stopped"}));
+    assert_eq!(
+        stopped,
+        &serde_json::json!({"state":"stopped", "local_saves_available":false})
+    );
+    view.local_save_slots[1] = true;
+    assert_eq!(view.summary(true)[key]["local_saves_available"], true);
+    assert!(!DX12_PREVIEW.supports_saves(view.local_save_slots));
+    assert!(!LocalMode::X86.supports_saves(view.local_save_slots));
     assert!(view.can_pick_app(mode) && !view.needs_quit_confirmation());
     view.set_local_modes(
         true,
@@ -1515,7 +1522,7 @@ fn event_stream_is_bounded_and_commands_are_state_checked() {
 
 #[test]
 fn offline_linux_stays_with_the_registration_and_requires_a_matching_helper() {
-    let (root, index, mut draft, mut limits) = fixture();
+    let (_root, index, mut draft, mut limits) = fixture();
     let helper = Helper(index.clone());
     draft.offline = true;
     assert!(library::create(&index, draft.clone(), &limits, prepare).is_err());
@@ -1523,7 +1530,8 @@ fn offline_linux_stays_with_the_registration_and_requires_a_matching_helper() {
     let entry = library::create(&index, draft, &limits, prepare).unwrap();
     assert!(entry.offline);
     let original = fs::read(entry.bundle.join("machine.json")).unwrap();
-    let dest = root.path().join("move.cwvm");
+    // The registered path must not traverse macOS's /var -> /private/var link.
+    let dest = index.with_file_name("move.cwvm");
     fs::rename(&entry.bundle, &dest).unwrap();
     Library::edit(&index, |s| s.register(&dest, Some(&entry))).unwrap();
     let moved = Library::load(&index).unwrap().entries.remove(0);

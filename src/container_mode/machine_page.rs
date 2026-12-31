@@ -29,6 +29,7 @@ thread_local! {
 #[derive(Clone)]
 enum Action {
     Create,
+    PreviewGuide,
     ChooseAppLibrary,
     RestoreAppLibrary,
     ReloadAppLibrary,
@@ -415,15 +416,32 @@ impl Cards<'_> {
             app_text("Proton runtime", "Proton 运行库"),
             "externaldrive.fill",
         );
-        self.label(
-            &library,
+        let needs_pair = cfg!(feature = "vm-preview")
+            && !view.app_library_selected
+            && !view.local_apps.iter().any(Option::is_some)
+            && view.x86.is_none()
+            && view.heaven.is_none();
+        let description = if needs_pair {
+            app_text(
+                "This download includes virtual machines and Linux app windows. Running an EXE directly needs a separate build of Cocoa-Way paired with its Proton runtime. A Windows installer is not a runtime.",
+                "此安装包提供虚拟机和 Linux 独立窗口。直接运行 EXE 需要另行构建配套的 Cocoa-Way 和 Proton 运行库。Windows 安装镜像不能用作运行库。",
+            )
+        } else {
             app_text(
                 "Runs in a temporary Linux guest. No Windows installation or existing VM required.",
                 "使用临时 Linux 环境运行，无需安装 Windows 或预先创建虚拟机。",
-            ),
-            TextStyle::Body,
-        );
-        self.app_library(&library, view);
+            )
+        };
+        self.label(&library, description, TextStyle::Body);
+        if needs_pair {
+            self.buttons(
+                &library,
+                vec![("Developer Preview Guide...", Action::PreviewGuide)],
+                true,
+            );
+        } else {
+            self.app_library(&library, view);
+        }
         ui::arranged(&self.content.body, &ui::card(&library, mtm), true);
     }
 
@@ -3221,6 +3239,11 @@ pub(super) fn dispatch(tag: usize) {
     // Never hold a page borrow across a modal AppKit event loop.
     match action {
         Action::Create => create(),
+        Action::PreviewGuide => {
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::menu_bar::show_preview_guide(mtm);
+            }
+        }
         Action::ChooseAppLibrary | Action::RestoreAppLibrary | Action::ReloadAppLibrary => {
             change_app_library(action)
         }

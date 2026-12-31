@@ -958,7 +958,16 @@ fn app_preview_keeps_entry_matches_separate_from_storage() {
     assert!(book["dx11"]["launch"].is_null());
 
     let absent = runtime_guide::app_preview(Default::default(), false, None);
-    let expected = if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    let expected = if cfg!(feature = "vm-preview") {
+        assert!(
+            absent["next"]
+                .as_str()
+                .unwrap()
+                .contains("Virtual Machines")
+        );
+        assert!(absent["library"]["paired_directory"].is_null());
+        "runtime_not_bundled"
+    } else if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "unsupported_host"
     } else if game_preview::library::paired_dir().is_some() {
         "paired_unavailable"

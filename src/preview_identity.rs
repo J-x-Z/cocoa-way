@@ -16,7 +16,7 @@ pub(super) fn is_preview() -> bool {
     *PREVIEW.get_or_init(|| {
         // Same build pairing as startup, plus the actual enclosing app's
         // unlocalized metadata. A loose helper must not claim a bundle version.
-        crate::game_preview::library::paired_dir().is_some()
+        (cfg!(feature = "vm-preview") || crate::game_preview::library::paired_dir().is_some())
             && objc2::rc::autoreleasepool(|_| {
                 NSBundle::mainBundle()
                     .infoDictionary()

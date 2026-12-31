@@ -7,6 +7,12 @@ description: Guide virtual machine, Apple Container, application and SSH/local W
 
 Keep setup local, reviewable, and reversible.
 
+If `cocoa_way_app_preview.library.readiness` is `runtime_not_bundled`,
+the public VM preview is working as packaged. Use **Virtual Machines** for
+guest systems or the **Developer Preview Guide** for a separate paired
+source build. Do not ask for an EXE, a Steam login or a Windows ISO to
+repair a missing Proton runtime.
+
 If `cocoa_way_app_preview.library.paired_directory` is set, keep that
 directory beside Cocoa-Way.app in the same installation folder. The
 Developer Preview checks that one location when no folder was selected.

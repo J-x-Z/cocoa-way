@@ -1458,6 +1458,7 @@ mod tests {
             .map(|v| v["structuredContent"].clone())
         };
         let app = query("cocoa_way_app_preview", json!({})).unwrap();
+        assert_eq!(app["vm_preview"], cfg!(feature = "vm-preview"));
         assert_eq!(app["library"]["storage"], "not_checked");
         assert_eq!(app["graphics_hint"]["mcp_reads_files"], false);
         assert_eq!(app["panel"]["page"], "windows-apps");

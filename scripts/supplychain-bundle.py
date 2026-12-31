@@ -210,6 +210,8 @@ def check_bundle(app, version, arch, surface=None, *, preview=False):
     require(info["CFBundleExecutable"] == "cocoa-way", "Wrong bundle executable")
     require(info["CFBundleIdentifier"] == (PREVIEW_ID if preview else "com.jxz.cocoa-way"),
             "Wrong application channel")
+    machines = preview == "machines"
+    require(info.get("CWPreviewEdition") == ("machines" if machines else None), "Wrong preview edition")
     if preview:
         guide = inside(app / "Contents/Resources" / PREVIEW_HELP, app)
         require(guide.read_bytes() == PREVIEW_GUIDE.read_bytes(), "Preview guide mismatch")
@@ -220,8 +222,12 @@ def check_bundle(app, version, arch, surface=None, *, preview=False):
         inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
     if preview:
-        require(arch == "arm64" and declared_minimum >= version_tuple("27.0"),
-                "the paired game host targets macOS 27 on Apple Silicon")
+        floor = "26.0" if machines else "27.0"
+        require(arch == "arm64" and declared_minimum >= version_tuple(floor),
+                f"This preview requires Apple Silicon and macOS {floor} or later")
+        if machines:
+            require(surface is not None and VIEWER_MAIN in surface, "Missing VM App Windows kit")
+            inside(app / "Contents/Resources/LICENSE", app)
     macos = app / "Contents/MacOS"
     require(not ((macos / MEDIA).exists() or (macos / MEDIA).is_symlink()), "Tools media in code directory")
     binaries = [macos / name for name in EXECUTABLES]
@@ -294,6 +300,16 @@ def check_bundle(app, version, arch, surface=None, *, preview=False):
     run("codesign", "--verify", "--deep", "--strict", str(app))
     if surface is not None:
         check_surface_probe(vm_helper)
+    if machines:
+        # Do not read a developer's app-library selection or trust just the plist.
+        with tempfile.TemporaryDirectory(dir=app.parent) as home:
+            result = json.loads(subprocess.check_output(
+                [macos / "cocoa-wayctl", "--json", "app-preview"], cwd=home,
+                env={"HOME": home, "PATH": "/usr/bin:/bin", "CFFIXED_USER_HOME": home},
+                timeout=15))
+        require(result.get("ok") and result["data"].get("vm_preview") is True
+                and result["data"]["library"]["paired_directory"] is None,
+                "The VM preview requires an unpaired vm-preview build")
     # Check installed siblings without relying on the checkout or a PATH copy.
     for name in TOOLS:
         args = ["--help"] if name == "cocoa-wayctl" else []
@@ -302,7 +318,7 @@ def check_bundle(app, version, arch, surface=None, *, preview=False):
     print(f"Verified {len(binaries)} executables, {len(libraries)} transitive dylibs, resources and ad-hoc signatures")
 
 
-def create_bundle(app, version, kit=None, surface=None, release=None, *, preview=False):
+def create_bundle(app, version, kit=None, surface=None, release=None, *, preview=False, notices=None):
     release = release or ROOT / "target/release"
     require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
     binaries = app / "Contents/MacOS"
@@ -335,10 +351,15 @@ def create_bundle(app, version, kit=None, surface=None, release=None, *, preview
         "LSApplicationCategoryType": "public.app-category.developer-tools",
     }
     if preview:
-        # engine.py also ships an external arm64-apple-macos27.0 runtime;
-        # checking only the Mach-O files inside the app misses this floor.
+        # The paired build has an external arm64-apple-macos27.0 runtime.
+        # The standalone edition ships no Linux system image or game engine.
+        if preview == "machines":
+            info["CWPreviewEdition"] = "machines"
+            shutil.copyfile(ROOT / "LICENSE", resources / "LICENSE")
+            if notices is not None:
+                shutil.copyfile(notices, resources / "Third-Party Notices.zip")
         info.update(CFBundleIdentifier=PREVIEW_ID, CFBundleName="Cocoa-Way Preview",
-                    LSMinimumSystemVersion="27.0",
+                    LSMinimumSystemVersion="26.0" if preview == "machines" else "27.0",
                     CFBundleDisplayName="Cocoa-Way 3.0 Developer Preview")
         shutil.copyfile(PREVIEW_GUIDE, resources / PREVIEW_HELP)
     with (app / "Contents/Info.plist").open("wb") as stream:

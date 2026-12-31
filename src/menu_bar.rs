@@ -301,7 +301,7 @@ fn preview_guide_path(executable: &std::path::Path) -> Option<std::path::PathBuf
     Some(contents.join("Resources/Developer Preview.html"))
 }
 
-fn show_preview_guide(mtm: MainThreadMarker) {
+pub(crate) fn show_preview_guide(mtm: MainThreadMarker) {
     let guide = std::env::current_exe()
         .ok()
         .and_then(|exe| preview_guide_path(&exe))

@@ -8,6 +8,7 @@ default-run = "cocoa-way"
 
 [features]
 desktop-seat-lab = []
+vm-preview = []
 
 [dependencies]
 cocoa-way-kernels = { path = "native/graphics" }

@@ -10,6 +10,14 @@ private let gib: Int64 = 1 << 30
 // This is the installed runtime's reserve, not the workspace build budget.
 private let reserveGiB: Int64 = 32
 private let files = FileManager.default
+private let contents = "Cocoa-Way.app/Contents/"
+private let tools = "Cocoa-Way Windows ARM64 Tools.iso"
+private let bridge = contents + "Resources/cocoa-way-tools.iso"
+private let mainBinary = contents + "MacOS/cocoa-way"
+private let appInfo = contents + "Info.plist"
+private let machinesRequired: Set<String> = [
+    mainBinary, mainBinary + "-vm", appInfo, tools, bridge, contents + "Resources/Developer Preview.html"
+]
 
 private struct Problem: LocalizedError {
     let errorDescription: String?
@@ -25,12 +33,37 @@ private struct Item: Decodable {
     let bytes: Int64
     let sha256: String
     let mode: mode_t
+
+    // Match preview_setup.py. A relabelled paired inventory must not get
+    // the machines-only budget, even if the runtime is nested in the app.
+    var machinesFile: Bool {
+        guard path.utf8.count <= 1024, !path.contains("\\"),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !path.lowercased().split(separator: "/").contains(where: {
+                  ["cocoa-way runtime", "fteready", "guest-inputs", "g2-host", "cw-fte"].contains($0)
+              }) else { return false }
+        if path == tools || path == bridge { return bytes <= 32 << 20 }
+        guard path.hasPrefix(contents), bytes <= 512 << 20 else { return false }
+        if path == appInfo { return bytes <= 1 << 20 }
+        let relative = path.dropFirst(contents.count)
+        if relative.hasPrefix("MacOS/") {
+            return mode & 0o100 != 0 && [
+                "cocoa-way", "cocoa-wayctl", "cocoa-way-mcp", "cocoa-way-research-mcp",
+                "cocoa-way-vm", "cocoa-way-viewer"
+            ].contains(relative.dropFirst("MacOS/".count))
+        }
+        return ["Resources/", "Frameworks/", "Helpers/", "_CodeSignature/"].contains(where: relative.hasPrefix)
+            && ![".iso", ".ext4", ".qcow2", ".img", ".raw", ".exe", ".dll"].contains(where: path.lowercased().hasSuffix)
+    }
 }
 
 private struct Installer {
     let items: [Item]
     let blobs: URL
     let expanded: Int64
+    let machines: Bool
+    let minimumFree: Int64
+    let reserve: Int64
 
     init() throws {
         let bad = Problem(t("Incomplete installer. Extract a fresh copy of the ZIP.",
@@ -40,25 +73,62 @@ private struct Installer {
         else { throw bad }
         let data = try Data(contentsOf: resources.appendingPathComponent("Files.json"))
         guard digest(SHA256.hash(data: data)) == hash else { throw bad }
-        let entries = try JSONDecoder().decode([Item].self, from: data)
-        var unique = Set<String>()
+        let machines = Bundle.main.object(forInfoDictionaryKey: "CWPreviewEdition") as? String == "machines"
+        if machines {
+            guard Bundle.main.bundleIdentifier == "com.jxz.cocoa-way.preview.setup",
+                  Bundle.main.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String == "26.0"
+            else { throw bad }
+        }
+        try self.init(entries: JSONDecoder().decode([Item].self, from: data),
+                      blobs: resources.appendingPathComponent("Payload"), machines: machines)
+    }
+
+    init(entries: [Item], blobs: URL, machines: Bool) throws {
+        let bad = Problem(t("Invalid installer contents. Extract a fresh copy of the ZIP.",
+                            "安装内容无效，请重新解压原始 ZIP。"))
+        guard !entries.isEmpty, !machines || entries.count <= 4096 else { throw bad }
+        var unique = [String: Int64]()
+        var paths = Set<String>()
+        var logical: Int64 = 0
         var total: Int64 = 0
         for item in entries {
             let path = item.path.split(separator: "/", omittingEmptySubsequences: false)
             guard !path.isEmpty, path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
                   !item.path.contains(":"), !item.path.utf8.contains(0),
-                  item.bytes >= 0, item.bytes <= 8 * gib, item.mode & ~0o755 == 0,
+                  item.bytes > 0, item.bytes <= 8 * gib, item.mode & ~0o755 == 0,
                   item.sha256.count == 64, item.sha256.allSatisfy(\.isHexDigit) else { throw bad }
-            if unique.insert(item.sha256).inserted { total += item.bytes }
+            if machines {
+                logical += item.bytes
+                guard logical <= 2 * gib, item.machinesFile, paths.insert(item.path.lowercased()).inserted
+                else { throw bad }
+            }
+            if let size = unique[item.sha256] {
+                guard size == item.bytes else { throw bad }
+            } else {
+                unique[item.sha256] = item.bytes
+                total += item.bytes
+            }
         }
-        guard total > 0, entries.contains(where: { $0.path == "Cocoa-Way.app/Contents/MacOS/cocoa-way" })
-        else { throw bad }
+        guard total > 0, entries.contains(where: { $0.path == mainBinary }) else { throw bad }
+        if machines {
+            guard machinesRequired.isSubset(of: entries.map(\.path)) else { throw bad }
+            // Count even cloned files at full size, plus metadata and a
+            // separate safety floor checked again just before publication.
+            reserve = 512 << 20
+            minimumFree = logical + (64 << 20) + reserve
+        } else {
+            guard entries.contains(where: {
+                $0.path.hasPrefix("Cocoa-Way Runtime/") && $0.path.hasSuffix("/assets/runtime/base.ext4")
+            }) else { throw bad }
+            let installGiB = (total + 2 * gib - 1) / gib
+            reserve = reserveGiB * gib
+            minimumFree = installGiB * gib + reserve
+        }
         items = entries
         expanded = total
-        blobs = resources.appendingPathComponent("Payload")
+        self.blobs = blobs
+        self.machines = machines
     }
-
-    private var installGiB: Int64 { (expanded + 2 * gib - 1) / gib }
 
     private func destination(_ parent: URL) throws -> (URL, Int64, dev_t) {
         let dir = parent.standardizedFileURL
@@ -86,20 +156,19 @@ private struct Installer {
         } else {
             guard dir.path.hasPrefix("/Volumes/"), device != users.st_dev else { throw invalid }
         }
-        let minimumGiB = installGiB + reserveGiB
         let result = dir.appendingPathComponent(folder, isDirectory: true)
         guard lstat(result.path, &s) != 0 && errno == ENOENT else {
             throw Problem(t("A preview is already here. Choose a different folder to keep both.",
                             "这里已安装预览版。请选择其他目录，原版本会保留。"))
         }
         let available = Int64(fs.f_bavail) * Int64(fs.f_bsize)
-        guard available >= minimumGiB * gib else {
-            let shortfall = ByteCountFormatter.string(fromByteCount: minimumGiB * gib - available,
+        guard available >= minimumFree else {
+            let shortfall = ByteCountFormatter.string(fromByteCount: minimumFree - available,
                                                      countStyle: .file)
             throw Problem(t("Free about \(shortfall) more on this disk or choose another location.",
                             "请在所选磁盘上再腾出约 \(shortfall) 空间，或选择其他位置。"))
         }
-        return (result, reserveGiB * gib, device)
+        return (result, reserve, device)
     }
 
     func install(at parent: URL, progress: Progress) throws -> URL {
@@ -138,6 +207,15 @@ private struct Installer {
             }
         }
         let app = stage.appendingPathComponent("Cocoa-Way.app")
+        if machines {
+            let data = try Data(contentsOf: stage.appendingPathComponent(appInfo))
+            guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  info["CFBundleIdentifier"] as? String == "com.jxz.cocoa-way.preview",
+                  info["CFBundleExecutable"] as? String == "cocoa-way",
+                  info["CWPreviewEdition"] as? String == "machines",
+                  info["LSMinimumSystemVersion"] as? String == "26.0"
+            else { throw Problem(t("Wrong application edition.", "应用版本与安装包不匹配。")) }
+        }
         let check = Process()
         check.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         check.arguments = ["--verify", "--deep", "--strict", app.path]
@@ -288,8 +366,8 @@ private struct SetupView: View {
             if let path = installed {
                 Label(t("Ready to open", "安装完成"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green).font(.headline)
-                Text(t("Open the menu bar icon to manage machines and games.",
-                       "打开后，点击屏幕右上方菜单栏图标，管理虚拟机和游戏。"))
+                Text(t("Use the menu bar icon to manage machines and apps.",
+                       "打开后，点击屏幕右上方菜单栏图标，管理虚拟机和应用。"))
                 Text(path.path).lineLimit(2).truncationMode(.middle).foregroundStyle(.secondary)
                 if let issue {
                     Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)

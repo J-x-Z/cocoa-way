@@ -87,6 +87,11 @@ pub(crate) fn app_preview(
             "not_checked",
             "Storage not checked. Run cocoa-wayctl app-preview locally before using a launch example.",
         ),
+        None if cfg!(feature = "vm-preview") && !selected => (
+            "runtime_not_bundled",
+            "not_checked",
+            "The public VM preview does not include a game runtime. Use Virtual Machines for guest systems. For standalone EXEs, see the Developer Preview Guide about building a paired app and runtime. No download or installation was started.",
+        ),
         None if selected => (
             "selected_unavailable",
             "not_checked",
@@ -157,6 +162,7 @@ pub(crate) fn app_preview(
     });
     let mut preview = json!({
         "format":"pe", "arch":"x86_64", "experimental":true,
+        "vm_preview":cfg!(feature = "vm-preview"),
         "library":{"user_selected":selected, "matching_entries":matched,
                    "paired_directory":paired, "readiness":readiness, "storage":space,
                    "reserve_gib":{"internal_home":crate::game_preview::RUNTIME_RESERVE_GIB,

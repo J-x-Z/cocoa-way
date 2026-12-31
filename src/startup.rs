@@ -15,7 +15,7 @@ pub(crate) const PREVIEW_TITLE: &str = "Cocoa-Way 3.0 Developer Preview";
 
 pub(crate) fn is_developer_preview() -> bool {
     // Build identity only. Choosing or moving a runtime must not change channels.
-    crate::game_preview::library::paired_dir().is_some()
+    cfg!(feature = "vm-preview") || crate::game_preview::library::paired_dir().is_some()
 }
 
 pub(crate) fn version_label(stable_name: &str) -> String {
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn version_labels_follow_build_pairing() {
         let baseline = env!("CARGO_PKG_VERSION");
-        if crate::game_preview::library::paired_dir().is_some() {
+        if cfg!(feature = "vm-preview") || crate::game_preview::library::paired_dir().is_some() {
             let expected = format!("Cocoa-Way 3.0 Developer Preview (baseline {baseline})");
             assert_eq!(version_label("cocoa-way"), expected);
             assert_eq!(version_label("Cocoa-Way"), expected);
