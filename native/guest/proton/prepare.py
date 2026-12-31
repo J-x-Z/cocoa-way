@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import runpy
 import stat
 import subprocess
 import sys
@@ -481,6 +482,8 @@ def select_builds(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cargo = runpy.run_path(str(HERE.parents[2] / "scripts/cargo_sources.py"))
+    cargo["arguments"](parser)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--components", type=Path, help="existing flat component directory")
     source.add_argument("--build-root", type=Path,
@@ -543,6 +546,7 @@ def main():
     require(not args.fence_wake or args.renderer_kit, "--fence-wake needs a matching --renderer-kit")
     headers = args.renderer_kit or args.virgl_headers
     require(not args.preview_app or headers, "paired preview requires renderer inputs")
+    require(headers or not args.cargo_sources, "--cargo-sources requires an engine build")
     require(headers or not (args.shared_frames or args.aether_sdk or args.engine_cache or args.guest_rustc),
             "engine options require --renderer-kit or --virgl-headers")
     require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid()
@@ -563,7 +567,6 @@ def main():
                 "keep the surface kit on the same external volume")
         # Fail before staging a VM disk. The bundle verifier checks again on
         # the copied files and probes the signed helper before publication.
-        import runpy
         bundle = runpy.run_path(str(HERE.parents[2] / "scripts/supplychain-bundle.py"))
         bundle["load_surface_kit"](args.surface_kit, args.surface_kit_sha256)
         surface = ["--surface-kit", args.surface_kit, "--surface-kit-sha256", args.surface_kit_sha256]
@@ -571,7 +574,7 @@ def main():
         components.use_guest_builds(args.guest_builds, args.wow64_builds)
     if args.arch_kit:
         components.use_arch(args.arch_kit, args.arch_sha256)
-    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
+    with cargo["selected"](args), tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
         product = Path(work) / "product"
         library = product / "Cocoa-Way Runtime" if args.preview_app else product
         tools_pin = None

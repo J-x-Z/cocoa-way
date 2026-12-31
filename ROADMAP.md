@@ -96,6 +96,20 @@ selecting another directory is not permission to run an arbitrary helper.
   `--input LOGICAL=PATH` for the original files in separate directories.
   Mapped inputs use the same required sizes and digests. `--offline` requires
   the locked Cargo sources and Rust targets to be present before assembly.
+  To bring the three locked Rust workspaces to a machine without a warm
+  Cargo cache, use Python 3.11+ on the build Mac with a complete sparse
+  registry cache. `$SOURCES` must be a new directory on the external volume:
+
+  ```sh
+  python3 -IBS scripts/cargo_sources.py --offline --output "$SOURCES"
+  ```
+
+  Move this directory intact. Pass `--cargo-sources "$SOURCES"` and
+  `--cargo-sources-sha256 "$SOURCES_SHA256"` (the reported
+  `cargo_sources_sha256`) to either preparation or the Linux window kit
+  builder. They verify the source tree and lockfiles, then use a temporary
+  offline Cargo home. This does not bundle Rust toolchains or copy
+  credentials. Local Smithay and Wayland patches come from the checkout.
   By default use the pinned Aether topology DLLs. Without the SDK, use
   `--topology-c` for both the VKD3D build and preparation, omitting
   `--aether-sdk`. The C pair has independent pins; the two builds are not

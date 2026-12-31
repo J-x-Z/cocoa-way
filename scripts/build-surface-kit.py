@@ -220,6 +220,8 @@ def build(*, gtk_fixture=False, guest_tools=False, panel=False, app_slot=False, 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cargo = runpy.run_path(str(ROOT / "scripts/cargo_sources.py"))
+    cargo["arguments"](parser)
     parser.add_argument("--guest-tools", action="store_true", help="include the Linux read-only catalog helper")
     parser.add_argument("--guest-rustc", type=Path,
                         help="absolute guest rustc path with sibling cargo and aarch64-unknown-linux-musl (default: nightly)")
@@ -227,5 +229,6 @@ if __name__ == "__main__":
     parser.add_argument("--app-slot", action="store_true", help="G2 offline staging lab only")
     args = parser.parse_args()
     os.umask(0o077)
-    build(guest_tools=args.guest_tools, panel=args.panel, app_slot=args.app_slot,
-          guest_rustc=args.guest_rustc)
+    with cargo["selected"](args):
+        build(guest_tools=args.guest_tools, panel=args.panel, app_slot=args.app_slot,
+              guest_rustc=args.guest_rustc)
