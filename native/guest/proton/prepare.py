@@ -419,6 +419,8 @@ def main():
     parser.add_argument("--arch-sha256", help="approved SHA-256 of your provision.py arch.json")
     parser.add_argument("--preview-app", action="store_true",
                         help="also build the bound Cocoa-Way.app beside Cocoa-Way Runtime")
+    parser.add_argument("--windows-tools", action="store_true",
+                        help="also build the Windows ARM64 diagnostics CD offline (needs Go and --surface-kit)")
     parser.add_argument("--surface-kit", type=Path, help="trusted interactive ARM64 Linux app window kit")
     parser.add_argument("--surface-kit-sha256", help="approved SHA-256 of the kit.json from build-surface-kit.py")
     parser.add_argument("--topology", action="store_true", help="require the Aether topology D3D12Core")
@@ -459,6 +461,7 @@ def main():
     require(external(dst.parent) == private_root(args.components), "use the same external APFS volume")
     require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
             "supply both the surface kit and its receipt digest")
+    require(not args.windows_tools or args.surface_kit, "--windows-tools requires a paired --surface-kit")
     surface = []
     if args.surface_kit is not None:
         require(args.preview_app, "a surface kit requires --preview-app")
@@ -478,6 +481,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cw-prepare-") as work:
         product = Path(work) / "product"
         library = product / "Cocoa-Way Runtime" if args.preview_app else product
+        tools_pin = None
+        if args.windows_tools:
+            disc = product / "Cocoa-Way Windows ARM64 Tools.iso"
+            product.mkdir(mode=0o700, exist_ok=True)
+            subprocess.run([sys.executable, "-IBS", HERE.parents[2] / "scripts/build-windows-tools.py",
+                            "--output", disc], check=True, timeout=240, stdout=subprocess.DEVNULL)
+            tools_pin = sha(disc.read_bytes())
         if args.topology:
             components.topology_notices(library)
         if args.wow64_builds:
@@ -514,7 +524,7 @@ def main():
     runtime = dst / "Cocoa-Way Runtime" if args.preview_app else dst
     print(json.dumps({"library": str(runtime), "boot": False, "session": "session.pins",
                       "wow64": "wow64.pins" if args.include_wow64 else None,
-                      "surface_kit_sha256": args.surface_kit_sha256}))
+                      "windows_tools_sha256": tools_pin, "surface_kit_sha256": args.surface_kit_sha256}))
 
 
 if __name__ == "__main__":

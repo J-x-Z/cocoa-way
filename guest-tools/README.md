@@ -78,6 +78,13 @@ Example replies (opaque values abbreviated):
 ## Optional Windows ARM64 VirtIO port
 
 On an installed Windows ARM64 QEMU guest choose **Start + Diagnostics**.
+To copy the tool without networking, use the separate **Cocoa-Way Windows ARM64 Tools.iso**
+next to a preview assembled with `--windows-tools`. To build just the image, run
+`python3 -IBS scripts/build-windows-tools.py --output "$PWD/target/Windows-tools.iso"`
+from an external checkout with Go installed and an existing target directory.
+The disc includes the executable and an optional `Diagnostics.cmd` to request
+both D3D11 and D3D12 results. Neither runs automatically.
+
 If the executable is on a data CD, choose **More > Start + Diagnostics & Tools ISO…**
 instead. This boots the same installed system, attaches the CD read-only and
 enables the same diagnostic port. Choose a non-bootable ISO, not Windows Setup.
