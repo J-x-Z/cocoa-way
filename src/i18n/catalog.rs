@@ -140,6 +140,11 @@ macro_rules! chinese_catalog {
 }
 
 chinese_catalog! {
+    "Developer Preview Guide..." => "开发预览版使用指南…",
+    "Windows Apps & Games..." => "Windows 应用与游戏…",
+    "Could not open the Developer Preview Guide" => "无法打开开发预览版使用指南",
+    "Check that Developer Preview.html is in the app's Contents/Resources folder." => "请确认应用包的 Contents/Resources 文件夹中包含 Developer Preview.html。",
+    "Developer Preview does not check for stable releases." => "开发预览版不会检查正式版更新。",
     "View machine error..." => "查看虚拟机错误…",
     "Checking virtual machines..." => "正在检查虚拟机…",
     "Local virtual machines" => "本地虚拟机",

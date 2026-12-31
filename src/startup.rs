@@ -11,6 +11,22 @@ const RECORD_LIMIT: usize = 8 * 1024;
 const WORKER_RUNTIME_ENV: &str = "COCOA_WAY_DISPLAY_RUNTIME_DIR";
 const WORKER_REPORT_LIMIT: usize = 16 * 1024;
 
+pub(crate) const PREVIEW_TITLE: &str = "Cocoa-Way 3.0 Developer Preview";
+
+pub(crate) fn is_developer_preview() -> bool {
+    // Build identity only. Choosing or moving a runtime must not change channels.
+    crate::game_preview::library::paired_dir().is_some()
+}
+
+pub(crate) fn version_label(stable_name: &str) -> String {
+    let baseline = env!("CARGO_PKG_VERSION");
+    if is_developer_preview() {
+        format!("{PREVIEW_TITLE} (baseline {baseline})")
+    } else {
+        format!("{stable_name} {baseline}")
+    }
+}
+
 pub fn log_directory() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -135,8 +151,8 @@ fn diagnostic_writer_at(directory: &Path, filename: &str) -> io::Result<Diagnost
     let mut log = RotatingLog::open(directory.join(filename), LOG_LIMIT)?;
     log.write_record(
         format!(
-            "\nCocoa-Way {} startup; host={}/{}; pid={}\n",
-            env!("CARGO_PKG_VERSION"),
+            "\n{} startup; host={}/{}; pid={}\n",
+            version_label("Cocoa-Way"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             std::process::id()
@@ -313,8 +329,8 @@ pub fn environment_report() -> String {
     let child_path = crate::runtime_paths::build_child_path();
     let mut lines = vec![
         format!(
-            "Cocoa-Way {} ({}/{})",
-            env!("CARGO_PKG_VERSION"),
+            "{} ({}/{})",
+            version_label("Cocoa-Way"),
             std::env::consts::OS,
             std::env::consts::ARCH
         ),
@@ -371,6 +387,20 @@ pub fn environment_report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_labels_follow_build_pairing() {
+        let baseline = env!("CARGO_PKG_VERSION");
+        if crate::game_preview::library::paired_dir().is_some() {
+            let expected = format!("Cocoa-Way 3.0 Developer Preview (baseline {baseline})");
+            assert_eq!(version_label("cocoa-way"), expected);
+            assert_eq!(version_label("Cocoa-Way"), expected);
+            assert!(!crate::app_update::enabled());
+        } else {
+            assert_eq!(version_label("cocoa-way"), format!("cocoa-way {baseline}"));
+            assert_eq!(version_label("Cocoa-Way"), format!("Cocoa-Way {baseline}"));
+        }
+    }
 
     #[test]
     fn only_explicitly_created_desktop_workers_start_with_an_empty_window() {

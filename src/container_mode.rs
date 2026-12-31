@@ -4414,11 +4414,26 @@ fn show_container_settings_dialog() {
             mtm,
             TextStyle::Caption,
         );
-        let automatic = crate::app_update::enabled();
-        let updates =
-            crate::app_update::controls::checkbox(crate::i18n::current_language(), automatic, mtm);
-        updates.setFrame(rect(0.0, 141.0, 440.0, 26.0));
-        view.addSubview(&updates);
+        let updates = if crate::startup::is_developer_preview() {
+            add_label(
+                &view,
+                &tr("Developer Preview does not check for stable releases."),
+                rect(0.0, 141.0, 440.0, 26.0),
+                mtm,
+                TextStyle::Caption,
+            );
+            None
+        } else {
+            let automatic = crate::app_update::enabled();
+            let checkbox = crate::app_update::controls::checkbox(
+                crate::i18n::current_language(),
+                automatic,
+                mtm,
+            );
+            checkbox.setFrame(rect(0.0, 141.0, 440.0, 26.0));
+            view.addSubview(&checkbox);
+            Some((checkbox, automatic))
+        };
         let config_path = container_sessions::config_path();
         add_label(
             &view,
@@ -4467,13 +4482,15 @@ fn show_container_settings_dialog() {
             if let Some(language) = Language::ALL.get(popup_index(&languages).max(0) as usize) {
                 match crate::i18n::set_preference(*language) {
                     Ok(()) => {
-                        let enabled = updates.state() == 1;
-                        if enabled != automatic {
-                            crate::app_update::set_enabled(enabled);
-                            if !enabled {
-                                crate::menu_bar::set_update(None, mtm);
-                            } else if let Some(sender) = SENDER.lock().unwrap().clone() {
-                                crate::app_update::probe(sender);
+                        if let Some((checkbox, automatic)) = updates {
+                            let enabled = checkbox.state() == 1;
+                            if enabled != automatic {
+                                crate::app_update::set_enabled(enabled);
+                                if !enabled {
+                                    crate::menu_bar::set_update(None, mtm);
+                                } else if let Some(sender) = SENDER.lock().unwrap().clone() {
+                                    crate::app_update::probe(sender);
+                                }
                             }
                         }
                         crate::menu_bar::refresh_localized_menu(mtm);

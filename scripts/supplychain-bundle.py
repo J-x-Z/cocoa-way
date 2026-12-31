@@ -197,18 +197,31 @@ def resolve_dependency(name, binary, executable, search_paths, app):
     return inside(expand_path(name, binary, executable), app)
 
 
-def check_bundle(app, version, arch, surface=None):
+PREVIEW_ID = "com.jxz.cocoa-way.preview"
+PREVIEW_HELP = "Developer Preview.html"
+PREVIEW_GUIDE = ROOT / "native/preview/DeveloperPreview.html"
+
+
+def check_bundle(app, version, arch, surface=None, *, preview=False):
     app = app.resolve()
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     require(info["CFBundleVersion"] == info["CFBundleShortVersionString"] == version, "Bundle version mismatch")
     require(info["CFBundleExecutable"] == "cocoa-way", "Wrong bundle executable")
+    require(info["CFBundleIdentifier"] == (PREVIEW_ID if preview else "com.jxz.cocoa-way"),
+            "Wrong application channel")
+    if preview:
+        guide = inside(app / "Contents/Resources" / PREVIEW_HELP, app)
+        require(guide.read_bytes() == PREVIEW_GUIDE.read_bytes(), "Preview guide mismatch")
     require(info.get("CFBundleIconFile") == "AppIcon.icns", "Wrong application icon")
     icon = inside(app / "Contents/Resources/AppIcon.icns", app)
     require(icon.read_bytes() == (ROOT / "assets/AppIcon.icns").read_bytes(), "Application icon mismatch")
     for name in ("LICENSE", "NOTICE"):
         inside(app / "Contents/Resources/AetherGlass" / name, app)
     declared_minimum = version_tuple(info["LSMinimumSystemVersion"])
+    if preview:
+        require(arch == "arm64" and declared_minimum >= version_tuple("27.0"),
+                "the paired game host targets macOS 27 on Apple Silicon")
     macos = app / "Contents/MacOS"
     require(not ((macos / MEDIA).exists() or (macos / MEDIA).is_symlink()), "Tools media in code directory")
     binaries = [macos / name for name in EXECUTABLES]
@@ -289,7 +302,7 @@ def check_bundle(app, version, arch, surface=None):
     print(f"Verified {len(binaries)} executables, {len(libraries)} transitive dylibs, resources and ad-hoc signatures")
 
 
-def create_bundle(app, version, kit=None, surface=None, release=None):
+def create_bundle(app, version, kit=None, surface=None, release=None, *, preview=False):
     release = release or ROOT / "target/release"
     require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
     binaries = app / "Contents/MacOS"
@@ -321,6 +334,13 @@ def create_bundle(app, version, kit=None, surface=None, release=None):
         "LSMinimumSystemVersion": "14.0" if kit else "11.0", "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
     }
+    if preview:
+        # engine.py also ships an external arm64-apple-macos27.0 runtime;
+        # checking only the Mach-O files inside the app misses this floor.
+        info.update(CFBundleIdentifier=PREVIEW_ID, CFBundleName="Cocoa-Way Preview",
+                    LSMinimumSystemVersion="27.0",
+                    CFBundleDisplayName="Cocoa-Way 3.0 Developer Preview")
+        shutil.copyfile(PREVIEW_GUIDE, resources / PREVIEW_HELP)
     with (app / "Contents/Info.plist").open("wb") as stream:
         plistlib.dump(info, stream)
     run("bash", "scripts/bundle-example-resources.sh", str(resources / "container-images"))
@@ -331,6 +351,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("app", type=Path)
     parser.add_argument("--version")
+    parser.add_argument("--developer-preview", action="store_true",
+                        help="mark a paired pre-release build; never use the release identifier")
     parser.add_argument("--arch", default=platform.machine())
     parser.add_argument("--cargo-release", type=Path, help="explicit local Cargo release directory")
     parser.add_argument("--check", action="store_true")
@@ -339,6 +361,10 @@ def main():
     args = parser.parse_args()
     require(platform.system() == "Darwin", "Native macOS bundle tools are required")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    if args.developer_preview:
+        require(args.version is None and (args.check or args.cargo_release and
+                os.environ.get("COCOA_WAY_SESSION_PINFILE")), "only for paired, untagged builds")
+        version = "3.0.0"
     require(args.version in (None, version), "Release tag/package version mismatch")
     app = args.app.absolute()
     require((args.surface_kit is None) == (args.surface_kit_sha256 is None),
@@ -350,7 +376,7 @@ def main():
         kit = args.surface_kit.absolute()
         surface = load_surface_kit(kit, args.surface_kit_sha256)
     if args.check:
-        check_bundle(app, version, args.arch, surface)
+        check_bundle(app, version, args.arch, surface, preview=args.developer_preview)
         return
 
     require(not app.exists() and not app.is_symlink(), f"Output already exists: {app}")
@@ -359,8 +385,8 @@ def main():
     # RENAME_EXCL also protects a directory created by a competing build.
     with tempfile.TemporaryDirectory(dir=app.parent, prefix=".cw-bundle-") as staging:
         candidate = Path(staging) / app.name
-        create_bundle(candidate, version, kit, surface, args.cargo_release)
-        check_bundle(candidate, version, args.arch, surface)
+        create_bundle(candidate, version, kit, surface, args.cargo_release, preview=args.developer_preview)
+        check_bundle(candidate, version, args.arch, surface, preview=args.developer_preview)
         rename = ctypes.CDLL(None, use_errno=True).renamex_np
         rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         if rename(os.fsencode(candidate), os.fsencode(app), 0x00000004) != 0:

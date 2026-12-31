@@ -561,6 +561,13 @@ class BundleTests(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     bundle.check_surface_probe(bundle.VM_HELPER)
 
+    def test_preview_cannot_label_a_release_or_an_unpaired_build(self):
+        for extra in ([], ["--version", "3.0.0"]):
+            with (mock.patch.object(sys, "argv", ["supplychain-bundle.py", "Test.app", "--developer-preview", *extra]),
+                  mock.patch.object(bundle.platform, "system", return_value="Darwin"),
+                  self.assertRaisesRegex(ValueError, "paired, untagged builds")):
+                bundle.main()
+
     def test_failed_surface_check_does_not_publish_or_fall_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -571,7 +578,7 @@ class BundleTests(unittest.TestCase):
                   mock.patch.object(bundle.platform, "machine", return_value="arm64"),
                   mock.patch.object(bundle.platform, "mac_ver", return_value=("14.0", "", "")),
                   mock.patch.object(bundle, "load_surface_kit", return_value={}),
-                  mock.patch.object(bundle, "create_bundle", side_effect=lambda path, *_: path.mkdir()) as create,
+                  mock.patch.object(bundle, "create_bundle", side_effect=lambda path, *_, **kw: path.mkdir()) as create,
                   mock.patch.object(bundle, "check_bundle", side_effect=ValueError("unmatched")) as check):
                 with self.assertRaisesRegex(ValueError, "unmatched"):
                     bundle.main()

@@ -13,7 +13,6 @@ use serde::Deserialize;
 
 use crate::apple_runtime::{Version, parse_version, version_text};
 use crate::event_loop_signal::Sender;
-use crate::macos_preferences::app_defaults;
 use crate::messages::CompositorMessage;
 
 pub(crate) mod controls;
@@ -118,12 +117,21 @@ fn is_enabled(defaults: &AnyObject) -> bool {
     !disabled
 }
 
+// The preference domain is shared. Keep preview builds out of stable update
+// reads and writes alike, including cached or late notifications.
+fn stable_defaults() -> Option<Retained<AnyObject>> {
+    if crate::startup::is_developer_preview() {
+        return None;
+    }
+    crate::macos_preferences::app_defaults()
+}
+
 pub(crate) fn enabled() -> bool {
-    app_defaults().is_some_and(|defaults| is_enabled(&defaults))
+    stable_defaults().is_some_and(|defaults| is_enabled(&defaults))
 }
 
 pub(crate) fn set_enabled(enabled: bool) {
-    if let Some(defaults) = app_defaults() {
+    if let Some(defaults) = stable_defaults() {
         set_checking(&defaults, enabled);
     }
 }
@@ -136,7 +144,7 @@ fn set_checking(defaults: &AnyObject, enabled: bool) {
 }
 
 pub(crate) fn skip(version: Version) {
-    if let Some(defaults) = app_defaults() {
+    if let Some(defaults) = stable_defaults() {
         write(&defaults, SKIPPED, &version_text(version));
     }
 }
@@ -159,7 +167,7 @@ fn offer(
 
 /// Recheck preferences on delivery: Settings may have changed during the request.
 pub(crate) fn finish(latest: Version, fresh: bool) -> Option<Version> {
-    let defaults = app_defaults()?;
+    let defaults = stable_defaults()?;
     let installed = parse_version(env!("CARGO_PKG_VERSION"))?;
     offer(
         &defaults,
@@ -173,7 +181,7 @@ pub(crate) fn probe(sender: Sender<CompositorMessage>) {
     if crate::lifecycle_producers::GLOBAL.closing() {
         return;
     }
-    let Some(defaults) = app_defaults().filter(|d| is_enabled(d)) else {
+    let Some(defaults) = stable_defaults().filter(|d| is_enabled(d)) else {
         return;
     };
     if let Some(latest) = now().and_then(|n| cached(&defaults, n)) {
